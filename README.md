@@ -224,7 +224,8 @@ switches it off), accepts a hit only when the next cues confirm it, and reports
 the jump. When the offset instead grows evenly over the episode, it proposes the
 frame-rate conversion (e.g. 25 -> 23.976) as one button that converts and aligns
 again; it never converts by itself. A search costs seconds on the GPU but minutes on
-the CPU worker, so the CPU does at most 3 searches per run (the GPU 8).
+the CPU worker, so the CPU does at most 3 searches per run (the GPU 8), each limited to about 40
+model calls (about 3 minutes, so near ten minutes in the worst case, even at the 10 minute search distance).
 
 ### Two workers, one protocol
 

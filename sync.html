@@ -1835,10 +1835,17 @@ function renderAlignShape(A){
 function fpsAndAlign(){
   const A = S.align, pair = A && A.fpsPair;
   if(!pair) return;
+  // Check first that aligning is allowed: otherwise the conversion is already done and the
+  // proposal stays, and a second tap would convert the times a second time.
+  const why = alignBlock();
+  if(why){ toast(why, 'err'); return; }
   $('#fpsFrom').value = pair[0];
   $('#fpsTo').value = pair[1];
   const f = fpsFactor();
   scale(f);
+  // Applied: the proposal goes, even before the new result is in.
+  A.fpsPair = null;
+  $('#alignFps').classList.add('hide');
   doAlign();
 }
 $('#bFpsAlign').onclick = fpsAndAlign;

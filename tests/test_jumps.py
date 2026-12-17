@@ -174,5 +174,70 @@ class Jumps(JumpCase):
         self.check(t, cues, got)
 
 
+class Review(unittest.TestCase):
+    """Keuringsbevindingen: bevestiging, budget en dubbele punten."""
+
+    def driver(self, truth, cues, **kw):
+        eng = FakeEngine(truth)
+        drv = core._Driver(cues, 25.0, 4000.0, eng, lambda i, r: None, lambda: False, 600, [], 8, **kw)
+        return drv, eng
+
+    def test_second_confirmation_cue_differs_from_the_first(self):
+        # a long silence after the search cue: 40 s and 80 s later is the same next cue
+        cs = [core.make_cue(0, 0, 2500, "this line has plenty of words 0"),
+              core.make_cue(1, 100_000, 102_500, "this line has plenty of words 1")]
+        drv, _ = self.driver(truth_fn(), cs)
+        group = [0, 1]
+        res = Result("ok", 5.0, 6.0, -0.1)
+        self.assertIsNone(drv._confirm(0, cs[0], res, group, 0.0))
+        cs.append(core.make_cue(2, 130_000, 132_500, "this line has plenty of words 2"))
+        got = drv._confirm(0, cs[0], res, [0, 1, 2], 0.0)
+        self.assertEqual([c.i for c, _ in got[1]], [1, 2])
+
+    def test_a_doubt_is_confirmed_only_once_over_several_searches(self):
+        cs = cues_of(60)
+        drv, _ = self.driver(truth_fn(missing=set(range(60))), cs)
+        seen = []
+        drv._confirm = lambda pick, cue, res, group, slope: seen.append(cue.i)   # nothing confirms
+        tr = core.OffsetTracker()
+        doubts = [(5, cs[5], Result("ok", 9.0, 10.0, -0.1))]
+        for _ in range(3):
+            drv.search_jump(list(range(60)), 10, 4, tr, doubts)
+        self.assertEqual(seen.count(5), 1)
+
+    def test_streak_and_doubts_reset_when_nothing_could_be_searched(self):
+        # a search with no budget answers None every time; the run must not call it for every cue
+        t = truth_fn(missing=set(range(N)))
+        calls = []
+        orig = core._Driver.search_jump
+        core._Driver.search_jump = lambda self, *a, **k: calls.append(1) or orig(self, *a, **k)
+        try:
+            import contextlib
+            import io
+            with contextlib.redirect_stderr(io.StringIO()):
+                run(t)
+        finally:
+            core._Driver.search_jump = orig
+        # 8 searches with budget, then at most one call per JUMP_AFTER unsure cues
+        self.assertLess(len(calls), N / core.JUMP_AFTER + 1)
+
+    def test_call_cap_limits_a_search(self):
+        t = truth_fn(missing=set(range(N)))
+        _, _, eng, st = run(t, jump_search_s=600, max_search_calls=10, max_jump_searches=3)
+        _, _, eng2, _ = run(t, jump_search_s=600, max_jump_searches=3)
+        self.assertEqual(st["jump_searches"], 3)
+        self.assertLess(eng.n, eng2.n - 30)
+
+    def test_far_cues_enter_the_tracker_once(self):
+        adds = []
+        orig = core.OffsetTracker.add
+        core.OffsetTracker.add = lambda self, x, y: (adds.append(x), orig(self, x, y))[1]
+        try:
+            run(truth_fn(jumps=[(1200, 180)]))
+        finally:
+            core.OffsetTracker.add = orig
+        self.assertEqual(len(adds), len(set(adds)))
+
+
 if __name__ == "__main__":
     unittest.main()

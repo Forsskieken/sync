@@ -267,8 +267,16 @@ MAX_JUMP_SEARCHES = 8
 # On the CPU of the web machine one model call takes about 4.6 s (measured: 207 calls in
 # 960 s for 15 minutes of audio) and one search 10-50 calls, so a search costs 1-4 minutes
 # there against 1-4 seconds on the GPU. The blueprint's rule: more than a minute extra means
-# a lower budget on the CPU. Three searches keep the worst case near ten minutes.
+# a lower budget on the CPU. Three searches, each capped by CPU_MAX_SEARCH_CALLS, keep the
+# worst case near ten minutes (the cap is what makes that true at the 10 minute distance).
 CPU_MAX_JUMP_SEARCHES = 3
+# Model calls one search may start on the CPU. Without a cap a search at the largest search
+# distance (10 min) scans about 42 blocks of 29 s and costs 3+ minutes, so 3 searches would
+# take well over ten minutes. 36 block calls (about 17 blocks each way, so +-8 min at the
+# usual block size) plus at most one confirmation that is already running (2 cues, up to 3
+# calls each) is 42 calls = 193 s at 4.6 s per call; 3 searches stay near ten minutes (580 s).
+# The GPU has no cap: a call is 0.1 s there.
+CPU_MAX_SEARCH_CALLS = 36
 JUMP_CONFIRM_TOL_MS = 1000
 # Two cues this far (seconds) after the search cue confirm a jump. 40 s is more than a
 # window (34 s) plus the 4 s between cues, so they share no audio with the search block.
@@ -304,7 +312,8 @@ def run_alignment(cues: List[Cue], from_ms: int, window_s: float, duration_s: fl
                   emit: Callable[[int, Result], None], todo: Optional[Iterable[int]] = None,
                   initial_shift_ms: int = 0, should_stop: Callable[[], bool] = lambda: False,
                   *, jump_search_s: float = 0.0, anchors: Iterable[tuple] = (),
-                  max_jump_searches: int = MAX_JUMP_SEARCHES, stats: Optional[dict] = None) -> int:
+                  max_jump_searches: int = MAX_JUMP_SEARCHES, max_search_calls: Optional[int] = None,
+                  stats: Optional[dict] = None) -> int:
     """Align the cues one by one with `engine`; `emit(cue.i, result)` is called
     as soon as a cue is done (a cue may be emitted twice: after a jump the cues
     in front of it get a second try and the later answer replaces the first).
@@ -320,10 +329,11 @@ def run_alignment(cues: List[Cue], from_ms: int, window_s: float, duration_s: fl
                    speech up to this far (seconds) from where it was expected
     anchors        [(nominal ms, offset ms)] of cues a previous place already
                    did; each cue starts from the nearest ones (a takeover)
+    max_search_calls  hard stop for the block scan of one search (None: no cap)
     stats          if given, filled with jump_searches, jumps_found, model_calls
     """
     drv = _Driver(cues, window_s, duration_s, engine, emit, should_stop, jump_search_s,
-                  anchors, max_jump_searches)
+                  anchors, max_jump_searches, max_search_calls)
     wanted = None if todo is None else set(todo)
     order = [k for k in order_indices(cues, from_ms) if wanted is None or cues[k].i in wanted]
     forward = [k for k in order if cues[k].start >= from_ms]
@@ -343,7 +353,10 @@ class _Driver:
     and the jump-search budget are shared by the forward and the backward pass."""
 
     def __init__(self, cues, window_s, duration_s, engine, emit, should_stop, jump_search_s, anchors,
-                 max_jump_searches):
+                 max_jump_searches, max_search_calls=None):
+        self.max_search_calls = max_search_calls
+        self.doubt_tried = set()               # cue.i of doubts already confirmed once (and failed)
+        self.seeded = set()                    # cue.i of far cues already in the tracker, see search_jump
         self.cues, self.window_s, self.duration_s = cues, window_s, duration_s
         self.engine, self.emit_cb, self.should_stop = engine, emit, should_stop
         self.jump_search_ms = int(jump_search_s * 1000)
@@ -365,7 +378,10 @@ class _Driver:
 
     def good(self, tracker: "OffsetTracker", cue: Cue, res: Result) -> int:
         off = int(res.start_s * 1000) - cue.start
-        tracker.add(cue.start, off)
+        if cue.i in self.seeded:
+            self.seeded.discard(cue.i)       # already in the tracker from the jump confirmation
+        else:
+            tracker.add(cue.start, off)
         if self.use_known:
             bisect.insort(self.known, (cue.start, off))
         return off
@@ -453,8 +469,11 @@ class _Driver:
             # 3 cues otherwise, and would use up the budget before the real jump comes.
             if streak >= JUMP_AFTER * min(4, 2 ** failed) and self.jump_search_ms > 0:
                 outcome = self.search_jump(group, idx, last_good, tracker, [d for d in doubts if d[0] > last_good])
+                # Also on None (no budget / no suitable cue): otherwise every next unsure
+                # cue calls search_jump again for nothing. The doubts were used up as well.
+                streak = 0
+                doubts.clear()
                 if outcome is not None:
-                    streak = 0
                     failed = failed + 1 if outcome < 0 else 0
                     if outcome >= 0:                 # confirmed: carry on after the cues it used
                         idx, last_good = outcome + 1, outcome
@@ -479,6 +498,11 @@ class _Driver:
         t0, calls0 = time.monotonic(), self.calls
         slope = tracker.slope()
         for d_idx, d_cue, d_res in reversed(doubts[-2:]):
+            # Once per doubt: a failed confirmation costs up to 6 model calls outside the
+            # block budget, and every later search would repeat it for the same cue.
+            if d_cue.i in self.doubt_tried:
+                continue
+            self.doubt_tried.add(d_cue.i)
             found = self._confirm(d_idx, d_cue, d_res, group, slope)
             if found:
                 pick, cue, res = d_idx, d_cue, d_res
@@ -500,6 +524,10 @@ class _Driver:
             for k in range(1, kmax + 1):
                 for sign in (1, -1):
                     if self.should_stop():
+                        return -1
+                    if self.max_search_calls is not None and self.calls - calls0 >= self.max_search_calls:
+                        _log("INFO", f"jump search at cue {cue.i}: call cap ({self.max_search_calls}) reached, "
+                                     f"stopping before +-{k * step_ms // 1000} s")
                         return -1
                     cand = base + sign * k * step_ms
                     if (cue.start + cand) / 1000 - w >= self.duration_s or (cue.end + cand) / 1000 + w <= 0:
@@ -525,10 +553,12 @@ class _Driver:
                      f"(was {base / 1000:+.1f} s), confirmed by {len(far)} cues {CONFIRM_DISTANCES_S[0]}-"
                      f"{CONFIRM_DISTANCES_S[1]} s further on, {used} model calls, {took:.1f} s")
         tracker.reset(cue.start, new_off)
+        self.seeded = {cue.i}                # the tracker was just reset (older marks are void) and holds the anchor
         self.emit(cue, res)
         self.good(tracker, cue, res)
         for c2, r2 in far:                   # not emitted: they come up in their turn, now at the right level
             tracker.add(c2.start, int(r2.start_s * 1000) - c2.start)
+            self.seeded.add(c2.i)            # ... and then good() must not add them a second time
         # The cues between the last good one and the anchor lie on one side of the
         # jump or the other; one more try at the new level for those not yet ok
         # (doubted ones included). What really lies before the jump stays unsure,
@@ -555,12 +585,16 @@ class _Driver:
         are found there, and if the first hit was an accident they are not."""
         o0 = int(res.start_s * 1000) - cue.start
         far = []
+        after = pick + 1
         for dist_s in CONFIRM_DISTANCES_S:
-            j = next((j for j in range(pick + 1, len(group))
+            # The second cue must lie after the first: in a long silence both distances
+            # reach the same cue, and one cue cannot confirm twice.
+            j = next((j for j in range(after, len(group))
                       if _speaks(self.cues[group[j]]) and not (self.cues[group[j]].has_digits and not self.cues[group[j]].words)
                       and abs(self.cues[group[j]].start - cue.start) >= dist_s * 1000), None)
             if j is None:
                 return None            # too close to the end of the audio to be sure: leave it unsure
+            after = j + 1
             c2 = self.cues[group[j]]
             expected = int(o0 + slope * (c2.start - cue.start))
             r2 = plausible(c2, self.align_one(c2, expected), expected, self.window_s)

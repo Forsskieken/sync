@@ -74,6 +74,9 @@ def main(argv=None) -> int:
     # resolve() so a symlink or a "./x/../x" spelling cannot get round the check.
     if args.dest.resolve() == args.src.resolve():
         ap.error("the output path is the input path; refusing to overwrite the original")
+    # --truth is written too, so it may not be the original (or the output) either.
+    if args.truth and args.truth.resolve() in (args.src.resolve(), args.dest.resolve()):
+        ap.error("--truth is the same file as the input or the output; refusing to overwrite it")
     cues = subs.parse_srt(subs.read_text(args.src), str(args.src))
     new, truth = warp(cues, args.offset, args.ratio, args.jump)
     args.dest.write_text(subs.render_srt(new, str(args.dest)), encoding="utf-8")

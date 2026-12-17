@@ -278,6 +278,24 @@ class SyncHtml(unittest.TestCase):
         # de nieuwe run krijgt de omgezette cues
         self.assertAlmostEqual(starts[1]["cues"][1]["start"] / starts[0]["cues"][1]["start"], 25 / 23.976, places=3)
 
+    def test_voorstel_verdwijnt_na_omzetten_en_een_tweede_tik_zet_niet_nog_eens_om(self):
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
+            "setTimeout(()=>{const b=document.querySelector('#bFpsAlign');b.click();b.click();"
+            "window.__h=document.querySelector('#alignFps').className},5200);",
+            wait=8000, align_job=self.SHAPE_JOB,
+            extra="({ops:S.ops.map(o=>o.type),hidden:window.__h})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["ops"], ["scale"])             # een omzetting, geen twee
+        self.assertIn("hide", r["extra"]["hidden"])
+
+    def test_omzetten_gebeurt_niet_als_uitlijnen_niet_mag(self):
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
+            "setTimeout(()=>{S.videoPath='';document.querySelector('#bFpsAlign').click()},5200);",
+            wait=7000, align_job=self.SHAPE_JOB, extra="({ops:S.ops.map(o=>o.type)})")
+        self.assertEqual(r["extra"]["ops"], [])                    # niets omgezet
+
     def test_sprong_zoeken_menu_keuze_gaat_mee_naar_de_server(self):
         r = self.run_page(
             "setTimeout(()=>{document.querySelector('#tileJump').click();document.querySelector('#bAlign').click()},2200);",

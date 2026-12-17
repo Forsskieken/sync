@@ -45,6 +45,17 @@ class Warp(unittest.TestCase):
                 srt_warp.main([str(p), str(link), "--offset", "1"])
             self.assertIn("hi", p.read_text())
 
+    def test_refuses_truth_equal_to_input_or_output(self):
+        with tempfile.TemporaryDirectory() as d:
+            p, out = Path(d) / "a.srt", Path(d) / "b.srt"
+            p.write_text("1\n00:00:01,000 --> 00:00:02,000\nhi\n")
+            link = Path(d) / "link.json"
+            link.symlink_to(p)
+            for truth in (p, link, out):
+                with self.assertRaises(SystemExit):
+                    srt_warp.main([str(p), str(out), "--offset", "1", "--truth", str(truth)])
+            self.assertIn("hi", p.read_text())
+
     def test_roundtrip_through_files(self):
         with tempfile.TemporaryDirectory() as d:
             src, dst, tr = Path(d) / "a.srt", Path(d) / "b.srt", Path(d) / "t.json"
