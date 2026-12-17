@@ -1,0 +1,15 @@
+# USER unit, on the desktop with the GPU: ~/.config/systemd/user/subtitle-align-failed@.service
+# (the system variant for the CPU worker is subtitle-align-failed@.service.example)
+# Runs when subtitle-align gave up (OnFailure=). Sends one message to Home
+# Assistant per fault; a good start later (ExecStartPost of the worker) re-arms it.
+# A user unit runs as the user already, so no User= here (the user manager refuses it).
+[Unit]
+Description=Report that %i gave up
+
+[Service]
+Type=oneshot
+# The file with HA_WEBHOOK_URL and ALIGN_LOCAL_LABEL (mode 600).
+EnvironmentFile=%h/.config/subtitle-align/env
+# ~/.local/state/subtitle-sync, the same directory subtitle-align.service uses.
+StateDirectory=subtitle-sync
+ExecStart=<python> <install dir>/notify.py failed --user %i

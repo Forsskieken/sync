@@ -1,0 +1,28 @@
+# SYSTEM unit, on the machine with the CPU worker and the web service:
+# /etc/systemd/system/subtitle-align-failed@.service
+# (for the desktop user unit see subtitle-align-failed@.service.user.example)
+# Runs when subtitle-sync-align gave up (OnFailure=). Sends one message to Home
+# Assistant per fault, naming the machine and the command to start with; a good
+# start later (ExecStartPost of the worker) re-arms it.
+[Unit]
+Description=Report that %i gave up
+
+[Service]
+Type=oneshot
+# Not root: the same account and group as subtitle-sync.service, so it can
+# read the env file (mode 600) and write the flags the others read.
+User=<service user>
+Group=<service group>
+# The file with HA_WEBHOOK_URL and ALIGN_LOCAL_LABEL (mode 600),
+# (no "-" in front: a missing file must fail loudly, not silently mute the message).
+EnvironmentFile=/opt/subtitle-sync/subtitle-sync.env
+# /var/lib/subtitle-sync, the same directory the worker and the web service use
+# for the "reported" flags. notify.py finds it through $STATE_DIRECTORY.
+StateDirectory=subtitle-sync
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+# OnFailure= fires on every failed run, also those that systemd restarts a moment
+# later; notify.py reports only the last one.
+ExecStart=/usr/bin/python3 <install dir>/notify.py failed %i

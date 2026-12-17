@@ -1,0 +1,315 @@
+"""player - the Jellyfin side of "save, and the player shows it now".
+
+After a subtitle is saved there are two things to do: make the server see the
+new file (a refresh of the item, and finding the subtitle's index again, since
+indexes can shift), and make the client that is playing it load it again.
+
+What a client does with a command from the server is not documented, and it
+differs per client. So the client side is a ladder of methods, tried in order
+until one of them is *seen* to work on GET /Sessions:
+
+  toggle       subtitle off, on again with the new index, one second back.
+               Only when the session lists SetSubtitleStreamIndex.
+  replay       PlayNow of the same item at (position - 2 s) with the new index:
+               a new play session, which fetches the subtitle again, for certain.
+  stop-resume  stop the session, wait until it is gone, PlayNow again; when the
+               client does not start by remote command, Jellyfin's own resume
+               point holds and the page tells the user to press Resume.
+
+`auto` starts at the method that PLAYER_RELOAD names for the client (default
+replay) and goes on down the ladder. The saved file is never touched here.
+"""
+
+import asyncio
+import logging
+import re
+from dataclasses import dataclass, field
+from typing import Awaitable, Callable, Dict, List, Optional
+
+import httpx
+
+log = logging.getLogger("sync")
+
+TICKS_PER_MS = 10_000
+LADDER = ["toggle", "replay", "stop-resume"]
+METHODS = set(LADDER) | {"auto"}
+ID_RE = re.compile(r"^[0-9a-fA-F-]{1,64}$")
+
+
+class PlayerError(Exception):
+    """A failure the page should show as it is. `kind`: auth | jellyfin | not_seen."""
+
+    def __init__(self, kind: str, message: str):
+        self.kind = kind
+        super().__init__(message)
+
+
+def norm_id(v: Optional[str]) -> str:
+    """Jellyfin shows the same id with and without dashes, in any case."""
+    return (v or "").replace("-", "").lower()
+
+
+class Jellyfin:
+    def __init__(self, base_url: str, api_key: str, transport: Optional[httpx.AsyncBaseTransport] = None,
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep):
+        self.base_url, self.api_key, self.transport, self.sleep = base_url.rstrip("/"), api_key, transport, sleep
+
+    async def call(self, method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None):
+        """One request; a 5xx or network error is tried twice more after 1 s and 3 s.
+        401/403 is not retried: the key lacks the right and waiting does not give it."""
+        if not self.api_key:
+            raise PlayerError("auth", "JELLYFIN_API_KEY is niet ingesteld")
+        last: Optional[Exception] = None
+        for delay in (0, 1, 3):
+            if delay:
+                await self.sleep(delay)
+            try:
+                async with httpx.AsyncClient(timeout=10, transport=self.transport) as c:
+                    r = await c.request(method, f"{self.base_url}{path}", params=params, json=body,
+                                        headers={"X-Emby-Token": self.api_key})
+            except httpx.TransportError as e:
+                last = e
+                log.warning("jellyfin %s %s: %s (retrying)", method, path.split("?")[0], type(e).__name__)
+                continue
+            if r.status_code in (401, 403):
+                log.error("jellyfin refused %s %s with %d: the API key lacks the right for this", method, path, r.status_code)
+                raise PlayerError("auth", "API-sleutel mist rechten")
+            if r.status_code >= 500:
+                last = RuntimeError(f"HTTP {r.status_code}")
+                log.warning("jellyfin %s %s: HTTP %d (retrying)", method, path.split("?")[0], r.status_code)
+                continue
+            if r.status_code >= 400:
+                raise PlayerError("jellyfin", f"Jellyfin gaf HTTP {r.status_code} op {method} {path.split('?')[0]}")
+            if r.content and "json" in r.headers.get("content-type", ""):
+                return r.json()
+            return None
+        raise PlayerError("jellyfin", f"Jellyfin onbereikbaar of foutmelding ({type(last).__name__}: {last})")
+
+
+@dataclass
+class Request:
+    session_id: str
+    item_id: str
+    saved_path: str                 # local path of the saved subtitle or of the mkv
+    kind: str                       # "srt" | "mkv"
+    track_hint: Optional[dict] = None   # mkv: {"language": "eng", "codec": "subrip", "ordinal": 0}
+    method: str = "auto"
+
+
+@dataclass
+class Config:
+    reload_by_client: Dict[str, str] = field(default_factory=dict)   # PLAYER_RELOAD
+    map_path: Callable[[str], str] = lambda p: p
+    verify_s: float = 10.0          # how long a step gets before it is judged
+    stream_wait_s: float = 15.0     # how long the server gets to see the subtitle
+    position_tolerance_ms: int = 10_000
+    stop_wait_s: float = 10.0
+
+
+def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]) -> Optional[int]:
+    """The (new) index of the subtitle stream that was saved.
+
+    External file: by its path (Jellyfin's path through map_path equals the
+    saved path). In an mkv the stream has no path of its own, so by language,
+    codec and the n-th of that kind, which is how the page numbers them.
+    """
+    subs = [s for s in streams if s.get("Type") == "Subtitle"]
+    if req.kind == "srt":
+        for s in subs:
+            p = s.get("Path")
+            if s.get("IsExternal") and p and map_path(p) == req.saved_path:
+                return s.get("Index")
+        return None
+    hint = req.track_hint or {}
+    lang, codec = (hint.get("language") or "").lower(), (hint.get("codec") or "").lower()
+    same = [s for s in subs if not s.get("IsExternal")
+            and (not lang or (s.get("Language") or "").lower() == lang)
+            and (not codec or (s.get("Codec") or "").lower() == codec)]
+    n = hint.get("ordinal", 0)
+    if isinstance(n, int) and 0 <= n < len(same):
+        return same[n].get("Index")
+    return None
+
+
+async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int]:
+    """Refresh the item, then wait (at most stream_wait_s) until its subtitle is listed."""
+    await jf.call("POST", f"/Items/{req.item_id}/Refresh",
+                  params={"metadataRefreshMode": "Default", "imageRefreshMode": "None",
+                          "replaceAllMetadata": "false", "replaceAllImages": "false"})
+    waited = 0.0
+    while True:
+        item = await jf.call("GET", f"/Items/{req.item_id}", params={"fields": "MediaStreams"}) or {}
+        sources = item.get("MediaSources") or []
+        streams = item.get("MediaStreams") or (sources[0].get("MediaStreams") if sources else []) or []
+        idx = find_index(streams, req, cfg.map_path)
+        if idx is not None:
+            return idx
+        if waited >= cfg.stream_wait_s:
+            return None
+        await jf.sleep(1)
+        waited += 1
+
+
+async def _session(jf: Jellyfin, session_id: str) -> Optional[dict]:
+    for s in await jf.call("GET", "/Sessions") or []:
+        if s.get("Id") == session_id:
+            return s
+    return None
+
+
+def _snapshot(s: dict) -> dict:
+    st = s.get("PlayState") or {}
+    item = s.get("NowPlayingItem") or {}
+    return {"item": norm_id(item.get("Id")), "position_ms": int((st.get("PositionTicks") or 0) / TICKS_PER_MS),
+            "index": st.get("SubtitleStreamIndex"), "audio_index": st.get("AudioStreamIndex"),
+            "media_source": st.get("MediaSourceId"), "paused": bool(st.get("IsPaused"))}
+
+
+def _supports(s: dict, command: str) -> bool:
+    cmds = s.get("SupportedCommands") or (s.get("Capabilities") or {}).get("SupportedCommands") or []
+    return command in cmds
+
+
+async def _play_now(jf: Jellyfin, session_id: str, req: Request, snap: dict, index: int, start_ms: int) -> None:
+    params = {"playCommand": "PlayNow", "itemIds": req.item_id,
+              "startPositionTicks": max(0, start_ms) * TICKS_PER_MS, "subtitleStreamIndex": index,
+              "mediaSourceId": snap["media_source"] or req.item_id}
+    if snap["audio_index"] is not None:
+        params["audioStreamIndex"] = snap["audio_index"]       # do not change the language of the sound
+    await jf.call("POST", f"/Sessions/{session_id}/Playing", params=params)
+
+
+async def _do_toggle(jf, req, snap, s, index, cfg) -> bool:
+    if not _supports(s, "SetSubtitleStreamIndex"):
+        return False
+    for idx in (-1, index):
+        await jf.call("POST", f"/Sessions/{req.session_id}/Command",
+                      body={"Name": "SetSubtitleStreamIndex", "Arguments": {"Index": str(idx)}})
+    await jf.call("POST", f"/Sessions/{req.session_id}/Playing/Seek",
+                  params={"seekPositionTicks": max(0, snap["position_ms"] - 1000) * TICKS_PER_MS})
+    return True
+
+
+async def _do_replay(jf, req, snap, s, index, cfg) -> bool:
+    await _play_now(jf, req.session_id, req, snap, index, snap["position_ms"] - 2000)
+    return True
+
+
+async def _do_stop_resume(jf, req, snap, s, index, cfg) -> bool:
+    await jf.call("POST", f"/Sessions/{req.session_id}/Playing/Stop")
+    waited = 0.0
+    while waited < cfg.stop_wait_s:
+        cur = await _session(jf, req.session_id)
+        if cur is None or not cur.get("NowPlayingItem"):
+            break
+        await jf.sleep(1)
+        waited += 1
+    else:
+        raise PlayerError("jellyfin", "de speler stopte niet binnen 10 s")
+    await _play_now(jf, req.session_id, req, snap, index, snap["position_ms"] - 2000)
+    return True
+
+
+_DO = {"toggle": _do_toggle, "replay": _do_replay, "stop-resume": _do_stop_resume}
+
+
+def start_method(client: str, req: Request, cfg: Config) -> str:
+    """Where on the ladder to begin: what was asked, else what PLAYER_RELOAD says
+    for this client, else replay. An mkv is replaced as a new file (new inode), and
+    a player that keeps reading with range requests can get bytes of the new file
+    at offsets of the old one, so toggle is never used for it."""
+    asked = req.method
+    if asked == "auto":
+        known = {k.lower(): v for k, v in cfg.reload_by_client.items()}
+        asked = known.get((client or "").lower(), "replay")
+    if req.kind == "mkv" and asked == "toggle":
+        asked = "replay"
+    return asked
+
+
+async def refresh(jf: Jellyfin, req: Request, cfg: Config) -> dict:
+    """Everything after a save. Returns what the page needs to tell the user."""
+    if not ID_RE.match(req.session_id) or not ID_RE.match(req.item_id):
+        raise PlayerError("jellyfin", "ongeldig sessie- of item-id")
+    if req.method not in METHODS:
+        raise PlayerError("jellyfin", f"onbekende methode {req.method!r}")
+
+    idx = await _stream_index(jf, req, cfg)
+    if idx is None:
+        log.warning("jellyfin did not pick up the saved subtitle within %d s; the file is saved, "
+                    "restart playback by hand", int(cfg.stream_wait_s))
+        raise PlayerError("not_seen", "Jellyfin zag de ondertitel niet")
+
+    s = await _session(jf, req.session_id)
+    snap = _snapshot(s) if s else None
+    if s is None or snap["item"] != norm_id(req.item_id):
+        # The user went on to something else meanwhile; a command now would hit the wrong thing.
+        log.info("player refresh: session %s is not playing item %s any more, nothing done", req.session_id[:8], req.item_id[:8])
+        return {"ok": True, "skipped": "other_item", "index": idx, "method_used": None}
+
+    client = s.get("Client") or ""
+    first = start_method(client, req, cfg)
+    if first not in LADDER:
+        first = "replay"
+    ladder = LADDER[LADDER.index(first):]
+    old_index = snap["index"]
+    tried = []
+    for step, method in enumerate(ladder):
+        if step:
+            # A lower rung is more drastic (stop-resume stops the player). The
+            # verification took a while: look again at who is playing what
+            # before escalating, or we stop whatever the user started meanwhile.
+            cur = await _session(jf, req.session_id)
+            if cur is None or not cur.get("NowPlayingItem") or _snapshot(cur)["item"] != norm_id(req.item_id):
+                return _gave_way(idx, old_index, client, snap, tried, "other_item" if cur and cur.get("NowPlayingItem")
+                                 else "session_not_playing", method)
+            s = cur
+        started = await _DO[method](jf, req, snap, s, idx, cfg)
+        if not started:
+            tried.append(f"{method}:unsupported")
+            continue
+        await jf.sleep(cfg.verify_s)
+        now = await _session(jf, req.session_id)
+        ok, info = _verify(now, req, idx, snap, cfg)
+        log.info("player refresh: item=%s, client=%s, method=%s, index %s→%s, %s", req.item_id[:8], client,
+                 method, old_index, idx, "seen" if ok else info)
+        tried.append(f"{method}:{'ok' if ok else info}")
+        if method != "stop-resume" and info in ("other_item", "session_not_playing"):
+            # The user stopped or switched while we worked: that is not a failure of
+            # the method, and trying a harder one would hit their new playback.
+            return _gave_way(idx, old_index, client, snap, tried, info, method)
+        if ok:
+            return {"ok": True, "method_used": method, "index": idx, "old_index": old_index, "client": client,
+                    "position_ms": snap["position_ms"], "verified": True, "tried": tried}
+        if method == "stop-resume":
+            # Nothing is left to try. The player is stopped at Jellyfin's resume point.
+            return {"ok": True, "method_used": method, "index": idx, "old_index": old_index, "client": client,
+                    "position_ms": snap["position_ms"], "verified": False, "stopped": now is None or not (now or {}).get("NowPlayingItem"),
+                    "tried": tried}
+    log.warning("player refresh: no method worked for client %s (%s); the subtitle is saved, "
+                "restart playback by hand", client, ", ".join(tried))
+    return {"ok": False, "method_used": None, "index": idx, "client": client, "tried": tried,
+            "reason": "no_method_worked"}
+
+
+def _gave_way(idx, old_index, client, snap, tried, why, method) -> dict:
+    log.info("player refresh: %s after %s; no further methods tried (%s)", why, method, ", ".join(tried))
+    return {"ok": True, "skipped": why, "method_used": None, "index": idx, "old_index": old_index,
+            "client": client, "position_ms": snap["position_ms"], "tried": tried}
+
+
+def _verify(now: Optional[dict], req: Request, idx: int, before: dict, cfg: Config):
+    """Same item, the new subtitle index and a position within the tolerance of
+    where it was. Whether the client really shows the new times, the server cannot see."""
+    if now is None or not now.get("NowPlayingItem"):
+        return False, "session_not_playing"
+    cur = _snapshot(now)
+    if cur["item"] != norm_id(req.item_id):
+        return False, "other_item"
+    if cur["index"] != idx:
+        return False, f"index_is_{cur['index']}"
+    # The picture went on while we waited, unless it is paused; a step back (1-2 s) is well inside the tolerance.
+    expected = before["position_ms"] + (0 if cur["paused"] else int(cfg.verify_s * 1000))
+    if abs(cur["position_ms"] - expected) > cfg.position_tolerance_ms:
+        return False, f"position_off_{abs(cur['position_ms'] - expected) // 1000}s"
+    return True, "ok"

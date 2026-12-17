@@ -1,0 +1,42 @@
+# Desktop with the GPU (systemd USER unit): ~/.config/systemd/user/subtitle-align.service
+# It must be a user unit with exactly this name: ga-gate, the program that shares
+# the GPU, only accepts a claim from a process in subtitle-align.service of the
+# same user. Replace the <placeholders>; the account needs lingering
+# (loginctl enable-linger) so it runs without a login session.
+[Unit]
+Description=subtitle-sync alignment worker (GPU through ga-gate)
+After=network-online.target ga-gate.service
+OnFailure=subtitle-align-failed@%n.service
+StartLimitIntervalSec=600
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/subtitle-align
+# ALIGN_BIND=<LAN address of this machine>:8092, HA_WEBHOOK_URL=... and ALIGN_LOCAL_LABEL=<name of this machine>; mode 600.
+# The token itself is in its own file (below), never in the environment, where
+# /proc and systemctl show would reveal it.
+EnvironmentFile=%h/.config/subtitle-align/env
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
+# The process in this unit is small (no torch); the computing child lives in the
+# same cgroup, which is how ga-gate knows it belongs to the claim.
+ExecStart=%h/subtitle-align/venv/bin/python %h/subtitle-align/code/align_worker.py --gpu \
+    --models %h/subtitle-align/models --token-file %h/.config/subtitle-align/token \
+    --cache-dir %h/.cache/subtitle-align --threads 6
+ExecStartPost=-%h/subtitle-align/venv/bin/python %h/subtitle-align/code/notify.py recovered %n
+Restart=on-failure
+RestartSec=10
+MemoryMax=8G
+Nice=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+# Created by systemd and writable despite ProtectHome=read-only (a missing path in
+# ReadWritePaths= would fail the start with 226/NAMESPACE on a fresh install).
+# User units need systemd 254 or newer for these two; the state directory
+# holds the "reported" flags of notify.py, the same one subtitle-align-failed@ uses.
+CacheDirectory=subtitle-align
+StateDirectory=subtitle-sync
+
+[Install]
+WantedBy=default.target

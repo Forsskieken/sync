@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""align_worker - HTTP front of the alignment compute (route B).
+
+One program, two places, one protocol:
+
+  local    CPU. Socket-activated by systemd on a Unix socket, stops itself after
+           10 minutes without work. No token: the socket's file mode decides.
+  remote   GPU. Listens on one LAN address (TCP) behind a token, runs all the
+           time (the process is small), takes the GPU through ga-gate for the
+           duration of a job.
+
+  GET  /healthz            {"ok", "device", "busy", "version"}; never needs the token
+  HEAD /audio/<sha256>     200 when that audio is in the cache, else 404
+  POST /align              multipart: `meta` (JSON) and optionally `audio` (FLAC);
+                           the answer is a stream of JSON lines, one per cue, and
+                           a last line {"done": true|false, ...}
+
+This process never imports torch. The computing happens in a child
+(align_compute.py) that has stopped completely before the GPU is given back:
+a CUDA context holds memory for as long as its process lives, even after
+empty_cache(), and ga-gate treats a process still on the card 30 s after the
+release as a foreign program and stops ga-llm for it.
+
+Only the standard library: the venv on the GPU machine has no web framework, and one
+endpoint with one job at a time does not need one.
+"""
+
+import argparse
+import email.policy
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+import shutil
+import socket
+import socketserver
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
+from pathlib import Path
+from typing import Optional
+
+import gpu_claim
+
+log = logging.getLogger("subtitle-align")
+
+VERSION = "1"
+MAX_BODY = 100 * 1024 * 1024        # audio of 42 min is ~30 MB as FLAC; 100 MB is generous
+MAX_MS = 6 * 3600 * 1000            # nothing we align is longer than 6 hours
+MAX_CUES = 5000
+MAX_TEXT = 500
+SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+JOB_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+HOLDER = "subtitle-sync"            # fixed in ga-gate's holder list
+CACHE_MAX_BYTES = 2 * 1024 ** 3
+# ga-gate ends a claim after 10 minutes whatever we say. Stop at 8 so that we
+# are the ones who end the job, with a clear reason, and not ga-gate.
+GPU_MAX_S = 8 * 60
+CPU_MAX_S = 3 * 3600
+RENEW_EVERY_S = 10                  # the lease lasts 30 s: three tries fit in it
+CLAIM_TIMEOUT_S = 60                # ga-gate has to stop ga-llm first, which takes a while
+
+
+class BadRequest(ValueError):
+    pass
+
+
+def _int(v, lo, hi, what):
+    if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
+        raise BadRequest(f"{what} must be an integer {lo}..{hi}")
+    return v
+
+
+def validate_meta(m) -> dict:
+    """The meta field comes from the network: check every field, refuse unknown ones."""
+    if not isinstance(m, dict):
+        raise BadRequest("meta must be an object")
+    allowed = {"job_id", "audio_sha256", "from_ms", "window_ms", "cues", "todo", "shift_ms"}
+    extra = set(m) - allowed
+    if extra:
+        raise BadRequest(f"unknown meta field(s): {sorted(extra)[:3]}")
+    if not isinstance(m.get("job_id"), str) or not JOB_RE.match(m["job_id"]):
+        raise BadRequest("job_id must match [A-Za-z0-9-]{1,64}")
+    if not isinstance(m.get("audio_sha256"), str) or not SHA_RE.match(m["audio_sha256"]):
+        raise BadRequest("audio_sha256 must be 64 hex characters")
+    out = {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"],
+           "from_ms": _int(m.get("from_ms"), 0, MAX_MS, "from_ms"),
+           "window_ms": _int(m.get("window_ms"), 1000, 60000, "window_ms"),
+           "shift_ms": _int(m.get("shift_ms", 0), -MAX_MS, MAX_MS, "shift_ms")}
+    cues = m.get("cues")
+    if not isinstance(cues, list) or not 1 <= len(cues) <= MAX_CUES:
+        raise BadRequest(f"cues must be a list of 1..{MAX_CUES}")
+    seen, clean = set(), []
+    for c in cues:
+        if not isinstance(c, dict) or set(c) != {"i", "start", "end", "text"}:
+            raise BadRequest("every cue needs exactly i, start, end, text")
+        i = _int(c["i"], 0, 10 ** 6, "cue i")
+        if i in seen:
+            raise BadRequest(f"duplicate cue i {i}")
+        seen.add(i)
+        if not isinstance(c["text"], str) or len(c["text"]) > MAX_TEXT:
+            raise BadRequest(f"cue text must be a string of at most {MAX_TEXT} characters")
+        clean.append({"i": i, "start": _int(c["start"], 0, MAX_MS, "cue start"),
+                      "end": _int(c["end"], 0, MAX_MS, "cue end"), "text": c["text"]})
+    out["cues"] = clean
+    if "todo" in m:
+        todo = m["todo"]
+        if not isinstance(todo, list) or len(todo) > MAX_CUES:
+            raise BadRequest("todo must be a list")
+        out["todo"] = [_int(t, 0, 10 ** 6, "todo entry") for t in todo]
+        if not set(out["todo"]) <= seen:
+            raise BadRequest("todo names a cue that is not in cues")
+    return out
+
+
+def parse_multipart(content_type: str, body: bytes) -> dict:
+    """{field name: bytes}. The standard `email` parser instead of the removed
+    `cgi` module; the header is untrusted, so only a multipart type is passed on."""
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise BadRequest("Content-Type must be multipart/form-data")
+    msg = BytesParser(policy=email.policy.HTTP).parsebytes(
+        b"MIME-Version: 1.0\r\nContent-Type: " + content_type.encode("latin-1", "replace") + b"\r\n\r\n" + body)
+    if not msg.is_multipart():
+        raise BadRequest("no multipart body")
+    fields = {}
+    for part in msg.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if name not in ("meta", "audio"):
+            raise BadRequest("unknown multipart field")
+        if name in fields:
+            raise BadRequest(f"duplicate field {name}")
+        fields[name] = part.get_payload(decode=True) or b""
+    return fields
+
+
+def verify_models(models: Path) -> Optional[str]:
+    """None when the route-B model matches SHA256SUMS, else why not. Only the
+    entries of the model we load: the file also lists the measurement-only models."""
+    sums = models / "SHA256SUMS"
+    try:
+        lines = sums.read_text().splitlines()
+    except OSError as e:
+        return f"cannot read {sums}: {e.strerror}"
+    wanted = [ln.split(None, 1) for ln in lines if "cohere-transcribe-2.0-nano" in ln]
+    if not wanted:
+        return f"{sums} lists no cohere-transcribe-2.0-nano file; run install-align.sh"
+    for digest, rel in wanted:
+        f = (models / rel.strip().lstrip("*")).resolve()
+        if models.resolve() not in f.parents:
+            return f"{sums} names a file outside the model directory"
+        try:
+            h = hashlib.sha256()
+            with f.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError as e:
+            return f"model file {f.name} unreadable: {e.strerror}; run install-align.sh"
+        if h.hexdigest() != digest:
+            return f"model file {f.name} does not match SHA256SUMS; run install-align.sh"
+    return None
+
+
+class Config:
+    def __init__(self, **kw):
+        self.gpu = False
+        self.token: Optional[str] = None
+        self.models = Path(".")
+        self.cache = Path(".")
+        self.threads = 8
+        self.idle_exit = 0
+        self.compute_cmd = [sys.executable, str(Path(__file__).with_name("align_compute.py"))]
+        self.gpu_max_s = GPU_MAX_S
+        self.cpu_max_s = CPU_MAX_S
+        self.renew_every_s = RENEW_EVERY_S
+        self.claim_timeout_s = CLAIM_TIMEOUT_S
+        self.model_error: Optional[str] = None
+        self.__dict__.update(kw)
+
+
+class State:
+    """What the handler threads share."""
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.job_lock = threading.Lock()        # one job at a time, GPU or not
+        self.last_activity = time.monotonic()
+
+    def touch(self):
+        self.last_activity = time.monotonic()
+
+
+def prune_cache(cache: Path, keep: Path) -> None:
+    """Oldest audio first, until under the limit: the GPU machine keeps at most 2 GB."""
+    files = sorted((f for f in cache.glob("*.flac") if f != keep), key=lambda f: f.stat().st_mtime)
+    total = sum(f.stat().st_size for f in files) + (keep.stat().st_size if keep.exists() else 0)
+    while files and total > CACHE_MAX_BYTES:
+        f = files.pop(0)
+        try:
+            total -= f.stat().st_size
+            f.unlink()
+            log.info("cache: removed %s to stay under %d MB", f.name, CACHE_MAX_BYTES >> 20)
+        except OSError as e:
+            log.warning("cache: could not remove %s: %s", f.name, e.strerror)
+
+
+def stop_child(proc: subprocess.Popen) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "align-worker/" + VERSION
+    timeout = 120                      # a client that stops sending does not hold a thread forever
+    state: State
+
+    def log_message(self, fmt, *args):   # noqa: A003 - base class API
+        # The default writes client_address[0], which does not exist on a Unix
+        # socket, and puts every request in the journal. Our own lines say more.
+        log.debug("http: " + fmt, *args)
+
+    # ---- helpers
+    def _json(self, status: int, obj: dict, close: bool = False) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        if close:
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _authorized(self) -> bool:
+        token = self.state.cfg.token
+        if token is None:
+            return True
+        got = self.headers.get("Authorization", "")
+        ok = got.startswith("Bearer ") and hmac.compare_digest(got[7:].encode(), token.encode())
+        if not ok:
+            log.warning("request refused: missing or wrong token (%s %s)", self.command, self.path.split("?")[0][:40])
+            self._json(401, {"reason": "token missing or wrong"}, close=True)
+        return ok
+
+    # ---- routes
+    def do_GET(self):  # noqa: N802
+        self.state.touch()
+        if self.path != "/healthz":
+            return self._json(404, {"reason": "not found"})
+        cfg = self.state.cfg
+        body = {"ok": cfg.model_error is None, "device": "cuda" if cfg.gpu else "cpu",
+                "busy": self.state.job_lock.locked(), "version": VERSION}
+        if cfg.model_error:
+            body["reason"] = cfg.model_error
+        self._json(200 if body["ok"] else 503, body)
+
+    def do_HEAD(self):  # noqa: N802
+        self.state.touch()
+        if not self._authorized():
+            return
+        m = re.fullmatch(r"/audio/([0-9a-f]{64})", self.path)
+        if not m:
+            return self._json(400, {"reason": "bad audio hash"})
+        f = self.state.cfg.cache / f"{m.group(1)}.flac"
+        if f.is_file():
+            os.utime(f)                    # recently used = last to be pruned
+            self.send_response(200)
+            self.send_header("Content-Length", str(f.stat().st_size))
+            self.end_headers()
+        else:
+            self._json(404, {"reason": "not cached"})
+
+    def do_POST(self):  # noqa: N802
+        self.state.touch()
+        try:
+            if self.path != "/align":
+                return self._json(404, {"reason": "not found"})
+            if not self._authorized():
+                return
+            self._align()
+        finally:
+            self.state.touch()
+
+    def _align(self):
+        st, cfg = self.state, self.state.cfg
+        if cfg.model_error:
+            return self._json(503, {"reason": cfg.model_error}, close=True)
+        # Take the job slot before reading 30 MB of audio that would only be thrown away.
+        if not st.job_lock.acquire(blocking=False):
+            return self._json(409, {"reason": "busy", "holder": "another alignment job"}, close=True)
+        try:
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._json(400, {"reason": "Content-Length required"}, close=True)
+            if length <= 0 or length > MAX_BODY:
+                return self._json(413 if length > MAX_BODY else 400,
+                                  {"reason": f"body must be 1..{MAX_BODY} bytes"}, close=True)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return self._json(400, {"reason": "body shorter than Content-Length"}, close=True)
+            try:
+                fields = parse_multipart(self.headers.get("Content-Type", ""), body)
+                if "meta" not in fields:
+                    raise BadRequest("meta field missing")
+                try:
+                    meta = validate_meta(json.loads(fields["meta"]))
+                except (ValueError, UnicodeDecodeError) as e:
+                    raise BadRequest(f"meta: {e}") from e
+                audio = self._store_audio(meta["audio_sha256"], fields.get("audio"))
+            except BadRequest as e:
+                log.warning("bad request refused: %s", e)
+                return self._json(400, {"reason": str(e)}, close=True)
+            except FileNotFoundError:
+                return self._json(404, {"reason": "audio not cached; send it with the request"}, close=True)
+            self._run(meta, audio)
+        finally:
+            st.job_lock.release()
+
+    def _store_audio(self, sha: str, data: Optional[bytes]) -> Path:
+        cache = self.state.cfg.cache
+        dest = cache / f"{sha}.flac"            # the name is the validated hash, never a path from outside
+        if data is None:
+            if not dest.is_file():
+                raise FileNotFoundError(dest.name)
+            os.utime(dest)
+            return dest
+        if hashlib.sha256(data).hexdigest() != sha:
+            raise BadRequest("audio does not match audio_sha256")
+        if not data.startswith(b"fLaC"):
+            raise BadRequest("audio is not FLAC")
+        tmp = cache / f".{sha}.{os.getpid()}.part"
+        tmp.write_bytes(data)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, dest)
+        prune_cache(cache, dest)
+        return dest
+
+    # ---- the job
+    def _run(self, meta: dict, audio: Path) -> None:
+        cfg, job = self.state.cfg, meta["job_id"]
+        claimed = lost = False
+        waited = 0.0
+        if cfg.gpu:
+            t0 = time.monotonic()
+            try:
+                gpu_claim.claim(HOLDER, job, cfg.claim_timeout_s)
+            except gpu_claim.GateBusy as e:
+                log.warning("claim refused (409) job=%s holder=%s: %s", job, e.holder or e.pid, e)
+                return self._json(409, {"reason": "gpu busy", "holder": e.holder or (f"pid {e.pid}" if e.pid else ""),
+                                        "since": e.since}, close=True)
+            except gpu_claim.GateError as e:
+                log.error("claim failed job=%s: %s. Nothing was written; the CPU worker takes over.", job, e)
+                return self._json(503, {"reason": f"gpu claim failed: {e}"}, close=True)
+            claimed, waited = True, time.monotonic() - t0
+            log.info("claim granted job=%s after %.1f s", job, waited)
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        workdir = Path(tempfile.mkdtemp(prefix="job-", dir=cfg.cache))
+        proc = None
+        stop = threading.Event()
+        flags = {"limit": False, "lost": False, "gone": False}
+
+        def kill(why: str) -> None:
+            flags[why] = True
+            if proc is not None:
+                stop_child(proc)
+
+        timer = threading.Timer(cfg.gpu_max_s if cfg.gpu else cfg.cpu_max_s, kill, args=("limit",))
+        timer.daemon = True
+        renewer = None
+        final = None
+        try:
+            meta_file = workdir / "job.json"
+            meta_file.write_text(json.dumps({k: meta[k] for k in
+                                             ("from_ms", "window_ms", "cues", "todo", "shift_ms") if k in meta}))
+            os.chmod(meta_file, 0o600)
+            env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
+                       OMP_NUM_THREADS=str(cfg.threads))
+            cmd = cfg.compute_cmd + ["--meta", str(meta_file), "--audio", str(audio),
+                                     "--models", str(cfg.models), "--device", "cuda" if cfg.gpu else "cpu",
+                                     "--threads", str(cfg.threads), "--parent-pid", str(os.getpid())]
+            # Argument list, no shell: the job id and paths never pass through one.
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env, text=True, bufsize=1)
+            timer.start()
+            if claimed:
+                renewer = threading.Thread(target=self._renew_loop, args=(job, stop, kill, flags), daemon=True)
+                renewer.start()
+            final = self._pump(proc, job, flags)
+        except BaseException as e:  # noqa: BLE001 - the stream must end with a line whatever happened
+            log.exception("job=%s failed in the worker itself", job)
+            final = {"done": False, "error": f"worker error: {type(e).__name__}: {e}"[:300], "retryable": True}
+            if proc is not None:
+                stop_child(proc)
+        finally:
+            timer.cancel()
+            stop.set()
+            if proc is not None:
+                stop_child(proc)        # no-op when it already ended; guarantees "gone" before the release
+                proc.stdout.close()
+            if renewer is not None:
+                renewer.join(15)
+            shutil.rmtree(workdir, ignore_errors=True)
+            if claimed and not flags["lost"]:
+                try:
+                    gpu_claim.release(HOLDER, job)
+                    log.info("claim released job=%s", job)
+                except gpu_claim.GateError as e:
+                    log.error("release failed job=%s: %s. ga-gate ends the claim by itself after the lease (30 s).", job, e)
+        if flags["limit"]:
+            final = {"done": False, "error": "gpu time limit" if cfg.gpu else "cpu time limit", "retryable": True}
+        elif flags["lost"]:
+            final = {"done": False, "error": "gpu claim lost", "retryable": True}
+        if final.get("done") is False:
+            log.error("job=%s failed: %s. Nothing was written%s.", job, final.get("error"),
+                      "; the CPU worker takes over" if cfg.gpu else "")
+        else:
+            log.info("job=%s done: %s cues, rtf %s, load %s s, peak rss %s MiB, device %s", job,
+                     final.get("processed"), final.get("rtf"), final.get("load_s"),
+                     final.get("peak_rss_mib"), final.get("device"))
+        if not flags["gone"]:
+            self._line(final, flags)
+
+    def _line(self, obj: dict, flags: dict) -> None:
+        try:
+            self.wfile.write(json.dumps(obj, separators=(",", ":")).encode() + b"\n")
+            self.wfile.flush()
+        except OSError:
+            flags["gone"] = True
+
+    def _pump(self, proc: subprocess.Popen, job: str, flags: dict) -> dict:
+        """Forward the child's cue lines to the client until the child ends; return the last line."""
+        last_done = None
+        for raw in proc.stdout:
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                log.warning("job=%s: unreadable line from the compute process, ignored (%d bytes)", job, len(raw))
+                continue
+            if "i" in msg and "status" in msg:
+                self._line(msg, flags)
+                if flags["gone"]:
+                    # The client left (the web service gave up or restarted): nobody wants the rest.
+                    log.warning("job=%s: client went away, stopping the compute process", job)
+                    stop_child(proc)
+                    break
+            elif msg.get("event") == "loaded":
+                log.info("job=%s model loaded in %s s on %s, rss %s MiB", job, msg.get("load_s"),
+                         msg.get("device"), msg.get("rss_mib"))
+            elif "done" in msg:
+                last_done = msg
+        code = proc.wait()
+        if last_done is not None and (last_done.get("done") or code != 0):
+            return last_done
+        if code != 0:
+            return {"done": False, "error": f"compute process exited with code {code}", "retryable": True}
+        return last_done or {"done": False, "error": "compute process ended without a result line", "retryable": True}
+
+    def _renew_loop(self, job: str, stop: threading.Event, kill, flags: dict) -> None:
+        failures = 0
+        while not stop.wait(self.state.cfg.renew_every_s):
+            try:
+                gpu_claim.renew(HOLDER, job)
+                failures = 0
+            except gpu_claim.GateBusy as e:
+                # A 409 on a renewal means the card is gone; releasing would be wrong.
+                log.error("renewal refused job=%s (%s): the claim is lost, stopping the compute process", job, e)
+                kill("lost")
+                return
+            except gpu_claim.GateError as e:
+                failures += 1
+                log.warning("renewal failed job=%s (%d in a row): %s", job, failures, e)
+                if failures >= 2:
+                    # The lease (30 s) is about to run out; better to stop than to keep computing without a claim.
+                    log.error("job=%s: two renewals failed, stopping the compute process", job)
+                    kill("lost")
+                    return
+
+
+# ------------------------------------------------------------------ servers
+
+class _Mixin:
+    daemon_threads = True
+    block_on_close = False
+
+
+class TcpServer(_Mixin, ThreadingHTTPServer):
+    pass
+
+
+class UnixServer(_Mixin, socketserver.ThreadingMixIn, HTTPServer):
+    address_family = socket.AF_UNIX
+
+    def __init__(self, handler, path: Optional[str] = None, fd: Optional[int] = None):
+        super().__init__(path or "", handler, bind_and_activate=False)
+        if fd is not None:
+            self.socket.close()
+            self.socket = socket.socket(fileno=fd)       # systemd already bound and listens
+        else:
+            if os.path.exists(path):
+                os.unlink(path)
+            old = os.umask(0o117)                         # socket mode 660: owner and group
+            try:
+                self.socket.bind(path)
+            finally:
+                os.umask(old)
+            self.socket.listen(8)
+        self.server_name, self.server_port = "unix", 0
+
+    def server_bind(self):
+        pass
+
+    def server_activate(self):
+        pass
+
+
+def read_token(path: Path) -> str:
+    """The token file must be private: a world-readable one is as good as none."""
+    st = path.stat()
+    if st.st_mode & (stat.S_IRWXG | stat.S_IRWXO):
+        raise SystemExit(f"align_worker: {path} has mode {stat.S_IMODE(st.st_mode):o}; it must be 600")
+    token = path.read_text().strip()
+    if len(token) < 32:
+        raise SystemExit(f"align_worker: the token in {path} is shorter than 32 characters")
+    return token
+
+
+def serve(cfg: Config, server, state: State, idle_exit: int) -> int:
+    Handler.state = state
+    server.RequestHandlerClass = Handler
+    server.timeout = 5
+    while True:
+        server.handle_request()
+        if idle_exit and not state.job_lock.locked() and time.monotonic() - state.last_activity > idle_exit:
+            log.info("idle for %d s, stopping (socket activation starts me again)", idle_exit)
+            return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--gpu", action="store_true", help="compute on the GPU through ga-gate (the GPU machine)")
+    ap.add_argument("--bind", default=os.environ.get("ALIGN_BIND"), help="HOST:PORT for TCP (needs --token-file)")
+    ap.add_argument("--unix-socket", help="bind this Unix socket myself (tests, manual runs)")
+    ap.add_argument("--token-file", default=os.environ.get("ALIGN_TOKEN_FILE"))
+    ap.add_argument("--models", default=os.environ.get("ALIGN_MODELS"), required=not os.environ.get("ALIGN_MODELS"))
+    ap.add_argument("--cache-dir", default=os.environ.get("CACHE_DIRECTORY") or os.environ.get("ALIGN_CACHE"))
+    ap.add_argument("--threads", type=int, default=int(os.environ.get("OMP_NUM_THREADS", "8")))
+    ap.add_argument("--idle-exit", type=int, default=0, help="stop after this many idle seconds (0 = never)")
+    args = ap.parse_args(argv)
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO").upper(),
+                        format="%(levelname)s %(name)s %(message)s")
+
+    if not args.cache_dir:
+        raise SystemExit("align_worker: no cache directory (--cache-dir, ALIGN_CACHE or CACHE_DIRECTORY)")
+    cache = Path(args.cache_dir)
+    cache.mkdir(parents=True, exist_ok=True)
+    os.chmod(cache, 0o700)
+    cfg = Config(gpu=args.gpu, models=Path(args.models), cache=cache, threads=args.threads)
+
+    # systemd passes a ready socket as fd 3 when LISTEN_PID is us.
+    activated = os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1"
+    if args.bind:
+        host, _, port = args.bind.rpartition(":")
+        if host in ("", "0.0.0.0", "::", "*") or not port.isdigit():
+            raise SystemExit(f"align_worker: --bind {args.bind!r}: give one LAN address as HOST:PORT, not a wildcard")
+        if not args.token_file:
+            raise SystemExit("align_worker: TCP needs --token-file; there is no token-less network mode")
+        cfg.token = read_token(Path(args.token_file))
+        server = TcpServer((host, int(port)), Handler)
+        where = f"tcp {host}:{port}"
+    elif activated:
+        server, where = UnixServer(Handler, fd=3), "systemd socket (fd 3)"
+    elif args.unix_socket:
+        server, where = UnixServer(Handler, path=args.unix_socket), f"unix {args.unix_socket}"
+    else:
+        raise SystemExit("align_worker: nothing to listen on: --bind, --unix-socket or socket activation")
+
+    cfg.model_error = verify_models(cfg.models)
+    if cfg.model_error:
+        # Keep running: /healthz says why, so the page shows a reason and the CPU worker takes over.
+        log.error("model check failed: %s. /align will answer 503 until this is fixed.", cfg.model_error)
+    log.info("align worker %s on %s, device %s, models %s", VERSION, where, "cuda" if cfg.gpu else "cpu", cfg.models)
+    return serve(cfg, server, State(cfg), args.idle_exit)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

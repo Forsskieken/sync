@@ -1,0 +1,2218 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0A0A0F">
+<title>sync</title>
+<style>
+:root{
+  --bg:#0A0A0F; --surface:#15151E; --raised:#1E1E2A;
+  --line:#2A2A38; --text:#E4E4EC; --dim:#7B7B90;
+  --yellow:#FFD84D; --cyan:#4DD8FF; --green:#5BE87F; --red:#FF6B6B;
+  --mono:ui-monospace,"JetBrains Mono","Roboto Mono","DejaVu Sans Mono",monospace;
+  --sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+}
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;
+  touch-action:manipulation}
+body{
+  background:var(--bg);color:var(--text);font-family:var(--sans);
+  font-size:15px;line-height:1.45;
+  padding:12px 12px calc(12px + env(safe-area-inset-bottom));
+  max-width:560px;margin:0 auto;
+}
+.eyebrow{
+  font:600 10px/1 var(--sans);letter-spacing:.14em;text-transform:uppercase;
+  color:var(--dim);
+}
+
+/* ---- header ---- */
+header{display:flex;align-items:center;gap:10px;margin-bottom:14px}
+.brand{font:700 15px/1 var(--mono);letter-spacing:.1em;color:var(--yellow)}
+.dot{width:7px;height:7px;border-radius:50%;background:var(--dim);flex:none}
+.dot.live{background:var(--green);box-shadow:0 0 8px var(--green)}
+.dot.err{background:var(--red)}
+.seg{display:flex;margin-left:auto;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.seg button{
+  background:transparent;border:0;color:var(--dim);font:600 12px/1 var(--sans);
+  padding:8px 14px;cursor:pointer;
+}
+.seg button[aria-pressed="true"]{background:var(--raised);color:var(--text)}
+
+/* ---- panels ---- */
+.panel{
+  background:var(--surface);border:1px solid var(--line);
+  border-radius:10px;padding:14px;margin-bottom:10px;
+}
+.now{font:600 14px/1.3 var(--sans);color:var(--text);
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.meta{font:400 12px/1.4 var(--sans);color:var(--dim);margin-top:3px}
+
+/* ---- timecode ---- */
+.clock{display:flex;align-items:baseline;gap:10px;justify-content:center;padding:4px 0}
+.tc{font:700 32px/1 var(--mono);letter-spacing:.02em;font-variant-numeric:tabular-nums}
+.tc .frac{color:var(--dim);font-size:20px}
+
+/* ---- signature: de ondertitel zoals hij op het scherm staat ---- */
+.tele{
+  background:#000;border:1px solid var(--line);border-radius:8px;
+  min-height:88px;display:flex;align-items:center;justify-content:center;
+  padding:14px 12px;text-align:center;
+}
+.tele p{
+  font:700 17px/1.5 var(--mono);color:var(--yellow);
+  letter-spacing:.01em;white-space:pre-wrap;
+}
+.tele p.gap{color:#3A3A48;font-weight:400;letter-spacing:.16em;font-size:12px}
+
+/* ---- offset ---- */
+.offset{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.offset .val{font:700 26px/1 var(--mono);font-variant-numeric:tabular-nums;color:var(--dim)}
+.offset .val.on{color:var(--cyan)}
+
+/* ---- knoppen ---- */
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.grid.six{grid-template-columns:repeat(6,1fr)}
+button.nudge{
+  background:var(--raised);border:1px solid var(--line);border-radius:8px;
+  color:var(--text);font:600 15px/1 var(--mono);
+  min-height:56px;cursor:pointer;padding:0 2px;
+  display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;
+  font-variant-numeric:tabular-nums;
+}
+button.nudge i{font:400 9px/1 var(--mono);font-style:normal;
+  letter-spacing:.06em;opacity:.55}
+@media (max-width:400px){
+  button.nudge{font-size:13px}
+  button.nudge i{font-size:8px}
+}
+button.nudge:active{background:#2A2A3C;border-color:var(--cyan)}
+button.nudge.minus{color:var(--cyan)}
+button.nudge.plus{color:var(--yellow)}
+.grid.four{grid-template-columns:repeat(4,1fr)}
+button.act{
+  background:var(--raised);border:1px solid var(--line);border-radius:8px;
+  color:var(--text);font:600 13px/1 var(--sans);min-height:48px;cursor:pointer;
+}
+button.act:disabled{opacity:.35;cursor:default}
+button.act.primary{background:var(--yellow);border-color:var(--yellow);color:#0A0A0F}
+button.act.primary:disabled{background:var(--raised);border-color:var(--line);color:var(--text)}
+button.act:active:not(:disabled){filter:brightness(1.15)}
+
+/* ---- scope ---- */
+.scope{display:flex;gap:8px;margin-bottom:10px}
+.scope button{
+  flex:1;background:transparent;border:1px solid var(--line);border-radius:8px;
+  color:var(--dim);font:600 12px/1.3 var(--sans);padding:10px 6px;cursor:pointer;
+}
+.scope button[aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan);background:#101824}
+.scope small{display:block;font-weight:400;font-size:10px;opacity:.7;margin-top:2px}
+
+/* ---- framerate ---- */
+details.fps{padding:0}
+details.fps summary{padding:14px}
+details.fps[open] summary{border-bottom:1px solid var(--line)}
+#fpsHint{font:400 10px/1 var(--mono);color:var(--cyan);letter-spacing:0;
+  text-transform:none;margin-left:6px}
+.fpsGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:14px 14px 0}
+.fpsGrid label{font:600 10px/1 var(--sans);letter-spacing:.14em;
+  text-transform:uppercase;color:var(--dim);display:block}
+.fpsGrid select{width:100%;margin-top:6px}
+.fpsFoot{display:flex;align-items:center;gap:10px;padding:12px 14px}
+.fpsFoot .act{flex:none;padding:0 18px}
+.factor{flex:1;font:700 20px/1 var(--mono);font-variant-numeric:tabular-nums;
+  color:var(--dim)}
+.factor.on{color:var(--cyan)}
+.fpsNote{font:400 11px/1.4 var(--sans);color:var(--dim);padding:0 14px 14px}
+
+/* ---- cue list ---- */
+details summary{
+  cursor:pointer;list-style:none;padding:10px 0;
+  font:600 11px/1 var(--sans);letter-spacing:.1em;text-transform:uppercase;color:var(--dim);
+}
+details summary::-webkit-details-marker{display:none}
+.cues{max-height:280px;overflow-y:auto;border:1px solid var(--line);border-radius:8px}
+.cue{display:flex;gap:10px;padding:8px 10px;border-bottom:1px solid #20202C;cursor:pointer}
+.cue:last-child{border-bottom:0}
+.cue .n{font:400 11px/1.6 var(--mono);color:#454558;min-width:30px;text-align:right}
+.cue .t{font:400 11px/1.6 var(--mono);color:var(--dim);white-space:nowrap}
+.cue .x{font:400 12px/1.5 var(--sans);color:var(--text);overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap;flex:1}
+.cue.here{background:#1A1A26}
+.cue.here .x{color:var(--yellow)}
+.cue.moved .t{color:var(--cyan)}
+
+/* ---- bladeren ---- */
+.row{display:flex;gap:8px;margin-bottom:8px}
+input[type=text],select{
+  flex:1;background:var(--bg);border:1px solid var(--line);border-radius:8px;
+  color:var(--text);font:400 13px/1 var(--mono);padding:11px 10px;min-width:0;
+}
+audio{width:100%;margin-top:8px}
+.list{max-height:220px;overflow-y:auto;margin-top:8px}
+.item{
+  border-bottom:1px solid #20202C;padding:10px 8px;cursor:pointer;
+  display:flex;align-items:center;gap:8px;
+  border-left:2px solid transparent;
+  font:400 13px/1.4 var(--sans);color:var(--text);
+  user-select:none;-webkit-user-select:none;
+}
+.item .k{color:#454558;font-family:var(--mono);font-size:10px;
+  letter-spacing:.08em;min-width:24px}
+.item .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.item:hover .nm{color:var(--cyan)}
+.item.sel{background:#101824;border-left-color:var(--cyan)}
+.item.sel .nm{color:var(--cyan);font-weight:600}
+.item.sel .k{color:var(--cyan)}
+.item.open{background:#1A1A26;border-left-color:var(--yellow)}
+.item.open .nm{color:var(--yellow);font-weight:600}
+.item.open .k{color:var(--yellow)}
+
+/* ---- voortgang ---- */
+.prog{padding:0 8px 10px;border-bottom:1px solid #20202C}
+.prog .bar{height:4px;background:#20202C;border-radius:2px;overflow:hidden}
+.prog .fill{height:100%;width:0;background:var(--cyan);transition:width .3s linear}
+.prog.done .fill{background:var(--green)}
+.prog.err .fill{background:var(--red);width:100%!important}
+.prog .lbl{display:flex;justify-content:space-between;gap:8px;
+  font:400 10px/1.6 var(--mono);color:var(--dim);margin-bottom:4px}
+.prog .lbl b{font-weight:600;color:var(--cyan)}
+.prog.err .lbl{color:var(--red)}
+
+/* ---- MKV: taalregel en tegels ---- */
+.langLine{
+  font:600 13px/1.4 var(--sans);color:var(--cyan);cursor:pointer;
+  padding:2px 0;
+}
+.langTiles{margin-top:8px}
+.langTiles .grid{margin-bottom:8px}
+
+/* ---- MKV: waarschuwing vóór de ASS/SSA-bevestiging ---- */
+.saveWarn{
+  font:600 12px/1.4 var(--sans);color:var(--red);
+  text-align:center;margin-bottom:8px;
+}
+
+.toast{
+  position:fixed;left:50%;bottom:18px;transform:translateX(-50%);
+  background:var(--raised);border:1px solid var(--line);border-radius:8px;
+  padding:10px 16px;font:500 13px/1 var(--sans);
+  opacity:0;pointer-events:none;transition:opacity .18s;z-index:10;
+  max-width:90vw;text-align:center;
+}
+.toast.show{opacity:1}
+.toast.err{border-color:var(--red);color:var(--red)}
+.toast.ok{border-color:var(--green);color:var(--green)}
+
+/* ---- menu (instellingen) ---- */
+.menuBtn{
+  background:transparent;border:1px solid var(--line);border-radius:6px;color:var(--dim);
+  font:600 16px/1 var(--sans);padding:6px 11px;cursor:pointer;min-height:32px;
+}
+.menuBtn[aria-pressed="true"]{background:var(--raised);color:var(--text)}
+.setting{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid #20202C}
+.setting:last-of-type{border-bottom:0}
+.setting .lab{flex:1;font:500 13px/1.3 var(--sans);color:var(--text)}
+.setting .lab small{display:block;font:400 10px/1.3 var(--sans);color:var(--dim)}
+.setting .v{min-width:100px;text-align:center;font:700 14px/1 var(--mono);color:var(--cyan);
+  font-variant-numeric:tabular-nums}
+.setting .v.dflt{color:var(--dim)}
+button.tile{
+  background:var(--raised);border:1px solid var(--line);border-radius:8px;color:var(--text);
+  font:700 18px/1 var(--mono);min-width:48px;min-height:48px;cursor:pointer;
+}
+button.tile:active{background:#2A2A3C;border-color:var(--cyan)}
+button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
+
+/* ---- uitlijnen ---- */
+.alignHint{font:400 12px/1.4 var(--sans);color:var(--dim);margin-top:6px}
+.alignSum{font:600 13px/1.4 var(--sans);color:var(--cyan);margin:10px 0 8px}
+.alignRows{max-height:300px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;margin-bottom:10px}
+.arow{display:grid;grid-template-columns:34px 1fr;gap:2px 8px;padding:7px 10px;border-bottom:1px solid #20202C;cursor:pointer}
+.arow:last-child{border-bottom:0}
+.arow .n{font:400 11px/1.6 var(--mono);color:#454558;text-align:right;grid-row:span 2}
+.arow .t{font:400 11px/1.5 var(--mono);color:var(--dim);white-space:nowrap}
+.arow .t b{color:var(--cyan);font-weight:600}
+.arow .x{font:400 12px/1.4 var(--sans);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.arow .st{grid-column:2;font:600 10px/1.4 var(--sans);letter-spacing:.04em;color:var(--dim)}
+.arow.verschoven .st{color:var(--green)}
+.arow.ingekort .st,.arow.conflict .st{color:var(--yellow)}
+.arow.onzeker .st,.arow.niet_gesproken .st{color:var(--dim)}
+.hide{display:none!important}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+
+<header>
+  <span class="dot" id="dot"></span>
+  <span class="brand">SYNC</span>
+  <div class="seg" role="group">
+    <button id="mTv" aria-pressed="true">TV</button>
+    <button id="mLocal" aria-pressed="false">Lokaal</button>
+  </div>
+  <button class="menuBtn" id="bMenu" aria-pressed="false" aria-label="Instellingen" title="Instellingen">&#9776;</button>
+</header>
+
+<!-- Instellingen (blueprint 2026-12-16): alles met −/+ tegels, want op de Nest
+     Hub is tikken het enige dat er is. Bewaard in localStorage; een URL-parameter
+     (?lead=150&tail=400) gaat vóór de bewaarde waarde. -->
+<section class="panel hide" id="menuBar">
+  <div class="eyebrow" style="margin-bottom:4px">Uitlijnen op spraak</div>
+  <div id="menuRows"></div>
+  <div class="eyebrow" style="margin:12px 0 4px">Na opslaan</div>
+  <div id="menuRows2"></div>
+  <button class="act" id="bMenuDefault" style="width:100%;margin-top:10px">Standaard</button>
+</section>
+
+<!-- TV -->
+<section id="tvBar" class="panel">
+  <div class="now" id="nowName">Geen sessie</div>
+  <div class="meta" id="nowMeta">Start een aflevering op je TV</div>
+</section>
+
+<!-- Lokaal -->
+<section id="localBar" class="panel hide">
+  <div class="eyebrow" style="margin-bottom:8px">Bestand</div>
+  <div class="row">
+    <input type="text" id="browsePath" value="/mnt/Serie" spellcheck="false">
+    <button class="act" id="browseGo" style="min-height:auto;padding:0 14px">Open</button>
+  </div>
+  <div class="meta" id="browseHint">Tik om te kiezen, dubbeltik om te openen</div>
+  <div class="list" id="browseList"></div>
+  <audio id="audio" controls preload="metadata" class="hide"></audio>
+  <!-- Audio wordt niet meer automatisch uitgepakt bij het openen van een
+       bestand: De gebruiker hoort het geluid van de tv of de speler-pc en gebruikt de
+       browser-audio meestal niet, dus dat kostte CPU, tijd en cache-ruimte
+       voor niets. Deze knop start prepare() op verzoek, met dezelfde
+       voortgangsbalk (showProgressUnder, hieronder de bladerlijst) als
+       voorheen. Zichtbaarheid/tekst via updateAudioButton() (S.audioState). -->
+  <button class="act hide" id="bPrepareAudio" style="width:100%;margin-top:8px">Geluid uitpakken</button>
+
+  <!-- Omzetknop (blueprint §5, "Omzetknop"): alleen in het lokale paneel,
+       en alleen zodra er een losse .srt GESELECTEERD is in #subSel (S.subPath)
+       - dat is precies welk bestand straks ingebouwd wordt, dezelfde
+       eenduidigheid als bij het bewerken van een ingebed spoor. Los van
+       #mkvBar hieronder: dat paneel hoort bij het BEWERKEN van een spoor dat
+       al in de cue-editor geladen is, dit paneel bij het ONGEWIJZIGD
+       inbouwen van een losse srt in een nieuwe of bestaande MKV - twee
+       verschillende handelingen die toevallig dezelfde taalkeuze-UI uit §3b
+       nodig hebben. -->
+  <section class="panel hide" id="convertBar" style="margin-top:10px;padding:14px;margin-bottom:0">
+    <div class="eyebrow" style="margin-bottom:8px">Omzetten</div>
+    <div class="langLine" id="convLangLine">Taal: Onbekend</div>
+    <div class="langTiles hide" id="convLangTiles">
+      <div class="grid" id="convLangTilesMain"></div>
+      <div class="grid six hide" id="convLangTilesOther"></div>
+    </div>
+    <div class="prog hide" id="convProg" style="margin-top:8px;padding:0;border-bottom:0">
+      <div class="lbl"><span id="convTxt">omzetten</span><b id="convPct">0%</b></div>
+      <div class="bar"><div class="fill" id="convFill"></div></div>
+    </div>
+    <button class="act primary" id="bConvert" style="margin-top:8px;width:100%" disabled>Naar MKV omzetten</button>
+  </section>
+</section>
+
+<!-- ondertitelkeuze -->
+<section class="panel" id="subBar">
+  <div class="eyebrow" style="margin-bottom:8px">Ondertitel</div>
+  <select id="subSel"><option value="">-</option></select>
+  <!-- Uithalen van een ingebed spoor gaat over de hele MKV (blueprint §3,
+       "Uithalen": "op een grote MKV over CIFS is dat tientallen seconden"),
+       dus dit toont dezelfde .prog-component als de audio-omzetting. Staat
+       hier vast in de pagina (niet onder een bladerlijstregel, zoals de
+       audiovoortgang) omdat de TV-modus geen bladerlijst heeft om iets
+       onder te hangen. -->
+  <div class="prog hide" id="subProg" style="margin-top:8px;padding:0;border-bottom:0">
+    <div class="lbl"><span id="subProgTxt">uithalen</span><b id="subProgPct">0%</b></div>
+    <div class="bar"><div class="fill" id="subProgFill"></div></div>
+  </div>
+</section>
+
+<!-- MKV: taal van het ingebouwde spoor, alleen zichtbaar bij een ingebed
+     spoor. Los van #subBar omdat de taalkeuze bij de OPSLAG-handeling hoort,
+     niet bij de keuzelijst - blueprint §3b, "De voorkant". -->
+<section class="panel hide" id="mkvBar">
+  <div class="eyebrow" style="margin-bottom:8px">Taal in de MKV</div>
+  <div class="langLine" id="langLine">Taal: Onbekend</div>
+  <div class="langTiles hide" id="langTiles">
+    <div class="grid" id="langTilesMain"></div>
+    <div class="grid six hide" id="langTilesOther"></div>
+  </div>
+  <div class="prog hide" id="muxProg" style="margin-top:8px;padding:0;border-bottom:0">
+    <div class="lbl"><span id="muxTxt">muxen</span><b id="muxPct">0%</b></div>
+    <div class="bar"><div class="fill" id="muxFill"></div></div>
+  </div>
+</section>
+
+<!-- klok + cue -->
+<section class="panel">
+  <div class="clock">
+    <span class="tc" id="tc">00:00:00<span class="frac">,000</span></span>
+  </div>
+  <div class="tele" id="tele"><p class="gap">geen tekst</p></div>
+</section>
+
+<!-- offset -->
+<section class="panel">
+  <div class="offset">
+    <span class="eyebrow">Verschuiving</span>
+    <span class="val" id="offVal">0</span>
+  </div>
+</section>
+
+<!-- Uitlijnen op de spraak: een Engelse ondertitel met één tik op de gesproken woorden
+     leggen. Rekent op de GPU-machine of, als die er niet is, op deze machine; de pagina zegt
+     waar en waarom. Er wordt niets geschreven vóór Overnemen én Opslaan. -->
+<section class="panel" id="alignBar">
+  <button class="act" id="bAlign" style="width:100%" disabled>Uitlijnen op spraak</button>
+  <div class="alignHint" id="alignHint"></div>
+  <div class="prog hide" id="alignProg" style="margin-top:8px;padding:0;border-bottom:0">
+    <div class="lbl"><span id="alignTxt">uitlijnen</span><b id="alignPct">0%</b></div>
+    <div class="bar"><div class="fill" id="alignFill"></div></div>
+  </div>
+  <div class="hide" id="alignRes">
+    <div class="alignSum" id="alignSum"></div>
+    <div class="alignRows" id="alignRows"></div>
+    <div class="grid" style="grid-template-columns:2fr 1fr;gap:8px">
+      <button class="act primary" id="bTake">Overnemen</button>
+      <button class="act" id="bDrop">Verwerpen</button>
+    </div>
+  </div>
+</section>
+
+<div class="scope">
+  <button id="sHere" aria-pressed="true">Vanaf hier<small>deze cue en alles erna</small></button>
+  <button id="sAll" aria-pressed="false">Alles<small>het hele bestand</small></button>
+</div>
+
+<div class="grid six" style="margin-bottom:10px">
+  <button class="nudge minus" data-d="-1000">&minus;1<i>s</i></button>
+  <button class="nudge minus" data-d="-500">&minus;500<i>ms</i></button>
+  <button class="nudge minus" data-d="-100">&minus;100<i>ms</i></button>
+  <button class="nudge plus" data-d="100">+100<i>ms</i></button>
+  <button class="nudge plus" data-d="500">+500<i>ms</i></button>
+  <button class="nudge plus" data-d="1000">+1<i>s</i></button>
+</div>
+
+<details class="panel fps" id="fpsBox">
+  <summary>Framerate omzetten <span id="fpsHint"></span></summary>
+  <div class="fpsGrid">
+    <label>Van<select id="fpsFrom"></select></label>
+    <label>Naar<select id="fpsTo"></select></label>
+  </div>
+  <div class="fpsFoot">
+    <span class="factor" id="fpsFactor">&times;1,0000</span>
+    <button class="act" id="bFps">Omzetten</button>
+  </div>
+  <div class="fpsNote">Werkt altijd op het hele bestand, verankerd op 00:00:00.</div>
+</details>
+
+<!-- ASS/SSA-waarschuwing (blueprint §5, "Drie tikken bij ASS/SSA") - alleen
+     zichtbaar tijdens die tussenstap, verdwijnt weer zodra de normale
+     bevestiging met de omvang verschijnt. -->
+<div class="saveWarn hide" id="saveWarn"></div>
+<div class="grid four" style="margin-bottom:10px">
+  <button class="act" id="bUndo" disabled>Ongedaan</button>
+  <button class="act" id="bReset" disabled>Herstel</button>
+  <button class="act" id="bReload">Herladen</button>
+  <button class="act primary" id="bSave" disabled>Opslaan</button>
+</div>
+
+<details>
+  <summary>Cues <span id="cueCount"></span></summary>
+  <div class="cues" id="cueList"></div>
+</details>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const S = {
+  mode:'tv', scope:'here',
+  session:null, subPath:null,
+  base:[], cues:[], ops:[], dirty:false,
+  pos:0, posAt:0, paused:true,
+  selected:null,      // pad dat aangetikt is
+  opened:null,        // pad dat geladen is
+  videoPath:null,     // pad van de video die nu bijgeregeld wordt (beide modi) - voor de "speler heeft dit open"-waarschuwing
+  jobKey:null, jobCancel:null,   // audio-uitpaktaak
+  // idle | loading | done | error - bepaalt of #bPrepareAudio zichtbaar en
+  // klikbaar is. Audio wordt niet meer automatisch uitgepakt bij het openen
+  // (was: prepare() liep vanzelf mee in openEntry()); De gebruiker hoort het geluid
+  // van de tv of de speler-pc en gebruikt de browser-audio meestal niet, dus
+  // dat kostte elk geopend bestand een ffmpeg-run voor niets.
+  audioState:'idle',
+  extractCancel:null,            // uithaaltaak van een ingebed spoor
+  muxCancel:null,                // mux-poller van doMkvSave() (keuringsbevinding ERNSTIG 2)
+  videoFps:null,
+  // --- MKV: ingebed spoor (blueprint §3b/§5) ---
+  embTracks:[],        // bewerkbare ondertitelsporen van de HUIDIGE video, uit /api/mkv/tracks
+  // ALLE ondertitelsporen (bewerkbaar én beeldspoor), in mkvmerge-volgorde -
+  // uitsluitend voor de weergave in #subSel (blueprint §3, "Beeldondertitels":
+  // "worden opgesomd, maar niet aangeboden om te bewerken"). Bewust een apart
+  // veld naast S.embTracks in plaats van daar de beeldsporen bij te mengen:
+  // loadEmbeddedSub(), refreshTrackAfterSave() en de taalbalk gaan er nu
+  // overal van uit dat ELK spoor in S.embTracks bewerkbaar is, en dat mag zo
+  // blijven - alleen addEmbeddedOptions() heeft de volledige lijst nodig.
+  subTracks:[],
+  langButtons:[], langMore:[],   // taaltegels, komen mee met /api/mkv/tracks
+  mkvSize:0,             // bytes van de video die herschreven zou worden - voor de bevestigingstekst
+  subOrigin:null,        // 'file' (losse .srt) of 'embedded' (spoor in de MKV)
+  mkvPath:null, trackId:null, trackInfo:null,
+  // null = taal van het oude spoor blijft staan (blueprint §3b: "er wordt niets
+  // afgeleid en niets geraden"); {code, display} pas na een tik op een tegel.
+  subLangChoice:null,
+  mkvSaveStage:0, mkvSaveTimer:null,
+  // Gedeelde race-guard (keuringsronde stap-8-reparatie, ERNSTIG 1): één
+  // oplopend volgnummer voor "welke ondertitel-selectie/spoorlijst hoort bij
+  // wat er nu op het scherm staat". Elke functie die een aanvraag start die
+  // ná een await nog S overschrijft (loadSub, loadEmbeddedSub) haalt hem eerst
+  // op met ++S._selToken (de sporenlijst heeft hieronder een eigen teller); komt het
+  // antwoord terug terwijl het volgnummer inmiddels is opgehoogd door een
+  // latere selectie, dan is dit antwoord verlaten en wordt het genegeerd.
+  // Was eerder alleen _embToken, uitsluitend voor de sporenlijst - drie
+  // losse tokens (één per functie) zouden precies hetzelfde controleren met
+  // drie keer dezelfde vergelijking; deze ene teller, opgehoogd bij elke
+  // gebeurtenis die de selectie kan wijzigen, dekt alle gevallen met minder
+  // code en zonder dat een fix in de ene functie de andere kan vergeten.
+  _selToken:0,
+  // Twee aparte tellers voor wat NIET een selectie is. loadEmbeddedTracks()
+  // gebruikte eerst _selToken en hoogde die op, terwijl fillSubs() vlak
+  // daarvoor loadSub() had gestart met hetzelfde getal: het antwoord van de
+  // auto-geladen losse srt kwam dan altijd als "verlaten" terug en werd
+  // weggegooid - lijst leeg, geen foutmelding, en omdat de optie al gekozen
+  // stond kon je hem ook niet opnieuw kiezen (geen change-event).
+  //   _tracksSeq: alleen voor de sporenlijst (eigen aanvragen onderling, en
+  //     resetFileState()); een srt-keuze mag die lijst niet ongeldig maken.
+  //   _fileToken: alleen resetFileState(); wie een bestandsbrede taak start
+  //     (audio uitpakken) leest hem zonder op te hogen.
+  _tracksSeq:0,
+  _fileToken:0,
+  // --- MKV: omzetknop / ingest (blueprint §5, "Omzetknop") ---
+  subsMeta:{},      // pad -> taaloordeel (uit find_srts, meegekomen met fillSubs())
+  subMeta:null,     // taaloordeel van de GESELECTEERDE losse srt (S.subPath) - bepaalt de knoptekst
+  convCancel:null,  // voortgang-poller van doConvert()
+  convLangChoice:null,
+  convStage:0, convTimer:null,
+  align:null,       // lopende of klare uitlijning: {state, cues (snapshot), rows, job, cancel}
+  alignStopT:null,
+};
+
+// ---------------------------------------------------------------- util
+const tc = ms => {
+  const neg = ms < 0; ms = Math.abs(Math.round(ms));
+  const h = Math.floor(ms/3600000), m = Math.floor(ms%3600000/60000);
+  const s = Math.floor(ms%60000/1000), f = ms%1000;
+  const p = (n,w=2) => String(n).padStart(w,'0');
+  return (neg?'-':'')+`${p(h)}:${p(m)}:${p(s)},${p(f,3)}`;
+};
+const signed = ms => (ms>0?'+':ms<0?'\u2212':'') + (Math.abs(ms)/1000).toFixed(3).replace('.',',');
+
+let toastT;
+function toast(msg, kind='', ms=2600){
+  const t = $('#toast');
+  t.textContent = msg; t.className = 'toast show ' + kind;
+  clearTimeout(toastT); toastT = setTimeout(()=>t.className='toast '+kind, ms);
+}
+async function api(path, opts){
+  const r = await fetch(path, opts);
+  if(!r.ok){
+    let d = await r.text();
+    try{ d = JSON.parse(d).detail || d; }catch(e){}
+    throw new Error(d);
+  }
+  return r.json();
+}
+
+// Eén generieke poller voor elk takenmodel met {state, percent, error} -
+// zowel /api/audio/progress als /api/mkv/job voldoen daaraan (blueprint §5,
+// "pollJob() wordt veralgemeend naar /api/mkv/job"). Peilt meteen (niet pas
+// na het eerste interval) zodat een taak die al klaar is niet nodeloos 700 ms
+// op zijn eerste update hoeft te wachten. Geeft een afmeldfunctie terug zodat
+// de aanroeper kan stoppen met pollen als de gebruiker intussen iets anders
+// opent.
+function pollJob(url, {interval=700, onTick, onDone, onError} = {}){
+  let timer = null, stopped = false;
+  async function tick(){
+    if(stopped) return;
+    try{
+      const d = await api(url);
+      if(stopped) return;
+      onTick && onTick(d);
+      if(d.state === 'done'){ clearInterval(timer); onDone && onDone(d); }
+      else if(d.state === 'error'){ clearInterval(timer); onError && onError(d); }
+    }catch(e){
+      clearInterval(timer);
+      onError && onError({error: e.message});
+    }
+  }
+  tick();
+  timer = setInterval(tick, interval);
+  return () => { stopped = true; clearInterval(timer); };
+}
+
+// Weergave in decimale GB/MB (net als een bestandsbeheerder laat zien) -
+// dit getal wordt nergens in een berekening gebruikt, alleen in de
+// bevestigingstekst ("Bevestig · herschrijft 4,2 GB", blueprint §5).
+function fmtSize(bytes){
+  if(!bytes) return '? MB';
+  const gb = bytes / 1_000_000_000;
+  if(gb >= 1) return gb.toFixed(1).replace('.', ',') + ' GB';
+  return Math.round(bytes / 1_000_000) + ' MB';
+}
+function fmtDur(s){
+  s = Math.max(0, Math.round(s || 0));
+  const m = Math.floor(s / 60), sec = s % 60;
+  return `${m}:${String(sec).padStart(2, '0')}`;
+}
+
+// ---------------------------------------------------------------- cues
+// S.base = zoals van schijf geladen. S.ops = de bewerkingen die je deed.
+// S.cues wordt telkens opnieuw uit base + ops berekend. Zo kunnen verschuiven
+// (optellen) en framerate omzetten (vermenigvuldigen) door elkaar staan.
+function applyOps(){
+  S.cues = S.base.map(c => ({...c}));
+  for(const op of S.ops){
+    if(op.type === 'shift'){
+      for(let i=op.from;i<S.cues.length;i++){
+        S.cues[i].start += op.delta; S.cues[i].end += op.delta;
+      }
+    } else if(op.type === 'scale'){
+      for(let i=0;i<S.cues.length;i++){
+        S.cues[i].start *= op.factor; S.cues[i].end *= op.factor;
+      }
+    } else if(op.type === 'align'){
+      // Uitlijnen op de spraak: nieuwe begin- en eindtijd per cue, één stap voor Ongedaan.
+      for(const ch of op.changes){
+        S.cues[ch.i].start = ch.start; S.cues[ch.i].end = ch.end;
+      }
+    }
+  }
+  S.dirty = S.ops.length > 0;
+  listSig = '';
+}
+function anchorIndex(pos){
+  for(let i=0;i<S.cues.length;i++) if(S.cues[i].end >= pos) return i;
+  return -1;
+}
+function currentIndex(pos){
+  for(let i=0;i<S.cues.length;i++){
+    if(pos >= S.cues[i].start && pos <= S.cues[i].end) return i;
+    if(S.cues[i].start > pos) return -1;
+  }
+  return -1;
+}
+function shift(delta){
+  if(!S.cues.length){ toast('Laad eerst een ondertitel','err'); return; }
+  const from = S.scope==='all' ? 0 : anchorIndex(livePos());
+  if(from < 0){ toast('Geen cue vanaf deze positie','err'); return; }
+  S.ops.push({type:'shift', from, delta});
+  applyOps(); render();
+}
+function scale(factor){
+  if(!S.cues.length){ toast('Laad eerst een ondertitel','err'); return; }
+  if(!(factor > 0) || factor === 1){ toast('Van en naar zijn gelijk','err'); return; }
+  S.ops.push({type:'scale', factor});
+  applyOps(); render();
+}
+function undo(){
+  if(!S.ops.pop()) return;
+  applyOps(); render();
+}
+// Alles terug naar zoals van schijf geladen. Framerates raad je nu eenmaal,
+// dus je wil er een paar kunnen proberen zonder stap voor stap terug te tikken.
+function reset(){
+  if(!S.ops.length) return;
+  S.ops = [];
+  applyOps(); render();
+  toast('Terug naar het geladen bestand','ok');
+}
+// Verschil tussen nu en zoals-geladen. Werkt voor verschuiven en schalen.
+const totalOffsetAt = i =>
+  (S.base[i] ? S.cues[i].start - S.base[i].start : 0);
+
+// ---------------------------------------------------------------- framerate
+// Een cue hoort bij een frame, en frame N valt op N/fps. Getimed op `van` fps
+// maar afgespeeld op `naar` fps betekent dus: nieuw = oud * (van / naar).
+const FPS = [23.976, 24, 25, 29.97, 30, 50, 59.94, 60];
+const fmtFps = v => String(v).replace('.', ',');
+
+function fillFps(){
+  ['#fpsFrom','#fpsTo'].forEach(id=>{
+    const s = $(id);
+    s.innerHTML = '';
+    FPS.forEach(v=>{
+      const o = document.createElement('option');
+      o.value = v; o.textContent = fmtFps(v);
+      s.appendChild(o);
+    });
+  });
+  $('#fpsFrom').value = 25;
+  $('#fpsTo').value = 23.976;
+  fpsFactor();
+}
+
+function fpsFactor(){
+  const from = parseFloat($('#fpsFrom').value);
+  const to = parseFloat($('#fpsTo').value);
+  const f = from / to;
+  const el = $('#fpsFactor');
+  el.textContent = '\u00d7' + f.toFixed(4).replace('.', ',');
+  el.className = 'factor' + (Math.abs(f - 1) > 1e-9 ? ' on' : '');
+  return f;
+}
+
+// Zet de doel-framerate op wat de video echt is.
+async function loadFps(path){
+  S.videoFps = null;
+  $('#fpsHint').textContent = '';
+  try{
+    const d = await api('/api/video/info?path=' + encodeURIComponent(path));
+    if(!d.fps) return;
+    S.videoFps = d.fps;
+    // Rond naar de dichtstbijzijnde bekende waarde, anders past de select niet.
+    const near = FPS.reduce((a,b)=> Math.abs(b-d.fps) < Math.abs(a-d.fps) ? b : a);
+    if(Math.abs(near - d.fps) < 0.05){
+      $('#fpsTo').value = near;
+      $('#fpsHint').textContent = 'video: ' + fmtFps(near);
+    } else {
+      $('#fpsHint').textContent = 'video: ' + fmtFps(d.fps) + ' (ongewoon)';
+    }
+    fpsFactor();
+  }catch(e){ /* framerate is een luxe, geen blokkade */ }
+}
+
+// ---------------------------------------------------------------- positie
+function livePos(){
+  if(S.mode==='local'){
+    const a = $('#audio');
+    return a.src ? a.currentTime*1000 : 0;
+  }
+  if(!S.session) return 0;
+  return S.paused ? S.pos : S.pos + (performance.now() - S.posAt);
+}
+
+// ---------------------------------------------------------------- render
+function render(){
+  const pos = livePos();
+  const t = tc(pos);
+  $('#tc').innerHTML = t.slice(0,8) + '<span class="frac">' + t.slice(8) + '</span>';
+
+  const ci = currentIndex(pos);
+  const tele = $('#tele');
+  if(ci >= 0){
+    tele.innerHTML = '<p></p>';
+    tele.querySelector('p').textContent = S.cues[ci].text.replace(/<[^>]+>/g,'');
+  } else tele.innerHTML = '<p class="gap">geen tekst</p>';
+
+  const ai = S.scope==='all' ? 0 : anchorIndex(pos);
+  const off = ai >= 0 ? totalOffsetAt(ai) : 0;
+  const ov = $('#offVal');
+  ov.textContent = off ? signed(off) : '0';
+  ov.className = 'val' + (off ? ' on' : '');
+
+  $('#bUndo').disabled = !S.ops.length;
+  $('#bReset').disabled = !S.ops.length;
+  updateSaveButton();
+  updateAlignButton();
+  $('#cueCount').textContent = S.cues.length ? `\u00b7 ${S.cues.length}` : '';
+  renderList(ci);
+}
+
+let listSig = '';
+function renderList(ci){
+  const sig = S.cues.length + ':' + S.ops.length + ':' + ci;
+  if(sig === listSig) return;
+  listSig = sig;
+  const box = $('#cueList');
+  box.innerHTML = '';
+  S.cues.forEach((c,i)=>{
+    const d = document.createElement('div');
+    d.className = 'cue' + (i===ci?' here':'') + (totalOffsetAt(i)?' moved':'');
+    d.innerHTML = `<span class="n">${i+1}</span><span class="t">${tc(c.start).slice(0,8)}</span>`;
+    const x = document.createElement('span');
+    x.className = 'x'; x.textContent = c.text.replace(/\n/g,' ').replace(/<[^>]+>/g,'');
+    d.appendChild(x);
+    d.onclick = ()=> seekTo(c.start);
+    box.appendChild(d);
+  });
+  const cur = box.querySelector('.here');
+  if(cur) cur.scrollIntoView({block:'center'});
+}
+
+async function seekTo(ms){
+  if(S.mode==='local'){
+    const a = $('#audio');
+    if(a.src) a.currentTime = ms/1000;
+    return;
+  }
+  if(!S.session) return;
+  try{
+    await api('/api/player/seek',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session_id:S.session.session_id, position_ms:Math.round(ms)})});
+  }catch(e){ toast(e.message,'err'); }
+}
+
+// ---------------------------------------------------------------- opruimen bij bestandswissel
+// Keuringsronde op stap 7, bevindingen 1, 2, 4 en 5: die hebben allemaal
+// dezelfde oorzaak. De per-bestand-toestand (cues, mkv-koppeling, taalkeuze,
+// lopende taken) werd verspreid opgeruimd - een stukje in openEntry(), een
+// ANDER stukje in poll(), en dat tweede stukje sloeg zelfs over bij dirty.
+// Vijf losse pleisters zouden hetzelfde euvel herhalen: elke plek die apart
+// bijhoudt welke velden van S bij een bestandswissel horen, loopt vanzelf
+// weer uiteen zodra er een zesde veld bijkomt - dat is precies hoe deze vijf
+// bevindingen zijn ontstaan. Daarom nu één functie, aangeroepen op elk pad
+// waar het geopende bestand verandert (openEntry(), poll() bij een nieuw
+// item_id), die de volledige per-bestand-toestand in één keer opruimt.
+function resetFileState(){
+  // ERNSTIG 1 en 2: een taak van het bestand dat we verlaten mag zijn
+  // uitkomst niet meer op de (dan foute) S toepassen zodra hij klaar komt.
+  // De taak zelf op de server loopt gewoon door - een mux rondt af en
+  // vervangt het bestand op schijf, alleen luisteren we hier niet meer naar.
+  if(S.extractCancel){ S.extractCancel(); S.extractCancel = null; }
+  if(S.muxCancel){ S.muxCancel(); S.muxCancel = null; }
+  // Zelfde reden als hierboven: een omzet-/inbouwtaak van het bestand dat we
+  // verlaten mag zijn uitkomst niet meer op S toepassen (blueprint §5,
+  // "Omzetknop" - dezelfde ERNSTIG 1/2-les als de mux-poller hierboven).
+  if(S.convCancel){ S.convCancel(); S.convCancel = null; }
+  // Was hier eerder niet aanwezig, ook al gold dezelfde ERNSTIG 1/2-les als
+  // de drie afmeldingen hierboven: een lopende audio-uitpaktaak van het
+  // bestand dat we verlaten mocht zijn resultaat nog op S toepassen (playAudio
+  // met het verkeerde bestand als src). Dat gat viel eerder nauwelijks op
+  // omdat prepare() vanzelf meeliep met openEntry(); nu prepare() pas op een
+  // tik start, ligt hij vaker "in de lucht" op het moment dat je al naar een
+  // ander bestand doorklikt.
+  if(S.jobCancel){ S.jobCancel(); S.jobCancel = null; }
+  // Gedeelde race-guard (zie de S._selToken-toelichting hierboven): een nog
+  // lopende /api/mkv/tracks-, /api/subtitle- of /api/mkv/extract-respons van
+  // het bestand dat we verlaten mag zich straks niet meer toepassen.
+  S._selToken++; S._tracksSeq++; S._fileToken++;
+
+  S.base = []; S.cues = []; S.ops = []; S.dirty = false;
+  alignReset();     // een uitlijning van het vorige bestand hoort hier niet meer bij
+  S.subPath = null;
+  S.subOrigin = null; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
+  S.mkvPath = null; S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = []; S.mkvSize = 0;
+  S.subsMeta = {}; S.subMeta = null; S.convLangChoice = null;
+  S.audioState = 'idle';
+  listSig = '';
+
+  // Audio hoort net zo bij "per-bestand-toestand" als de rest hierboven: een
+  // geladen of lopende audio van het vorige bestand mag niet blijven staan
+  // (of, erger, straks nog klinken) onder het nu geopende bestand.
+  $('#audio').classList.add('hide');
+  $('#audio').removeAttribute('src');
+  const oldProg = $('#progRow');
+  if(oldProg) oldProg.remove();
+  updateAudioButton();
+
+  $('#subProg').classList.add('hide');
+  $('#muxProg').classList.add('hide');
+  $('#convProg').classList.add('hide');
+  $('#convLangTiles').classList.add('hide');
+  $('#convLangTilesOther').classList.add('hide');
+  // MATIG 5: verweesde emb:-opties expliciet verwijderen in plaats van te
+  // vertrouwen op de fillSubs()-aanroep die er meestal toch achteraan komt -
+  // deze functie moet op zichzelf al een schone lei opleveren, ook op de
+  // plek waar hij zonder fillSubs() gebruikt wordt (refreshTrackAfterSave()).
+  [...$('#subSel').querySelectorAll('option[data-emb]')].forEach(o => o.remove());
+
+  resetSaveStage();
+  resetConvertStage();
+  updateMkvBar();
+  render();
+}
+
+// ---------------------------------------------------------------- ondertitels
+// Eén keuzelijst voor losse .srt's ÉN ingebedde sporen (blueprint §5): de
+// optiewaarde is het pad voor een losse srt, "emb:<track_id>" voor een spoor
+// in de MKV zelf. loadSub() splitst op dat voorvoegsel.
+async function loadSub(value){
+  // Keuringsronde stap-8-reparatie, ERNSTIG 1: deze functie had geen
+  // volgnummer zoals loadEmbeddedTracks() (S._embToken, nu het gedeelde
+  // S._selToken) al wel had. Twee srt-keuzes vlak na elkaar starten allebei
+  // een fetch naar /api/subtitle, en twee gelijktijdige fetches garanderen
+  // geen volgorde in hun antwoorden - het antwoord van de EERSTE keuze kon
+  // dus na dat van de TWEEDE binnenkomen en op dat moment nog steeds
+  // S.subPath overschrijven. S.subMeta (de taal, de knoptekst) hoorde dan al
+  // bij de tweede keuze, maar S.subPath (wat doConvert() daadwerkelijk als
+  // srt_path naar /api/mkv/ingest stuurt) bleef bij de eerste - een andere
+  // srt dan getoond, onherroepelijk gemuxt. `token` lost dat op: elke
+  // aanroep haalt eerst een nieuw volgnummer op, en een antwoord dat pas
+  // binnenkomt nadat de gebruiker alweer iets anders koos (S._selToken staat
+  // dan al hoger) wordt genegeerd in plaats van toegepast.
+  const token = ++S._selToken;
+  if(S.extractCancel){ S.extractCancel(); S.extractCancel = null; }
+  $('#subProg').classList.add('hide');
+  if(!value){
+    S.base=[]; S.cues=[]; S.ops=[]; S.dirty=false; S.subPath=null;
+    S.subOrigin=null; S.trackId=null; S.trackInfo=null; S.subLangChoice=null;
+    S.subMeta=null; resetConvertStage();
+    listSig=''; render(); updateMkvBar(); return;
+  }
+  if(value.startsWith('emb:')){
+    await loadEmbeddedSub(parseInt(value.slice(4), 10));
+    return;
+  }
+  S.subOrigin = 'file'; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
+  // Het taaloordeel van DEZE srt (blueprint §5, "Omzetknop") - komt al mee
+  // met find_srts()/fillSubs(), geen extra aanroep nodig.
+  S.subMeta = S.subsMeta[value] || null;
+  S.convLangChoice = null;
+  updateMkvBar();
+  // GEVONDEN MET DE CDP-BROWSERTEST (niet met lezen te vinden): de
+  // omzetknop moet ook zichtbaar worden zodra S.subPath gezet is, maar
+  // S.subPath wordt pas na de await hieronder gevuld. Een resetConvertStage()
+  // hier vóór de fetch zag dus nog het OUDE (vaak null) S.subPath - bv. na
+  // eerst een ingebed spoor te hebben gekozen (dat S.subPath op null zet) en
+  // dan terug te schakelen naar een losse srt bleef de knoppenrij verstopt
+  // tot de eerstvolgende, ongerelateerde hertekening. Vandaar nu OOK een
+  // aanroep ná het zetten van S.subPath, in beide takken van de try/catch.
+  resetConvertStage();
+  try{
+    const d = await api('/api/subtitle?path=' + encodeURIComponent(value));
+    if(token !== S._selToken) return;   // ERNSTIG 1: een latere keuze is intussen leidend
+    S.subPath = d.path; S.base = d.cues; S.ops = [];
+    applyOps(); render();
+    toast(`${d.cues.length} cues geladen`,'ok');
+  }catch(e){
+    if(token !== S._selToken) return;
+    toast(e.message,'err');
+  }
+  if(token !== S._selToken) return;
+  updateConvertBar();
+}
+
+// Losse .srt's (van find_srts, al aanwezig). De ingebedde sporen komen er
+// via addEmbeddedOptions() ASYNCHROON bij zodra /api/mkv/tracks terug is -
+// dat mag deze lijst niet laten wachten (blueprint §5).
+function fillSubs(subs){
+  const sel = $('#subSel');
+  sel.innerHTML = '<option value="">-</option>';
+  // pad -> taaloordeel (language/lang_origin/display/forced/hearing_impaired,
+  // uit lang.detect_srt() via find_srts() - subs.py), voor de omzetknop
+  // hieronder: die moet weten wat er in het GESELECTEERDE bestand staat
+  // zonder een tweede aanroep te doen.
+  S.subsMeta = {};
+  subs.forEach(s=>{
+    S.subsMeta[s.path] = s;
+    const o = document.createElement('option');
+    o.value = s.path; o.textContent = s.name;
+    sel.appendChild(o);
+  });
+  if(subs.length === 1){ sel.value = subs[0].path; loadSub(subs[0].path); }
+}
+
+// ---------------------------------------------------------------- MKV: sporen ophalen
+// Haalt /api/mkv/tracks op voor het NU geopende bestand. Bewerkbare
+// tekstsporen (editable true of "convert") komen als emb:<id>-optie in
+// #subSel te staan, precies als voorheen. Beeldsporen (PGS/VobSub,
+// editable:false) verdwenen hier tot voor kort volledig uit de lijst - een
+// bestand met alleen beeldsporen leek zo leeg, terwijl blueprint §3
+// ("Beeldondertitels") voorschrijft dat ze WEL opgesomd worden, alleen niet
+// aangeboden om te bewerken. addEmbeddedOptions() toont ze nu ook, als
+// disabled <option> met de reden erbij (zie de toelichting daar).
+async function loadEmbeddedTracks(path){
+  const token = ++S._tracksSeq;   // niet _selToken: zie de toelichting bij die velden
+  S.mkvPath = path;
+  S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = [];
+  try{
+    const d = await api('/api/mkv/tracks?path=' + encodeURIComponent(path));
+    if(token !== S._tracksSeq) return;   // ondertussen een ander bestand geopend
+    S.mkvSize = d.size;
+    S.langButtons = d.lang_buttons;
+    S.langMore = d.lang_more;
+    S.subTracks = d.tracks.filter(t => t.type === 'subtitles');
+    S.embTracks = S.subTracks.filter(t => t.editable !== false);
+    addEmbeddedOptions();
+    if(S.subOrigin === 'embedded'){
+      // Zeldzaam: de gebruiker koos al een ingebed spoor voordat de sporenlijst
+      // terug was. trackInfo verversen zodat editable/taal actueel is.
+      S.trackInfo = S.embTracks.find(t => t.id === S.trackId) || null;
+      updateMkvBar();
+    }
+    // De omzetknop heeft S.mkvSize (bevestigingstekst) en S.langButtons/
+    // S.langMore (de tegels) nodig - die komen allebei pas mee met dit
+    // antwoord, dus pas hier bijwerken.
+    updateConvertBar();
+  }catch(e){
+    if(token !== S._tracksSeq) return;
+    // Dit loopt voor ELK geopend videobestand, ook een AVI zonder enig
+    // ondertitelspoor - maar mkvmerge kan hier ook echt falen (corrupt
+    // bestand), en dat mag niet stilzwijgend verdwijnen (werkafspraken:
+    // fouten afhandelen of doorgeven, nooit negeren).
+    // MATIG 5: S.embTracks/S.subTracks zijn hierboven al leeggemaakt, maar de
+    // emb:-opties in #subSel zelf niet - addEmbeddedOptions() liep tot nu toe
+    // alleen in het succespad. Zonder deze aanroep blijven verweesde opties
+    // staan: van een vorig bestand (als fillSubs() om wat voor reden dan ook
+    // nog niet langs kwam) of, na een geslaagde mux, van vóór de hernummering
+    // als de ververs-aanroep in refreshTrackAfterSave() zelf faalt. Kies je
+    // zo'n optie, dan gaat een track-id van het verkeerde bestand of de
+    // verkeerde (oude) nummering het commando in.
+    addEmbeddedOptions();
+    toast(e.message, 'err');
+  }
+}
+
+// Bouwt de emb:-opties in #subSel uit S.subTracks (ALLE ondertitelsporen, in
+// mkvmerge-volgorde - blueprint §3, "Beeldondertitels"). Een bewerkbaar spoor
+// krijgt een gewone, kiesbare optie zoals voorheen. Een beeldspoor (PGS/
+// VobSub, editable:false) krijgt een `disabled` optie met de reden uit
+// identify() erin: zo ziet een mens DAT het spoor bestaat en WAAROM het niet
+// te kiezen is, zonder dat kiezen kan - een disabled <option> is op een
+// tikscherm (Nest Hub) gewoon grijs en niet aan te tikken, dus dit voorkomt
+// vanzelf een mislukte extract-aanvraag of een verwarrende foutmelding
+// achteraf. Geen apart voorvoegsel of eigen widget nodig: de native <select>
+// regelt "wel zichtbaar, niet kiesbaar" al precies zoals hier nodig is.
+function addEmbeddedOptions(){
+  const sel = $('#subSel');
+  const cur = sel.value;   // een al gekozen losse .srt mag niet resetten
+  [...sel.querySelectorAll('option[data-emb]')].forEach(o => o.remove());
+  S.subTracks.forEach(t=>{
+    const o = document.createElement('option');
+    o.dataset.emb = '1';
+    if(t.editable === false){
+      // value='' net als de lege "-"-optie: kan sowieso niet gekozen worden
+      // (disabled), dus een botsende waarde is hier ongevaarlijk - zie de
+      // toelichting bij addEmbeddedOptions() hierboven.
+      o.value = '';
+      o.disabled = true;
+      o.textContent = `[${t.id}] ${t.language_display} · ${t.reason || 'niet bewerkbaar'}`;
+    } else {
+      o.value = 'emb:' + t.id;
+      const codec = t.editable === 'convert' ? `${t.codec} → wordt SRT` : t.codec;
+      o.textContent = `[${t.id}] ${t.language_display} · ${codec} (ingebed)`;
+    }
+    sel.appendChild(o);
+  });
+  sel.value = cur;
+}
+
+// ---------------------------------------------------------------- MKV: ingebed spoor laden
+async function loadEmbeddedSub(trackId){
+  // Zelfde volgnummer als loadSub()/loadEmbeddedTracks() (S._selToken - zie
+  // de toelichting bij het veld). loadSub() heeft bij een emb:-keuze net al
+  // opgehoogd vóór hij hierheen doorschakelt, maar deze functie hoogt zelf
+  // ook op: de kritieke wachttijd ligt hier vóór er ooit een S.extractCancel
+  // bestaat, namelijk de aanmeld-POST naar /api/mkv/extract zelf. Kiest de
+  // gebruiker een tweede spoor terwijl de POST van het eerste nog onderweg
+  // is, dan is er nog geen S.extractCancel om die eerste aanvraag mee af te
+  // melden, en zonder dit volgnummer zou het antwoord van spoor 1 straks
+  // S.trackId/S.base van het inmiddels gekozen spoor 2 overschrijven.
+  const token = ++S._selToken;
+  S.subOrigin = 'embedded';
+  S.trackId = trackId;
+  S.trackInfo = S.embTracks.find(t => t.id === trackId) || null;
+  S.subLangChoice = null;   // nieuw spoor: taal van HET OUDE spoor is het startpunt
+  // Een ingebed spoor is geen losse srt - de omzetknop hoort dus te verdwijnen
+  // (blueprint §5: die knop gaat over het inbouwen van een LOSSE srt).
+  S.subMeta = null; S.convLangChoice = null; resetConvertStage();
+  updateMkvBar();
+
+  const prog = $('#subProg');
+  prog.classList.remove('hide', 'done', 'err');
+  $('#subProgTxt').textContent = 'uithalen';
+  $('#subProgPct').textContent = '0%';
+  $('#subProgFill').style.width = '0%';
+
+  try{
+    const d = await api('/api/mkv/extract', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path: S.mkvPath, track_id: trackId})});
+    if(token !== S._selToken) return;   // ondertussen een ander spoor/bestand gekozen
+    if(d.job.state === 'done'){ applyExtracted(d.job); return; }
+    // Vanaf hier is de bewaking al dubbel geregeld: zodra S.extractCancel
+    // hieronder gezet is, stopt loadSub() (bij een volgende keuze) of
+    // resetFileState() de poller er zelf mee vóór hij nog een onTick/onDone/
+    // onError kan afvuren - een tweede token-controle in die callbacks zou
+    // dus niets meer beschermen dat de cancel-functie niet al beschermt.
+    S.extractCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(d.job.id), {
+      onTick: j => {
+        $('#subProgFill').style.width = j.percent + '%';
+        $('#subProgPct').textContent = j.percent + '%';
+      },
+      onDone: j => applyExtracted(j),
+      onError: j => {
+        prog.classList.add('err');
+        $('#subProgTxt').textContent = j.error || 'uithalen mislukt';
+        toast(j.error || 'Uithalen mislukt','err');
+      },
+    });
+  }catch(e){
+    if(token !== S._selToken) return;
+    prog.classList.add('err');
+    $('#subProgTxt').textContent = e.message;
+    toast(e.message,'err');
+  }
+}
+
+function applyExtracted(job){
+  const prog = $('#subProg');
+  prog.classList.remove('err'); prog.classList.add('done');
+  $('#subProgFill').style.width = '100%';
+  $('#subProgPct').textContent = '100%';
+  $('#subProgTxt').textContent = 'gereed';
+  // Geen los pad: opslaan gaat voortaan via /api/mkv/save, niet
+  // /api/subtitle/save (blueprint §4: het werkbestand ligt in CACHE_DIR,
+  // buiten ALLOWED_ROOTS, en wordt daarom nooit als subPath aangeboden).
+  S.subPath = null;
+  S.base = job.cues; S.ops = [];
+  applyOps(); render();
+  toast(`${job.cues.length} cues geladen (ingebed spoor ${S.trackId})`,'ok');
+}
+
+// ---------------------------------------------------------------- MKV: taalkeuze en opslaan
+// De taalregel + tegels, blueprint §3b "De voorkant": een regel die zelf
+// tikbaar is en de rij opent, geen voorselectie, en drie tegels
+// (SUB_LANG_BUTTONS + "Andere…") in dezelfde .nudge-stijl als de bestaande
+// verschuifknoppen.
+function langLineText(){
+  if(!S.trackInfo) return 'Sporen laden…';
+  const display = S.subLangChoice ? S.subLangChoice.display : S.trackInfo.language_display;
+  const origin = S.subLangChoice ? 'gewijzigd' : 'van het bestaande spoor';
+  return `Taal: ${display} · ${origin}`;
+}
+
+function renderLangTiles(){
+  const main = $('#langTilesMain');
+  main.innerHTML = '';
+  S.langButtons.forEach(t=>{
+    const b = document.createElement('button');
+    b.className = 'nudge';
+    b.innerHTML = `${t.display}<i>${t.code}</i>`;
+    b.onclick = () => pickLang(t.code, t.display);
+    main.appendChild(b);
+  });
+  const more = document.createElement('button');
+  more.className = 'nudge';
+  more.innerHTML = 'Andere…<i>meer</i>';
+  more.onclick = () => $('#langTilesOther').classList.toggle('hide');
+  main.appendChild(more);
+
+  const other = $('#langTilesOther');
+  other.innerHTML = '';
+  S.langMore.forEach(t=>{
+    const b = document.createElement('button');
+    b.className = 'nudge';
+    b.innerHTML = `${t.display}<i>${t.code}</i>`;
+    b.onclick = () => pickLang(t.code, t.display);
+    other.appendChild(b);
+  });
+}
+
+function pickLang(code, display){
+  S.subLangChoice = {code, display};
+  $('#langTiles').classList.add('hide');
+  $('#langTilesOther').classList.add('hide');
+  $('#langLine').textContent = langLineText();
+  // De taal staat IN de bevestigingstekst (blueprint §3b: "in dezelfde
+  // bevestiging als de omvang, niet ergens anders"). Een lopende bevestiging
+  // toonde dus nog de oude taal - die vervalt, opnieuw tikken bevestigt de
+  // nieuwe.
+  resetSaveStage();
+}
+
+function updateMkvBar(){
+  const embedded = S.subOrigin === 'embedded';
+  $('#mkvBar').classList.toggle('hide', !embedded);
+  if(!embedded) return;
+  $('#langLine').textContent = langLineText();
+  // Rij dicht bij elke wissel van spoor - de vorige keuze hoort niet open te
+  // blijven staan voor een net geladen ander spoor.
+  $('#langTiles').classList.add('hide');
+  $('#langTilesOther').classList.add('hide');
+  renderLangTiles();
+  resetSaveStage();
+}
+
+$('#langLine').onclick = () => {
+  if(!S.trackInfo) return;
+  $('#langTiles').classList.toggle('hide');
+};
+
+// ---- de tik-bevestiging op #bSave voor een ingebed spoor ----
+function resetSaveStage(){
+  S.mkvSaveStage = 0;
+  clearTimeout(S.mkvSaveTimer);
+  updateSaveButton();
+}
+
+function updateSaveButton(){
+  const btn = $('#bSave');
+  const warn = $('#saveWarn');
+  if(S.subOrigin !== 'embedded'){
+    warn.classList.add('hide');
+    btn.textContent = 'Opslaan';
+    btn.disabled = !S.dirty;
+    return;
+  }
+  if(!S.trackInfo){
+    // Sporenlijst nog niet terug (of geladen bestand heeft geen bewerkbaar
+    // spoor meer): geen taal bekend, dus geen bevestiging tonen die een
+    // verkeerd label zou kunnen vastzetten.
+    warn.classList.add('hide');
+    btn.textContent = 'kies eerst een taal';
+    btn.disabled = true;
+    return;
+  }
+  if(!S.dirty){
+    warn.classList.add('hide');
+    btn.textContent = 'In MKV opslaan';
+    btn.disabled = true;
+    return;
+  }
+  const convert = S.trackInfo.editable === 'convert';
+  const stage = S.mkvSaveStage;
+  // stage 0 is ALTIJD het startpunt "In MKV opslaan", of het spoor nu direct
+  // bewerkbaar is of eerst een ASS/SSA-omzetting nodig heeft - alleen het
+  // AANTAL tikken daarna verschilt (twee resp. drie, blueprint §5).
+  if(stage === 0){
+    warn.classList.add('hide');
+    btn.textContent = 'In MKV opslaan';
+    btn.disabled = false;
+  } else if(convert && stage === 1){
+    // Drie tikken bij ASS/SSA (blueprint §5): eerst deze aparte waarschuwing,
+    // want opmaak en plaatsing gaan verloren en dat is met niets terug te
+    // draaien - geen tweede sync haalt ze terug.
+    warn.classList.remove('hide');
+    warn.textContent = 'Let op · opmaak en plaatsing gaan verloren';
+    btn.textContent = 'Ik weet het, ga door';
+    btn.disabled = false;
+  } else {
+    warn.classList.add('hide');
+    const langDisplay = S.subLangChoice ? S.subLangChoice.display : S.trackInfo.language_display;
+    let txt = `Bevestig · herschrijft ${fmtSize(S.mkvSize)} · spoor als ${langDisplay}`;
+    if(S.mkvPath && S.videoPath && S.mkvPath === S.videoPath){
+      txt += ' · de speler heeft dit bestand open — stop de weergave eerst';
+    }
+    btn.textContent = txt;
+    btn.disabled = false;
+  }
+}
+
+function updateMuxLabel(job, startedAt){
+  const pct = job.percent || 0;
+  let txt = job.phase || 'muxen';
+  if(pct > 0 && pct < 100){
+    const elapsedS = (performance.now() - startedAt) / 1000;
+    const etaS = elapsedS / pct * (100 - pct);
+    txt += ` · ${fmtDur(elapsedS)} verstreken, nog ~${fmtDur(etaS)}`;
+  }
+  $('#muxTxt').textContent = txt;
+  $('#muxPct').textContent = pct + '%';
+}
+
+// ERNSTIG 3: mkvmerge hernummert de sporen bij het muxen - onze eigen srt is
+// altijd het laatste invoerbestand, dus het spoor eruit wordt in de uitvoer
+// het HOOGST GENUMMERDE tekstspoor (gemeten, zie mkv.py bij
+// _execute_transaction: "het spoor eruit is in de uitvoer het hoogst
+// genummerde"). Zonder de sporenlijst opnieuw op te halen gebruikt een
+// tweede, snel achter elkaar volgende correctie het oude S.trackId, dat na
+// de mux een ANDER spoor kan aanduiden (bv. een anderstalig ondertitelspoor)
+// - de backend controleert track_id alleen op bestaan en bewerkbaarheid, niet
+// op taal, en zou dus zwijgend het verkeerde spoor overschrijven.
+//
+// Bewust een eigen, kleine matching hier in plaats van de generieke
+// "S.embTracks.find(t => t.id === S.trackId)" die loadEmbeddedTracks() al
+// voor het gewone geval gebruikt: die zoekt op het OUDE trackId, en dat
+// nummer kan na de mux toevallig een ANDER spoor treffen - precies de fout
+// die deze bevinding beschrijft. Hier pakken we in plaats daarvan het
+// hoogst genummerde tekstspoor, dezelfde regel als de backend zelf hanteert.
+async function refreshTrackAfterSave(path){
+  await loadEmbeddedTracks(path);
+  // Ondertussen elders geopend, of het opgeslagen spoor is niet meer
+  // 'embedded' (bv. de gebruiker koos intussen een losse .srt)? Dan is er
+  // niets meer om het nieuwe trackId aan te koppelen.
+  if(S.mkvPath !== path || S.subOrigin !== 'embedded') return;
+  const subs = S.embTracks.filter(t => t.type === 'subtitles');
+  const newest = subs.length ? subs.reduce((a,b) => b.id > a.id ? b : a) : null;
+  if(newest){
+    S.trackId = newest.id;
+    S.trackInfo = newest;
+  }
+  // De taal van het spoor dat we net schreven IS nu de taal van dat spoor -
+  // terug naar "van het bestaande spoor" (zelfde startpunt als
+  // loadEmbeddedSub() bij het openen van een spoor), tot een nieuwe tik.
+  S.subLangChoice = null;
+  updateMkvBar();
+}
+
+async function doMkvSave(){
+  const btn = $('#bSave');
+  btn.disabled = true;
+  const prog = $('#muxProg');
+  prog.classList.remove('hide', 'done', 'err');
+  $('#muxTxt').textContent = 'muxen'; $('#muxPct').textContent = '0%';
+  $('#muxFill').style.width = '0%';
+  const startedAt = performance.now();
+  // Vastleggen vóór het antwoord binnen is: als de gebruiker ondertussen een
+  // ander bestand opent, zet resetFileState() S.mkvPath/S.trackId al op het
+  // nieuwe bestand - de rest van deze functie moet dan over DIT bestand
+  // blijven gaan, niet over wat er inmiddels in S staat.
+  const path = S.mkvPath, trackId = S.trackId;
+
+  const body = {
+    path, track_id: trackId,
+    cues: S.cues.map(c => ({start: Math.round(c.start), end: Math.round(c.end), text: c.text})),
+  };
+  if(S.subLangChoice) body.language = S.subLangChoice.code;
+
+  try{
+    const d = await api('/api/mkv/save', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    // ERNSTIG 2: de afmeldfunctie bewaren, zoals S.jobCancel/S.extractCancel
+    // dat al doen voor audio en uithalen. resetFileState() roept hem aan bij
+    // elke navigatie weg van dit bestand: de mux op de server loopt gewoon
+    // door en vervangt het bestand (dat mag, en moet - anders staat er een
+    // brok te verweesen), maar zonder deze afmelding zou onDone() hieronder
+    // straks S.base/S.ops/S.dirty van een inmiddels ANDER geopend bestand
+    // overschrijven en de dirty-vlag stilzwijgend wissen.
+    S.muxCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(d.job.id), {
+      onTick: j => { $('#muxFill').style.width = (j.percent||0) + '%'; updateMuxLabel(j, startedAt); },
+      onDone: async j => {
+        S.muxCancel = null;
+        $('#muxFill').style.width = '100%';
+        prog.classList.add('done');
+        $('#muxTxt').textContent = 'gereed'; $('#muxPct').textContent = '100%';
+        // Wat op schijf staat is nu de nieuwe basis (zelfde afspraak als de
+        // bestaande /api/subtitle/save-tak hieronder).
+        S.base = S.cues.map(c => ({...c, start: Math.round(c.start), end: Math.round(c.end)}));
+        S.ops = []; applyOps(); render();
+        toast('Opgeslagen in de MKV','ok');
+        await refreshTrackAfterSave(path);
+        updateSaveButton();
+        // Bij een MKV gebeurt het herladen altijd door opnieuw te starten (zie player.py).
+        refreshPlayer('mkv', path, mkvTrackHint());
+      },
+      onError: j => {
+        S.muxCancel = null;
+        prog.classList.add('err');
+        $('#muxTxt').textContent = j.error || 'opslaan mislukt';
+        toast(j.error || 'Opslaan mislukt','err');
+        updateSaveButton();
+      },
+    });
+  }catch(e){
+    prog.classList.add('err');
+    $('#muxTxt').textContent = e.message;
+    toast(e.message,'err');
+    updateSaveButton();
+  }
+}
+
+// ---------------------------------------------------------------- MKV: omzetknop / ingest
+// Blueprint §5, "Omzetknop": een losse srt naast een niet-MKV of een MKV
+// zonder dat spoor inbouwen, met dezelfde taalkeuze-UI als hierboven maar een
+// eigen, kleinere toestand (geen ASS/SSA-omweg nodig: een losse .srt is altijd
+// al SubRip). Bewust een EIGEN implementatie naast langLineText()/
+// renderLangTiles()/updateSaveButton() hierboven, niet een generalisatie
+// ervan: dat bestaande stuk code is al meerdere keuringsronden lang bijgeschaafd
+// (zie de ERNSTIG/MATIG-commentaren erboven) en het samenvoegen van twee
+// state-machines met een verschillend aantal bevestigingstappen is precies het
+// soort wijziging dat zo'n stuk code stilletjes weer kapot maakt.
+function convLangLineText(){
+  if(!S.subMeta) return 'Taal: Onbekend';
+  const display = S.convLangChoice ? S.convLangChoice.display : S.subMeta.display;
+  const origin = S.convLangChoice ? 'gewijzigd' : (S.subMeta.lang_origin || 'geen label');
+  return `Taal: ${display} · ${origin}`;
+}
+
+function renderConvLangTiles(){
+  const main = $('#convLangTilesMain');
+  main.innerHTML = '';
+  S.langButtons.forEach(t=>{
+    const b = document.createElement('button');
+    b.className = 'nudge';
+    b.innerHTML = `${t.display}<i>${t.code}</i>`;
+    b.onclick = () => pickConvLang(t.code, t.display);
+    main.appendChild(b);
+  });
+  const more = document.createElement('button');
+  more.className = 'nudge';
+  more.innerHTML = 'Andere…<i>meer</i>';
+  more.onclick = () => $('#convLangTilesOther').classList.toggle('hide');
+  main.appendChild(more);
+
+  const other = $('#convLangTilesOther');
+  other.innerHTML = '';
+  S.langMore.forEach(t=>{
+    const b = document.createElement('button');
+    b.className = 'nudge';
+    b.innerHTML = `${t.display}<i>${t.code}</i>`;
+    b.onclick = () => pickConvLang(t.code, t.display);
+    other.appendChild(b);
+  });
+}
+
+function pickConvLang(code, display){
+  S.convLangChoice = {code, display};
+  $('#convLangTiles').classList.add('hide');
+  $('#convLangTilesOther').classList.add('hide');
+  $('#convLangLine').textContent = convLangLineText();
+  // De taal staat IN de bevestigingstekst (zelfde afspraak als bij #bSave
+  // hierboven) - een lopende bevestiging toonde dus nog de oude taal.
+  resetConvertStage();
+}
+
+$('#convLangLine').onclick = () => {
+  if(!S.subMeta) return;
+  $('#convLangTiles').classList.toggle('hide');
+};
+
+function resetConvertStage(){
+  S.convStage = 0;
+  clearTimeout(S.convTimer);
+  updateConvertBar();
+}
+
+function updateConvertBar(){
+  const bar = $('#convertBar');
+  // Uitdrukkelijk alleen in de lokale modus (blueprint §5: "verschijnt in het
+  // lokale paneel") en alleen als er een LOSSE srt geselecteerd is in #subSel
+  // - dat is precies het bestand dat straks ingebouwd wordt, dezelfde
+  // eenduidigheid als bij het bewerken van een ingebed spoor hierboven.
+  const eligible = S.mode === 'local' && !!S.opened && S.subOrigin === 'file'
+                  && !!S.subPath && !!S.subMeta;
+  bar.classList.toggle('hide', !eligible);
+  if(!eligible) return;
+
+  $('#convLangLine').textContent = convLangLineText();
+  renderConvLangTiles();
+
+  const btn = $('#bConvert');
+  const isMkv = S.opened.toLowerCase().endsWith('.mkv');
+  const label = isMkv ? 'Ondertitel inbouwen' : 'Naar MKV omzetten';
+  const known = !!(S.convLangChoice || S.subMeta.language);
+  if(!known){
+    // Zelfde afspraak als updateSaveButton(): geen voorselectie en de knop
+    // blijft onklikbaar tot er getikt is (blueprint §3b, "De voorkant").
+    btn.textContent = 'kies eerst een taal';
+    btn.disabled = true;
+    return;
+  }
+  if(S.convStage === 0){
+    btn.textContent = label;
+    btn.disabled = false;
+  } else {
+    const langDisplay = S.convLangChoice ? S.convLangChoice.display : S.subMeta.display;
+    let txt = `Bevestig · herschrijft ${fmtSize(S.mkvSize)} · spoor als ${langDisplay}`;
+    if(S.videoPath && S.opened === S.videoPath){
+      txt += ' · de speler heeft dit bestand open — stop de weergave eerst';
+    }
+    btn.textContent = txt;
+    btn.disabled = false;
+  }
+}
+
+function updateConvLabel(job, startedAt){
+  const pct = job.percent || 0;
+  let txt = job.phase || 'omzetten';
+  if(pct > 0 && pct < 100){
+    const elapsedS = (performance.now() - startedAt) / 1000;
+    const etaS = elapsedS / pct * (100 - pct);
+    txt += ` · ${fmtDur(elapsedS)} verstreken, nog ~${fmtDur(etaS)}`;
+  }
+  $('#convTxt').textContent = txt;
+  $('#convPct').textContent = pct + '%';
+}
+
+// Los van api(): /api/mkv/ingest geeft bij een onbepaalde taal een 422 met een
+// GESTRUCTUREERDE detail ({"code":"language_unknown", ...}, blueprint §4) -
+// api() zet detail altijd om in een Error(string), en new Error(object) wordt
+// domweg "[object Object]". Deze functie geeft de structuur ongemoeid door,
+// zodat doConvert() de knoppenrij kan openklappen in plaats van een
+// onleesbare foutmelding te tonen.
+async function postIngest(body){
+  const r = await fetch('/api/mkv/ingest', {method:'POST',
+    headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  const text = await r.text();
+  let data = null;
+  try{ data = JSON.parse(text); }catch(e){ /* geen JSON - blijft data=null */ }
+  if(r.ok) return data;
+  if(r.status === 422 && data && data.detail && data.detail.code === 'language_unknown'){
+    const err = new Error('language_unknown');
+    err.languageUnknown = true;
+    throw err;
+  }
+  const detail = data && data.detail;
+  throw new Error(typeof detail === 'string' ? detail : (detail ? JSON.stringify(detail) : text));
+}
+
+async function doConvert(){
+  if(!S.subMeta) return;
+  const btn = $('#bConvert');
+  btn.disabled = true;
+  const prog = $('#convProg');
+  prog.classList.remove('hide', 'done', 'err');
+  $('#convTxt').textContent = 'omzetten'; $('#convPct').textContent = '0%';
+  $('#convFill').style.width = '0%';
+  const startedAt = performance.now();
+  // Vastleggen vóór het antwoord binnen is - zelfde reden als doMkvSave():
+  // als de gebruiker ondertussen een ander bestand opent, zet resetFileState()
+  // S.opened/S.subPath al op het nieuwe bestand.
+  const videoPath = S.opened, srtPath = S.subPath;
+
+  const body = {video_path: videoPath, srt_path: srtPath};
+  if(S.convLangChoice) body.language = S.convLangChoice.code;
+
+  try{
+    const d = await postIngest(body);
+    S.convCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(d.job.id), {
+      onTick: j => { $('#convFill').style.width = (j.percent||0) + '%'; updateConvLabel(j, startedAt); },
+      onDone: async j => {
+        S.convCancel = null;
+        $('#convFill').style.width = '100%';
+        prog.classList.add('done');
+        if(j.result && j.result.skipped){
+          // Idempotentie (blueprint §3): al gedaan, niets veranderd op schijf.
+          $('#convTxt').textContent = 'al gedaan'; $('#convPct').textContent = '100%';
+          toast('Was al ingebouwd — niets gewijzigd','ok');
+        } else {
+          $('#convTxt').textContent = 'gereed'; $('#convPct').textContent = '100%';
+          toast('Omgezet naar MKV','ok');
+        }
+        // Bij een omzetting (AVI/MP4 -> MKV) bestaat videoPath niet meer, en
+        // bij een inbouw in een bestaande MKV zijn de sporen veranderd - in
+        // beide gevallen is opnieuw bladeren en het bestand sluiten
+        // eenvoudiger en veiliger dan proberen "hetzelfde" bestand open te
+        // houden onder een naam die misschien niet meer bestaat.
+        await browse($('#browsePath').value);
+        S.opened = null; S.selected = null;
+        resetFileState();
+        paintList();
+      },
+      onError: j => {
+        S.convCancel = null;
+        prog.classList.add('err');
+        $('#convTxt').textContent = j.error || 'omzetten mislukt';
+        toast(j.error || 'Omzetten mislukt','err');
+        updateConvertBar();
+      },
+    });
+  }catch(e){
+    if(e.languageUnknown){
+      // Blueprint §4: "de voorkant herkent code en klapt de knoppenrij open
+      // in plaats van een rode melding te tonen."
+      prog.classList.add('hide');
+      $('#convLangTiles').classList.remove('hide');
+      toast('Kies eerst een taal','err');
+      updateConvertBar();
+      return;
+    }
+    prog.classList.add('err');
+    $('#convTxt').textContent = e.message;
+    toast(e.message,'err');
+    updateConvertBar();
+  }
+}
+
+$('#bConvert').onclick = async () => {
+  if(!S.subMeta) return;
+  clearTimeout(S.convTimer);
+  // Twee tikken, geen derde: een losse srt is altijd al SubRip, dus de
+  // ASS/SSA-tussenstap van #bSave (blueprint §5, "Drie tikken bij ASS/SSA")
+  // is hier nooit van toepassing.
+  if(S.convStage < 1){
+    S.convStage = 1;
+    updateConvertBar();
+    S.convTimer = setTimeout(()=>{ S.convStage = 0; updateConvertBar(); }, 10000);
+    return;
+  }
+  S.convStage = 0;
+  clearTimeout(S.convTimer);
+  await doConvert();
+};
+
+// ---------------------------------------------------------------- instellingen
+// De waarden van het menu (blueprint 2026-12-16). Zelfde bereiken als de server
+// (app.py, _ALIGN_RANGES): die weigert al het andere met 400, dus hier alleen
+// klemmen zodat een tik nooit een ongeldige waarde kan opleveren.
+const SETTINGS = [
+  {k:'lead',      url:'lead',     label:'Voorloop',          note:'vóór het eerste woord',          unit:'ms',       min:0,    max:1000,  step:50,  def:150},
+  {k:'tail',      url:'tail',     label:'Naloop',            note:'na het laatste woord',                unit:'ms',       min:0,    max:2000,  step:50,  def:400},
+  {k:'cps',       url:'cps',      label:'Leestijd',          note:'leessnelheid',                        unit:'tekens/s', min:10,   max:30,    step:1,   def:17},
+  {k:'max_dur',   url:'max',      label:'Maximale duur',     note:'tenzij de spraak zelf langer duurt',  unit:'ms',       min:2000, max:15000, step:500, def:7000},
+  {k:'gap',       url:'gap',      label:'Tussenruimte',      note:'tussen twee ondertitels',             unit:'ms',       min:0,    max:500,   step:10,  def:80},
+  {k:'fast_gap',  url:'fastgap',  label:'Snelle wissel',     note:'korter dan dit tussen twee sprekers', unit:'ms',       min:0,    max:2000,  step:50,  def:700},
+  {k:'fast_lead', url:'fastlead', label:'Snelle wissel: voorloop', note:'ruimere voorloop bij een snelle wissel', unit:'ms', min:0,  max:1000,  step:50,  def:250},
+  {k:'window_s',  url:'window',   label:'Zoekvenster',       note:'hoever naast de huidige tijd gezocht wordt', unit:'s', min:5,    max:60,    step:5,   def:25},
+];
+const METHODS = ['auto','toggle','replay','stop-resume'];
+const METHOD_TXT = {auto:'automatisch', toggle:'uit/aan', replay:'opnieuw starten', 'stop-resume':'stoppen en hervatten'};
+const CFG = {};        // de geldige waarden van nu
+const STORE = 'sync.settings';
+
+const clampSetting = (d, v) => Math.min(d.max, Math.max(d.min, v));
+
+function loadSettings(){
+  let stored = {};
+  try{ stored = JSON.parse(localStorage.getItem(STORE) || '{}') || {}; }catch(e){ stored = {}; }
+  const q = new URLSearchParams(location.search);
+  const intOf = v => (v !== null && v !== undefined && /^-?\d+$/.test(String(v))) ? parseInt(v, 10) : null;
+  SETTINGS.forEach(d => {
+    // De URL gaat vóór de bewaarde waarde (Nest Hub: instellingen in de URL). Een
+    // onleesbare waarde telt niet mee, dan geldt de bewaarde of de standaard.
+    const fromUrl = intOf(q.get(d.url)), fromStore = intOf(stored[d.k]);
+    CFG[d.k] = clampSetting(d, fromUrl ?? fromStore ?? d.def);
+  });
+  const r = q.get('refresh');
+  CFG.refresh = r === '0' ? false : r === '1' ? true : (typeof stored.refresh === 'boolean' ? stored.refresh : true);
+  const m = q.get('method');
+  CFG.method = METHODS.includes(m) ? m : (METHODS.includes(stored.method) ? stored.method : 'auto');
+}
+function saveSettings(){
+  try{ localStorage.setItem(STORE, JSON.stringify(CFG)); }catch(e){ /* privémodus: de waarde geldt dan alleen nu */ }
+}
+// Wat naar de server gaat: dezelfde sleutels als app.py, het zoekvenster in ms.
+function alignSettings(){
+  const o = {};
+  SETTINGS.forEach(d => { if(d.k !== 'window_s') o[d.k] = CFG[d.k]; });
+  o.window_ms = CFG.window_s * 1000;
+  return o;
+}
+
+function settingRow(label, note, valueEl, tiles){
+  const row = document.createElement('div');
+  row.className = 'setting';
+  const lab = document.createElement('div');
+  lab.className = 'lab'; lab.textContent = label;
+  if(note){ const n = document.createElement('small'); n.textContent = note; lab.appendChild(n); }
+  row.appendChild(lab);
+  tiles[0] && row.appendChild(tiles[0]);
+  row.appendChild(valueEl);
+  tiles[1] && row.appendChild(tiles[1]);
+  return row;
+}
+function tile(txt, onTap, label){
+  const b = document.createElement('button');
+  b.className = 'tile'; b.textContent = txt; b.setAttribute('aria-label', label);
+  b.onclick = onTap;
+  return b;
+}
+function buildMenu(){
+  const box = $('#menuRows'), box2 = $('#menuRows2');
+  box.innerHTML = ''; box2.innerHTML = '';
+  SETTINGS.forEach(d => {
+    const v = document.createElement('span');
+    v.className = 'v'; v.id = 'set_' + d.k;
+    const step = dir => () => { CFG[d.k] = clampSetting(d, CFG[d.k] + dir * d.step); saveSettings(); paintMenu(); };
+    box.appendChild(settingRow(d.label, d.note, v,
+      [tile('−', step(-1), d.label + ' lager'), tile('+', step(1), d.label + ' hoger')]));
+  });
+  const rv = document.createElement('span'); rv.className = 'v'; rv.id = 'set_refresh';
+  const rb = tile('', () => { CFG.refresh = !CFG.refresh; saveSettings(); paintMenu(); }, 'speler bijwerken aan of uit');
+  rb.classList.add('wide'); rb.id = 'tileRefresh';
+  const lab = document.createElement('div'); lab.className = 'setting';
+  lab.innerHTML = '<div class="lab">Speler bijwerken<small>na opslaan de ondertitel opnieuw laten laden</small></div>';
+  lab.appendChild(rb); box2.appendChild(lab);
+  const mb = tile('', () => { CFG.method = METHODS[(METHODS.indexOf(CFG.method) + 1) % METHODS.length]; saveSettings(); paintMenu(); }, 'methode van herladen');
+  mb.classList.add('wide'); mb.id = 'tileMethod';
+  const lab2 = document.createElement('div'); lab2.className = 'setting';
+  lab2.innerHTML = '<div class="lab">Methode<small>tik om te wisselen; automatisch probeert de volgende als de eerste niet werkt</small></div>';
+  lab2.appendChild(mb); box2.appendChild(lab2);
+  paintMenu();
+}
+function paintMenu(){
+  SETTINGS.forEach(d => {
+    const el = $('#set_' + d.k);
+    if(!el) return;
+    el.textContent = `${CFG[d.k]} ${d.unit}`;
+    el.classList.toggle('dflt', CFG[d.k] === d.def);
+  });
+  const rb = $('#tileRefresh'), mb = $('#tileMethod');
+  if(rb) rb.textContent = CFG.refresh ? 'aan' : 'uit';
+  if(mb) mb.textContent = METHOD_TXT[CFG.method];
+}
+$('#bMenu').onclick = () => {
+  const open = $('#menuBar').classList.toggle('hide') === false;
+  $('#bMenu').setAttribute('aria-pressed', open);
+};
+$('#bMenuDefault').onclick = () => {
+  SETTINGS.forEach(d => CFG[d.k] = d.def);
+  CFG.refresh = true; CFG.method = 'auto';
+  saveSettings(); paintMenu();
+};
+
+// ---------------------------------------------------------------- uitlijnen op spraak
+// De taak draait op de server (GPU-machine of lokaal); hier alleen starten,
+// volgen, voor/na tonen en op verzoek overnemen. Overnemen is één stap in S.ops,
+// dus met Ongedaan in één keer terug; opslaan blijft de bestaande knop.
+const STATE_TXT = {verschoven:'verschoven', ingekort:'ingekort · spraak overlapt', conflict:'conflict · spraak in een ongewijzigde cue',
+  niet_gesproken:'ongewijzigd · niet gesproken', onzeker:'ongewijzigd · te onzeker', wacht:'nog niet berekend'};
+const isEnglish = code => /^(eng|en)$/i.test(code || '');
+
+// Welke taal heeft de ondertitel die nu bewerkt wordt? null = onbekend.
+function alignLang(){
+  if(S.subOrigin === 'embedded') return S.subLangChoice ? S.subLangChoice.code : (S.trackInfo && S.trackInfo.language) || null;
+  return (S.subMeta && S.subMeta.language) || null;
+}
+function alignVideo(){ return S.subOrigin === 'embedded' ? S.mkvPath : S.videoPath; }
+
+// Waarom de knop grijs is, in gewone woorden; '' als hij mag.
+function alignBlock(){
+  if(S.align && S.align.state === 'running') return 'er loopt al een uitlijning';
+  if(!S.cues.length) return 'laad eerst een ondertitel';
+  if(!alignVideo()) return 'open eerst een video';
+  const l = alignLang();
+  if(!l) return 'uitlijnen: taal van de ondertitel onbekend';
+  if(!isEnglish(l)) return 'uitlijnen: alleen Engels';
+  return '';
+}
+function updateAlignButton(){
+  const why = alignBlock();
+  const busy = S.align && S.align.state === 'running';
+  $('#bAlign').disabled = !!why;
+  $('#bAlign').textContent = busy ? 'Uitlijnen…' : 'Uitlijnen op spraak';
+  if(!busy && !S.align) $('#alignHint').textContent = why;
+}
+
+async function doAlign(){
+  const why = alignBlock();
+  if(why){ toast(why, 'err'); return; }
+  alignReset();
+  const snapshot = S.cues.map(c => ({start:Math.round(c.start), end:Math.round(c.end), text:c.text}));
+  const A = S.align = {state:'running', cues:snapshot, startedAt:performance.now(), token:S._fileToken};
+  $('#alignHint').textContent = '';
+  setAlignProg(0, 'starten…');
+  try{
+    const d = await api('/api/align/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({path:alignVideo(), cues:snapshot, from_ms:Math.round(livePos()), lang:'eng', settings:alignSettings()})});
+    if(S.align !== A) return;          // intussen van bestand gewisseld
+    A.cancel = pollJob('/api/align/job?id=' + encodeURIComponent(d.job), {
+      interval:1000,
+      onTick: j => { if(S.align === A) alignTick(A, j); },
+      onDone: j => { if(S.align === A) alignFinish(A, j); },
+      onError: j => { if(S.align === A) alignFinish(A, j); },
+    });
+  }catch(e){
+    if(S.align !== A) return;
+    S.align = null;
+    $('#alignProg').classList.add('err');
+    $('#alignTxt').textContent = e.message;
+    toast(e.message, 'err');
+    updateAlignButton();
+  }
+}
+function setAlignProg(pct, txt){
+  const p = $('#alignProg');
+  p.classList.remove('hide', 'done', 'err');
+  $('#alignFill').style.width = pct + '%';
+  $('#alignPct').textContent = pct + '%';
+  $('#alignTxt').textContent = txt;
+}
+function alignTick(A, j){
+  const total = j.total || A.cues.length, done = j.done || 0;
+  let txt = j.place_label || j.phase || 'uitlijnen';
+  if(total) txt += ` · ${done} van ${total} cues`;
+  if(done > 3){
+    const el = (performance.now() - A.startedAt) / 1000;
+    txt += ` · nog ~${fmtDur(el / done * (total - done))}`;
+  }
+  setAlignProg(j.percent || 0, txt);
+}
+function alignFinish(A, j){
+  A.state = j.state === 'done' ? 'done' : 'failed';
+  A.job = j; A.rows = j.rows || [];
+  const prog = $('#alignProg');
+  const where = j.place_label ? ` · ${j.place_label}` : '';
+  if(j.state === 'done'){
+    setAlignProg(100, 'klaar' + where);
+    prog.classList.add('done');
+  } else {
+    setAlignProg(j.percent || 0, (j.error || 'uitlijnen mislukt'));
+    prog.classList.add('err');
+    toast(j.error || 'Uitlijnen mislukt', 'err', 5000);
+  }
+  renderAlignResult(A);
+  updateAlignButton();
+}
+
+function alignCounts(rows){
+  const c = {};
+  rows.forEach(r => c[r.state] = (c[r.state] || 0) + 1);
+  return c;
+}
+const takeable = r => r.state === 'verschoven' || r.state === 'ingekort';
+
+function renderAlignResult(A){
+  const rows = A.rows;
+  const c = alignCounts(rows);
+  const parts = [];
+  const moved = (c.verschoven || 0) + (c.ingekort || 0);
+  parts.push(`${moved} verschoven`);
+  if(c.niet_gesproken) parts.push(`${c.niet_gesproken} niet gesproken`);
+  if(c.onzeker) parts.push(`${c.onzeker} te onzeker`);
+  if(c.conflict) parts.push(`${c.conflict} conflict`);
+  if(c.ingekort) parts.push(`${c.ingekort} ingekort`);
+  if(c.wacht) parts.push(`${c.wacht} niet berekend`);
+  $('#alignSum').textContent = parts.join(' · ');
+
+  const box = $('#alignRows');
+  box.innerHTML = '';
+  rows.forEach(r => {
+    const old = A.cues[r.i];
+    const d = document.createElement('div');
+    d.className = 'arow ' + r.state;
+    const n = document.createElement('span'); n.className = 'n'; n.textContent = r.i + 1;
+    const t = document.createElement('span'); t.className = 't';
+    t.innerHTML = takeable(r)
+      ? `${tc(old.start).slice(0,8)} → <b>${tc(r.start).slice(0,8)}</b> · ${signed(r.shift)} s`
+      : tc(old.start).slice(0,8);
+    const x = document.createElement('span'); x.className = 'x';
+    x.textContent = old.text.replace(/\n/g,' ').replace(/<[^>]+>/g,'');
+    const st = document.createElement('span'); st.className = 'st';
+    st.textContent = STATE_TXT[r.state] || r.state;
+    d.append(n, t, x, st);
+    d.onclick = () => playAlignRow(r);
+    box.appendChild(d);
+  });
+
+  const take = rows.filter(takeable).length;
+  const partial = A.state !== 'done' || (A.job && A.job.done < A.job.total);
+  $('#bTake').textContent = partial
+    ? `Gedeeltelijk overnemen (${A.job ? A.job.done : 0} van ${A.job ? A.job.total : rows.length})`
+    : 'Overnemen';
+  $('#bTake').disabled = take === 0;
+  $('#alignRes').classList.remove('hide');
+}
+
+// Een tik op een rij: het stuk afspelen waar de spraak nu volgens de uitlijning zit.
+// Lokaal met de bestaande audio; op de tv zoekt de speler alleen naar het begin.
+function playAlignRow(r){
+  if(!takeable(r)) return;
+  seekTo(Math.max(0, r.start - 500));
+  if(S.mode === 'local'){
+    const a = $('#audio');
+    if(a.src){
+      a.play();
+      clearTimeout(S.alignStopT);
+      S.alignStopT = setTimeout(() => a.pause(), (r.end - r.start) + 1500);
+    }
+  }
+}
+
+function takeAlign(){
+  const A = S.align;
+  if(!A || !A.rows) return;
+  // De uitlijning is berekend op de cues zoals ze bij het starten waren. Zijn die
+  // intussen veranderd, dan horen de rijnummers niet meer bij de juiste cues.
+  // Vergelijk de tijden zelf, niet het aantal stappen: Ongedaan gevolgd door een
+  // nieuwe stap laat het aantal gelijk terwijl de cues anders zijn.
+  const same = S.cues.length === A.cues.length && A.cues.every((c, i) =>
+    Math.round(S.cues[i].start) === c.start && Math.round(S.cues[i].end) === c.end && S.cues[i].text === c.text);
+  if(!same){
+    toast('De cues zijn intussen gewijzigd — start de uitlijning opnieuw', 'err', 4000);
+    return;
+  }
+  const changes = A.rows.filter(takeable).map(r => ({i:r.i, start:r.start, end:r.end}));
+  if(!changes.length) return;
+  S.ops.push({type:'align', changes});
+  applyOps(); render();
+  const n = changes.length;
+  alignReset();
+  toast(`${n} ondertitels overgenomen — sla op om het te bewaren`, 'ok', 3500);
+}
+function alignReset(){
+  if(S.align && S.align.cancel) S.align.cancel();
+  clearTimeout(S.alignStopT);
+  S.align = null;
+  $('#alignProg').classList.add('hide');
+  $('#alignRes').classList.add('hide');
+  $('#alignRows').innerHTML = '';
+  updateAlignButton();
+}
+$('#bAlign').onclick = doAlign;
+$('#bTake').onclick = takeAlign;
+$('#bDrop').onclick = alignReset;
+
+// ---------------------------------------------------------------- speler bijwerken na opslaan
+// Eerst de server laten zien dat het bestand veranderd is, dan de speler die het
+// afspeelt de ondertitel opnieuw laten laden (de methode kiest de server, zie
+// player.py). Of de speler de nieuwe tijden werkelijk toont, ziet de server niet.
+const hms = ms => { const t = tc(ms); return t.startsWith('00:') ? t.slice(3, 8) : t.slice(0, 8); };
+
+function refreshMessage(r, device){
+  const who = device ? ` op ${device}` : '';
+  if(!r.ok) return {msg:'Opgeslagen, maar de speler nam de ondertitel niet over — speel opnieuw af', kind:'err'};
+  if(r.skipped === 'other_item') return {msg:'Opgeslagen — je kijkt intussen iets anders, de speler is niet verder aangeraakt', kind:'ok'};
+  if(r.skipped === 'session_not_playing') return {msg:'Opgeslagen — de weergave is intussen gestopt, de speler is niet verder aangeraakt', kind:'ok'};
+  if(r.method_used === 'stop-resume' && !r.verified){
+    return {msg:`Gestopt op ${hms(r.position_ms)} — druk op Hervatten; de nieuwe ondertitel wordt geladen`, kind:'err'};
+  }
+  const how = {toggle:'opnieuw geladen', replay:'opnieuw gestart op', 'stop-resume':'gestopt en hervat op'}[r.method_used] || 'bijgewerkt';
+  return {msg:`Ondertitel ververst${who} (${how}${r.method_used === 'toggle' ? '' : ' ' + hms(r.position_ms)})`, kind:'ok'};
+}
+
+async function refreshPlayer(kind, savedPath, hint){
+  if(!CFG.refresh) return;
+  const sess = S.session;
+  if(S.mode !== 'tv' || !sess || !sess.item_id){ return; }
+  toast('Speler bijwerken…', '', 15000);
+  try{
+    const r = await api('/api/player/refresh', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({session_id:sess.session_id, item_id:sess.item_id, saved_path:savedPath, kind,
+        track_hint:hint || null, method:CFG.method})});
+    if(r.reason === 'not_seen'){
+      toast('Opgeslagen, maar Jellyfin zag hem niet – speel opnieuw af', 'err', 6000);
+      return;
+    }
+    const m = refreshMessage(r, sess.device);
+    toast(m.msg, m.kind, m.kind === 'err' ? 8000 : 4000);
+  }catch(e){
+    toast('Opgeslagen, maar de speler bijwerken lukte niet: ' + e.message, 'err', 6000);
+  }
+}
+
+// Het spoor dat Jellyfin straks ziet: taal, codec en het hoeveelste van die soort.
+// Na het muxen is ons spoor altijd het laatste ondertitelspoor, en altijd SubRip.
+function mkvTrackHint(){
+  const subs = S.subTracks.filter(t => t.type === 'subtitles');
+  const t = S.trackInfo;
+  if(!t) return null;
+  const same = subs.filter(x => x.language === t.language);
+  return {language: t.language, codec:'subrip', ordinal: Math.max(0, same.findIndex(x => x.id === t.id))};
+}
+
+// ---------------------------------------------------------------- TV poll
+let lastItem = null;
+async function poll(){
+  if(S.mode !== 'tv') return;
+  try{
+    const d = await api('/api/session');
+    $('#dot').className = 'dot' + (d.playing ? ' live' : '');
+    if(!d.playing){
+      S.session = null; lastItem = null; S.videoPath = null;
+      $('#nowName').textContent = 'Geen sessie';
+      $('#nowMeta').textContent = 'Start een aflevering op je TV';
+      return;
+    }
+    S.session = d; S.pos = d.position_ms; S.posAt = performance.now(); S.paused = d.paused;
+    S.videoPath = d.video_path;   // voor de "speler heeft dit bestand open"-waarschuwing bij opslaan
+    $('#nowName').textContent = d.name;
+    $('#nowMeta').textContent =
+      `${d.device} \u00b7 ${d.paused?'gepauzeerd':'speelt'} \u00b7 spoor ${d.subtitle_index ?? '-'}`;
+    if(d.item_id !== lastItem){
+      lastItem = d.item_id;
+      // ERNSTIG 1: de dirty-waarschuwing staat los van het opruimen. Eerder
+      // sloeg poll() het resetten van S.subOrigin/S.trackId/S.trackInfo/
+      // S.subLangChoice/S.base/S.cues/S.ops over zolang er niet-opgeslagen
+      // wijzigingen waren, maar fillSubs() en loadEmbeddedTracks() werden
+      // vlak daarna ONVOORWAARDELIJK tegen het NIEUWE bestand aangeroepen -
+      // dat liet een ingebed spoor van de vorige aflevering aan het trackId
+      // van de nieuwe aflevering hangen (zie de blueprint-toelichting bij
+      // deze bevinding). Bij een item-wissel dus altijd opruimen; de
+      // waarschuwing is alleen nog een melding, geen voorwaarde.
+      if(S.dirty) toast('Andere aflevering \u2014 niet-opgeslagen wijzigingen','err');
+      resetFileState();
+      fillSubs(d.subtitles);
+      // Zelfde volgorde-afspraak als openEntry(): pas na fillSubs, en async
+      // zodat een trage -J de rest van poll() niet blokkeert.
+      if(d.video_path) loadEmbeddedTracks(d.video_path);
+      if(d.video_path) loadFps(d.video_path);
+    }
+  }catch(e){
+    $('#dot').className = 'dot err';
+    $('#nowMeta').textContent = e.message;
+  }
+}
+
+// ---------------------------------------------------------------- bladeren
+let entries = [];
+async function browse(path){
+  try{
+    const d = await api('/api/browse?path=' + encodeURIComponent(path));
+    $('#browsePath').value = d.path;
+    S.selected = null;
+    entries = [
+      {kind:'dir', name:'..', path:d.parent},
+      ...d.dirs.map(x=>({kind:'dir', ...x})),
+      ...d.videos.map(x=>({kind:'vid', ...x})),
+    ];
+    drawList();
+  }catch(e){ toast(e.message,'err'); }
+}
+
+// De lijst wordt enkel bij browse() opnieuw opgebouwd. Selecteren wisselt
+// alleen klassen - anders vervangt een redraw het element tussen de twee
+// klikken van een dubbelklik in, en vuurt dblclick nooit.
+function drawList(){
+  const box = $('#browseList');
+  box.innerHTML = '';
+  entries.forEach(e=>{
+    const row = document.createElement('div');
+    row.className = 'item';
+    row.innerHTML = `<span class="k">${e.kind}</span>`;
+    const nm = document.createElement('span');
+    nm.className = 'nm'; nm.textContent = e.name;
+    row.appendChild(nm);
+
+    row.onclick = ()=>{ S.selected = e.path; paintList(); };
+    row.ondblclick = ()=> openEntry(e);
+    box.appendChild(row);
+    e._row = row;
+  });
+  paintList();
+}
+
+function paintList(){
+  entries.forEach(e=>{
+    if(!e._row) return;
+    e._row.classList.toggle('sel', S.selected === e.path);
+    e._row.classList.toggle('open', S.opened === e.path);
+  });
+}
+
+function progressRow(){
+  const w = document.createElement('div');
+  w.className = 'prog'; w.id = 'progRow';
+  w.innerHTML = `<div class="lbl"><span id="progTxt">audio uitpakken</span>
+    <b id="progPct">0%</b></div><div class="bar"><div class="fill" id="progFill"></div></div>`;
+  return w;
+}
+
+function showProgressUnder(path){
+  const old = $('#progRow');
+  if(old) old.remove();
+  const e = entries.find(x => x.path === path);
+  if(e && e._row) e._row.after(progressRow());
+}
+
+function openEntry(e){
+  if(e.kind === 'dir'){ browse(e.path); return; }
+  S.opened = e.path;
+  S.selected = e.path;
+  paintList();
+  // MATIG 4 / gedeelde oorzaak: de volledige per-bestand-toestand (cues,
+  // subPath, mkv-koppeling, taalkeuze, lopende taken) hoort hier niet te
+  // blijven staan - anders zie je bestand B terwijl je aan A werkt. Dit ruimt
+  // ook #audio en een eventuele #progRow van het vorige bestand op (zie de
+  // toelichting daar), dus die twee regels hoeven hier niet meer apart.
+  resetFileState();
+  fillSubs(e.subtitles);
+  // Ná fillSubs, niet ervoor: sporen ophalen is een aparte, tragere
+  // mkvmerge -J-aanroep en mag de al bekende losse .srt's niet ophouden
+  // (blueprint §5: "altijd na find_srts, zodat een trage -J de rest niet
+  // ophoudt"). loadEmbeddedTracks() is zelf async en blokkeert dus niets.
+  loadEmbeddedTracks(e.path);
+  loadFps(e.path);
+  // Audio wordt NIET meer automatisch uitgepakt (was hier: prepare(e.path)).
+  // De gebruiker hoort het geluid van de tv of de speler-pc en gebruikt de
+  // browser-audio meestal niet; elk geopend bestand startte zo een ffmpeg-run
+  // (CPU, tijd, cache-ruimte) die hij niet nodig had. #bPrepareAudio start
+  // prepare() nu pas op een tik, met dezelfde voortgangsbalk als voorheen.
+  updateAudioButton();
+}
+
+// ---------------------------------------------------------------- uitpakken
+function updateAudioButton(){
+  const btn = $('#bPrepareAudio');
+  // Alleen zinvol in de lokale modus, op een geopend bestand, en zolang er
+  // geen audio geladen is - "netjes verborgen ... in plaats van stuk" voor
+  // wat zonder een geladen bestand sowieso niets kan doen.
+  const show = S.mode === 'local' && !!S.opened && S.audioState !== 'done';
+  btn.classList.toggle('hide', !show);
+  if(!show) return;
+  btn.disabled = S.audioState === 'loading';
+  btn.textContent = S.audioState === 'loading' ? 'Geluid wordt uitgepakt…'
+    : S.audioState === 'error' ? 'Opnieuw proberen' : 'Geluid uitpakken';
+}
+
+async function prepare(path){
+  // GEVONDEN MET DE CDP-BROWSERTEST: /api/audio/prepare geeft meteen
+  // {state:'done'} terug als hetzelfde bestand al eens uitgepakt is (de
+  // uitpak-cache van app.py) - dus als je "Geluid uitpakken" tikt en
+  // ONMIDDELLIJK daarna een ANDER bestand opent, komt dat antwoord terug
+  // terwijl het geopende bestand alweer veranderd is. Zonder deze bewaking
+  // zou playAudio() dan de audio van het VERLATEN bestand op het NU geopende
+  // bestand zetten - dezelfde ERNSTIG 1/2-les als bij loadSub()/
+  // loadEmbeddedSub() hierboven, nu voor audio. Geen eigen teller: dit is
+  // geen nieuwe "selectie": resetFileState() hoogt S._fileToken bij ELKE
+  // bestandswissel op, dus lezen zonder ophogen volstaat hier. Niet
+  // S._selToken: een srt-keuze tijdens het uitpakken zou de audio verwerpen.
+  const token = S._fileToken;   // een srt-keuze tijdens het uitpakken mag de audio niet verwerpen
+  if(S.jobCancel) S.jobCancel();
+  S.audioState = 'loading';
+  updateAudioButton();
+  // Vroeger riep openEntry() dit onvoorwaardelijk aan zodra een bestand
+  // openging; nu is er pas iets te tonen zodra prepare() ook echt draait.
+  showProgressUnder(path);
+  try{
+    const d = await api('/api/audio/prepare',{method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({path})});
+    if(token !== S._fileToken) return;   // ondertussen een ander bestand geopend
+    S.jobKey = d.key;
+    if(d.state === 'done'){
+      playAudio(d.key); setProg(100,'gereed','done');
+      S.audioState = 'done'; updateAudioButton();
+      return;
+    }
+    setProg(0, d.copy ? `${d.codec} \u2014 kopiëren` : `${d.codec} \u2192 aac hercoderen`);
+    // Gebruikt dezelfde generieke pollJob(url, ...) als de MKV-taken hieronder
+    // (blueprint §5: "pollJob() wordt veralgemeend naar /api/mkv/job") - hier
+    // stond eerder een eigen pollJob(key)-functie met dezelfde naam als de
+    // generieke poller verderop in dit bestand; de laatst gedefinieerde functie
+    // wint in JavaScript, dus die tweede definitie maakte de generieke poller
+    // ongemerkt dode code. Eén poller, geen naamsbotsing meer.
+    //
+    // Vanaf hier is de bewaking al dubbel geregeld, zoals bij
+    // loadEmbeddedSub(): zodra S.jobCancel hieronder gezet is, meldt
+    // resetFileState() de poller zelf af vóór hij nog een onTick/onDone/
+    // onError kan afvuren - een token-controle in die callbacks zou dus
+    // niets meer beschermen dat de cancel-functie niet al beschermt.
+    S.jobCancel = pollJob('/api/audio/progress?key=' + encodeURIComponent(d.key), {
+      onTick: dd => setProg(dd.percent, dd.copy ? 'kopiëren' : 'hercoderen naar aac'),
+      onDone: dd => {
+        setProg(100, 'gereed', 'done'); playAudio(d.key);
+        S.audioState = 'done'; updateAudioButton();
+      },
+      onError: dd => {
+        setProg(100, dd.error || 'uitpakken mislukt', 'err'); toast('Uitpakken mislukt','err');
+        S.audioState = 'error'; updateAudioButton();
+      },
+    });
+  }catch(e){
+    if(token !== S._fileToken) return;
+    toast(e.message,'err');
+    S.audioState = 'error'; updateAudioButton();
+  }
+}
+
+function setProg(pct, txt, cls=''){
+  const row = $('#progRow');
+  if(!row) return;
+  row.className = 'prog ' + cls;
+  $('#progFill').style.width = pct + '%';
+  $('#progPct').textContent = pct + '%';
+  $('#progTxt').textContent = txt;
+}
+
+function playAudio(key){
+  const a = $('#audio');
+  a.classList.remove('hide');
+  a.src = '/api/audio?key=' + encodeURIComponent(key);
+}
+
+// ---------------------------------------------------------------- events
+$('#bPrepareAudio').onclick = () => {
+  if(S.opened && S.audioState !== 'loading') prepare(S.opened);
+};
+$('#mTv').onclick = ()=> setMode('tv');
+$('#mLocal').onclick = ()=> setMode('local');
+function setMode(m){
+  S.mode = m;
+  $('#mTv').setAttribute('aria-pressed', m==='tv');
+  $('#mLocal').setAttribute('aria-pressed', m==='local');
+  $('#tvBar').classList.toggle('hide', m!=='tv');
+  $('#localBar').classList.toggle('hide', m!=='local');
+  $('#bReload').disabled = m!=='tv';
+  if(m==='local'){ $('#dot').className='dot'; browse($('#browsePath').value); }
+  else { $('#audio').pause(); poll(); }
+  // De knop hoort uitsluitend bij de lokale modus (blueprint: verborgen, niet
+  // stuk, als de handeling hier niets kan doen).
+  updateAudioButton();
+}
+
+$('#sHere').onclick = ()=> setScope('here');
+$('#sAll').onclick = ()=> setScope('all');
+function setScope(s){
+  S.scope = s;
+  $('#sHere').setAttribute('aria-pressed', s==='here');
+  $('#sAll').setAttribute('aria-pressed', s==='all');
+  render();
+}
+
+$('#fpsFrom').onchange = fpsFactor;
+$('#fpsTo').onchange = fpsFactor;
+$('#bFps').onclick = ()=> scale(fpsFactor());
+
+document.querySelectorAll('button.nudge').forEach(b=>{
+  b.onclick = ()=> shift(parseInt(b.dataset.d,10));
+});
+$('#bUndo').onclick = undo;
+$('#bReset').onclick = reset;
+$('#subSel').onchange = e => loadSub(e.target.value);
+$('#browseGo').onclick = ()=> browse($('#browsePath').value);
+$('#browsePath').onkeydown = e => { if(e.key==='Enter') browse(e.target.value); };
+
+$('#bSave').onclick = async ()=>{
+  // Los pad, ongewijzigd: het bestaande /api/subtitle/save-pad met .orig-backup.
+  if(S.subOrigin !== 'embedded'){
+    if(!S.subPath || !S.dirty) return;
+    $('#bSave').disabled = true;
+    try{
+      const d = await api('/api/subtitle/save',{method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({path:S.subPath, cues:S.cues.map(c=>({
+          start:Math.round(c.start), end:Math.round(c.end), text:c.text}))})});
+      // Wat op schijf staat is nu de nieuwe basis.
+      S.base = S.cues.map(c=>({...c, start:Math.round(c.start), end:Math.round(c.end)}));
+      S.ops = []; applyOps();
+      toast(`Opgeslagen \u00b7 backup ${d.backup.split('/').pop()}`,'ok');
+      render();
+      refreshPlayer('srt', S.subPath, null);
+    }catch(e){ toast(e.message,'err'); $('#bSave').disabled = false; }
+    return;
+  }
+
+  // Ingebed spoor: twee tikken (drie bij ASS/SSA), zie updateSaveButton().
+  // Geen confirm()-venster en geen invoerveld - op de Nest Hub is tikken het
+  // enige dat er is (blueprint \u00a75).
+  if(!S.trackInfo || !S.dirty) return;
+  const maxStage = S.trackInfo.editable === 'convert' ? 2 : 1;
+  clearTimeout(S.mkvSaveTimer);
+  if(S.mkvSaveStage < maxStage){
+    S.mkvSaveStage++;
+    updateSaveButton();
+    // Na tien seconden zonder de volgende tik valt de knop terug naar het
+    // begin (blueprint \u00a75: "Na tien seconden zonder tweede tik valt hij
+    // terug"). Een tik n\u00e1 die timeout mag dus nooit meer alsnog starten -
+    // vandaar dat dit dezelfde stage-teller reset die de trage-tik-klik
+    // hieronder ook zou zien.
+    S.mkvSaveTimer = setTimeout(()=>{ S.mkvSaveStage = 0; updateSaveButton(); }, 10000);
+    return;
+  }
+  // Laatste tik: de stage-teller gaat DIRECT terug naar 0, zodat een trage
+  // dubbelklik die na deze regel nog een keer binnenkomt niet per ongeluk
+  // een tweede mux start op basis van een niet meer geldige "we zijn al op
+  // de laatste stage"-toestand.
+  S.mkvSaveStage = 0;
+  clearTimeout(S.mkvSaveTimer);
+  await doMkvSave();
+};
+
+$('#bReload').onclick = async ()=>{
+  if(!S.session){ toast('Geen sessie','err'); return; }
+  if(S.dirty){ toast('Sla eerst op','err'); return; }
+  // Dezelfde weg als na het opslaan, ook als "speler bijwerken" uit staat: wie op
+  // de knop tikt, wil het nu.
+  const was = CFG.refresh; CFG.refresh = true;
+  try{
+    if(S.subOrigin === 'embedded' && S.mkvPath) await refreshPlayer('mkv', S.mkvPath, mkvTrackHint());
+    else if(S.subPath) await refreshPlayer('srt', S.subPath, null);
+    else toast('Kies eerst een ondertitel','err');
+  } finally { CFG.refresh = was; }
+};
+
+document.onkeydown = e => {
+  if(e.target.tagName === 'INPUT') return;
+  const k = {'ArrowLeft':-100,'ArrowRight':100,'ArrowDown':-1000,'ArrowUp':1000}[e.key];
+  if(k){ e.preventDefault(); shift(k); }
+  if(e.key === 'z' && (e.ctrlKey||e.metaKey)){ e.preventDefault(); undo(); }
+  if(e.key === ' ' && S.mode==='local'){
+    e.preventDefault();
+    const a = $('#audio'); if(a.src) a.paused ? a.play() : a.pause();
+  }
+  if(e.key === 'Enter' && S.mode==='local' && S.selected){
+    const e2 = entries.find(x=>x.path===S.selected); if(e2) openEntry(e2);
+  }
+};
+window.onbeforeunload = e => { if(S.dirty) return e.returnValue = 'Niet-opgeslagen wijzigingen'; };
+
+setInterval(poll, 1000);
+setInterval(render, 120);
+loadSettings(); buildMenu();
+fillFps(); poll(); render();
+</script>
+</body>
+</html>

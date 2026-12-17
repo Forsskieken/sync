@@ -1,0 +1,62 @@
+# CPU worker machine, the one with the web service (system unit): /etc/systemd/system/subtitle-sync-align.service
+# Started by subtitle-sync-align.socket. Replace the <placeholders>.
+[Unit]
+Description=subtitle-sync alignment worker (CPU, socket activated)
+Requires=subtitle-sync-align.socket
+After=subtitle-sync-align.socket
+# One message per fault, with the command that fixes it (see notify.py).
+OnFailure=subtitle-align-failed@%n.service
+# Three crashes in five minutes and systemd stops trying; OnFailure then sends the message.
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# Not root: the same account as subtitle-sync.service.
+User=<service user>
+Group=<service group>
+WorkingDirectory=/opt/subtitle-sync
+# Route B only reads its models; nothing may be fetched while running.
+Environment=HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 OMP_NUM_THREADS=8
+# The worker's own cache of the audio it was sent (kept under 2 GB, oldest first).
+CacheDirectory=subtitle-sync-align
+# The "reported" flags (see notify.py), shared with the web service and with
+# subtitle-align-failed@.service, which must all name the same directory
+# (/var/lib/subtitle-sync) and run as the same account. Without it, the
+# ExecStartPost below cannot find the flags in this sandbox, fails silently
+# and the next fault is never reported again.
+StateDirectory=subtitle-sync
+ExecStart=/opt/subtitle-sync/.venv-align/bin/python /opt/subtitle-sync/align_worker.py \
+    --models /opt/subtitle-sync/models --threads 8 --idle-exit 600
+ExecStartPost=-/usr/bin/python3 /opt/subtitle-sync/notify.py recovered %n
+Restart=on-failure
+RestartSec=10
+
+# Limits measured on a 16-core machine with 27 GiB free: route B peaked at 3.65 GiB.
+# A runaway stops here instead of taking the web service and the Docker
+# containers along; half of the cores, and last in line for CPU and disk.
+MemoryHigh=4.5G
+MemoryMax=5G
+CPUQuota=800%
+CPUWeight=20
+Nice=15
+IOSchedulingClass=idle
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+# The worker needs no network at all: its socket arrives as an open file.
+PrivateNetwork=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+RestrictNamespaces=yes
+ReadOnlyPaths=/opt/subtitle-sync
+# No MemoryDenyWriteExecute here, unlike subtitle-sync.service: torch generates
+# machine code at run time (oneDNN), and with that option it dies on its first matrix product.
+
+[Install]
+# Not enabled: the socket is what gets enabled.

@@ -1,0 +1,300 @@
+"""align_job - the web service's side of aligning: make the audio, choose where
+to compute, stream the answers in, take over halfway when the GPU drops out.
+
+Plain functions and one job dict (the same shape as the mkv jobs, so the page
+polls it the same way); app.py wires them to the endpoints and to mkv's
+one-task-at-a-time slot.
+
+Where to compute (blueprint 2026-12-16): the GPU machine first, behind a 1 s
+health check; anything wrong before or during the job sends the rest to the CPU
+worker on this machine, once, without a loop. The page is told where and why.
+
+The names shown to the user come from the environment (ALIGN_REMOTE_LABEL,
+ALIGN_LOCAL_LABEL) so no machine name is built into the code.
+"""
+
+import hashlib
+import json
+import logging
+import os
+import statistics
+import subprocess
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional
+
+import httpx
+
+import align_rules
+import notify
+
+log = logging.getLogger("align")
+
+REMOTE = "remote-gpu"
+LOCAL = "local-cpu"
+
+
+def remote_label() -> str:
+    # Read per call, not at import: the environment of the service is final by
+    # then, and tests can set it.
+    return os.environ.get("ALIGN_REMOTE_LABEL", "").strip()[:40] or "GPU machine"
+
+
+def local_label() -> str:
+    return os.environ.get("ALIGN_LOCAL_LABEL", "").strip()[:40] or "this machine"
+
+
+# Fault key for notify_once: a refused token stays refused until someone fixes it.
+TOKEN_KEY = "align-token"
+
+
+@dataclass
+class Place:
+    name: str                       # REMOTE or LOCAL
+    base_url: str                   # "http://host:8092", or "http://worker" with uds
+    token: Optional[str] = None
+    uds: Optional[str] = None       # path of the Unix socket (the local CPU worker)
+    read_timeout_s: float = 120.0   # longest silence between two answers
+
+
+class PlaceFailed(Exception):
+    """The place could not (finish) the job. `kind`: unreachable | busy | token |
+    unavailable | dropped | failed; `reason` is what the page shows."""
+
+    def __init__(self, kind: str, reason: str):
+        self.kind, self.reason = kind, reason
+        super().__init__(f"{kind}: {reason}")
+
+
+def _client(place: Place, timeout: httpx.Timeout) -> httpx.Client:
+    transport = httpx.HTTPTransport(uds=place.uds) if place.uds else None
+    headers = {"Authorization": f"Bearer {place.token}"} if place.token else {}
+    return httpx.Client(base_url=place.base_url, transport=transport, timeout=timeout, headers=headers)
+
+
+# ------------------------------------------------------------------ audio
+
+def prepare_flac(src: Path, dest: Path) -> str:
+    """16 kHz mono FLAC of the first audio track at `dest`; returns its sha256.
+
+    With 5.1 the dialogue is almost always in the centre channel, and music and
+    effects are mostly gone there; the measurement showed that matters more than
+    the choice of model. Everything else is a plain downmix. FLAC is lossless
+    and about a third of the size of wav, which is what has to cross the network.
+    """
+    if not dest.is_file():
+        probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
+                                "-show_entries", "stream=channels", "-of", "json", str(src)],
+                               capture_output=True, text=True, timeout=60)
+        if probe.returncode != 0:
+            raise RuntimeError(f"ffprobe failed on {src.name}: {probe.stderr.strip()[-200:]}")
+        streams = json.loads(probe.stdout or "{}").get("streams") or []
+        if not streams:
+            raise RuntimeError(f"no audio track in {src.name}")
+        channels = int(streams[0].get("channels") or 2)
+        mix = ["-af", "pan=mono|c0=FC"] if channels >= 6 else ["-ac", "1"]
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(dest.name + ".part")
+        cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", str(src), "-vn", "-sn", "-dn",
+               "-map", "0:a:0", *mix, "-ar", "16000", "-c:a", "flac", "-f", "flac", str(tmp)]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0 or not tmp.is_file():
+            tmp.unlink(missing_ok=True)
+            raise RuntimeError(f"ffmpeg could not make the alignment audio: {r.stderr.strip()[-300:]}")
+        tmp.replace(dest)
+    h = hashlib.sha256()
+    with dest.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------ talking to a worker
+
+def health(place: Place, timeout_s: float = 1.0, check_busy: bool = True) -> None:
+    """Raises PlaceFailed unless the worker is there and usable. The 1 s limit is
+    the whole point: a switched-off GPU machine must cost the page a second, not a minute."""
+    try:
+        with _client(place, httpx.Timeout(timeout_s)) as c:
+            r = c.get("/healthz")
+    except httpx.HTTPError as e:
+        raise PlaceFailed("unreachable", f"onbereikbaar ({type(e).__name__})") from e
+    if r.status_code != 200:
+        try:
+            why = r.json().get("reason", "")
+        except ValueError:
+            why = ""
+        raise PlaceFailed("unavailable", f"niet bruikbaar: {why or 'HTTP ' + str(r.status_code)}")
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    if check_busy and body.get("busy"):
+        raise PlaceFailed("busy", "bezet met een andere uitlijning")
+
+
+def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict], None]) -> dict:
+    """POST /align and hand every cue line to `on_result`. Returns the final line.
+
+    Raises PlaceFailed when the worker refuses before the first line (nothing
+    computed) or the connection breaks midway ("dropped"; the lines that came
+    in before that were already passed on).
+    """
+    timeout = httpx.Timeout(connect=3.0, read=place.read_timeout_s, write=120.0, pool=5.0)
+    try:
+        with _client(place, timeout) as c:
+            have = c.head(f"/audio/{meta['audio_sha256']}")
+            if have.status_code == 401:
+                raise PlaceFailed("token", "token geweigerd")
+            files = None if have.status_code == 200 else {"audio": ("audio.flac", flac.open("rb"), "audio/flac")}
+            try:
+                with c.stream("POST", "/align", data={"meta": json.dumps(meta)}, files=files) as r:
+                    if r.status_code != 200:
+                        r.read()
+                        raise _refusal(r)
+                    final = None
+                    for line in r.iter_lines():
+                        if not line.strip():
+                            continue
+                        msg = json.loads(line)
+                        if "done" in msg:
+                            final = msg
+                        elif "i" in msg:
+                            on_result(msg)
+            finally:
+                if files:
+                    files["audio"][1].close()
+    except (httpx.HTTPError, ValueError) as e:
+        # ValueError: a line that is not JSON; the stream is not trustworthy any more.
+        raise PlaceFailed("dropped", f"verbinding verbroken ({type(e).__name__})") from e
+    return final or {"done": False, "error": "stream ended without a final line", "retryable": True}
+
+
+def _refusal(r: httpx.Response) -> PlaceFailed:
+    try:
+        body = r.json()
+    except ValueError:
+        body = {}
+    reason = str(body.get("reason", ""))[:200]
+    if r.status_code == 401:
+        return PlaceFailed("token", "token geweigerd")
+    if r.status_code == 409:
+        holder = body.get("holder", "")
+        if reason == "busy":
+            return PlaceFailed("busy", "bezet met een andere uitlijning")
+        return PlaceFailed("busy", f"GPU bezet: {holder}" if holder else "GPU bezet")
+    return PlaceFailed("unavailable", reason or f"HTTP {r.status_code}")
+
+
+# ------------------------------------------------------------------ the job
+
+def _label(place: Place, fallback_reason: Optional[str]) -> str:
+    if place.name == REMOTE:
+        return remote_label()
+    return f"{local_label()} ({fallback_reason})" if fallback_reason else local_label()
+
+
+def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: int, settings: dict,
+            flac: Path, remote: Optional[Place], local: Place, remote_problem: Optional[str] = None) -> None:
+    """Runs the whole job and fills `job`: place, place_label, reason, results
+    ({position: result dict}), percent, state. Raises nothing the caller must
+    handle apart from errors it wants to turn into state=error."""
+    t0 = time.monotonic()
+    job.update(phase="audio voorbereiden", total=len(cues), results={}, percent=0, place=None,
+               place_label="", reason=None)
+    sha = prepare_flac(src, flac)
+    meta = {"job_id": job["id"][:32], "audio_sha256": sha, "from_ms": from_ms, "window_ms": window_ms,
+            "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"]} for n, c in enumerate(cues)]}
+
+    def take(msg: dict) -> None:
+        job["results"][msg["i"]] = msg
+        job["percent"] = min(99, int(100 * len(job["results"]) / max(1, len(cues))))
+
+    finals = {}
+    reason = remote_problem       # e.g. the token file is missing: the GPU machine is configured but unusable
+    if remote is not None:
+        job.update(phase=f"rekenen op {remote_label()}", place=REMOTE, place_label=_label(remote, None))
+        log.info("align start: %s, %d cues, place %s", src.name, len(cues), REMOTE)
+        try:
+            health(remote)
+            final = stream_align(remote, meta, flac, take)
+            finals[REMOTE] = final
+            if final.get("done"):
+                notify.clear(TOKEN_KEY)
+            else:
+                raise PlaceFailed("failed", _final_reason(final))
+        except PlaceFailed as e:
+            reason = _fallback_reason(e)
+            log.warning("align: %s did not finish (%s); %s takes over %d of %d cues. reason=%s",
+                        REMOTE, e, local_label(), len(cues) - len(job["results"]), len(cues), reason)
+            if e.kind == "token":
+                _tell_token_refused()
+    else:
+        log.info("align start: %s, %d cues, place %s (%s)", src.name, len(cues), LOCAL,
+                 remote_problem or "no remote worker configured")
+
+    # A cue the GPU answered with status "fout" (a compute error on that one cue,
+    # not "not found in the audio") is not done: the CPU gets it again. Other
+    # statuses are real answers, even when the answer is "unsure".
+    pending = [n for n in range(len(cues)) if n not in job["results"] or job["results"][n].get("status") == "fout"]
+    if pending:
+        if reason is None and remote is not None:
+            reason = f"{len(pending)} regels mislukten op {remote_label()}"
+        job.update(place=LOCAL, place_label=_label(local, reason), reason=reason,
+                   phase=f"rekenen op {local_label()}")
+        meta_local = dict(meta)
+        if job["results"]:
+            # Cues already done stay as they are; the CPU only does the rest but
+            # still gets all cues as context, and the offset found so far.
+            meta_local["todo"] = pending
+            offs = [r["spoken_start"] - cues[n]["start"] for n, r in job["results"].items() if r["status"] == "ok"]
+            meta_local["shift_ms"] = int(statistics.median(offs)) if offs else 0
+        try:
+            # The first request starts the socket-activated worker, which checks
+            # its model files (about 1 GB of sha256) before it answers: be patient.
+            health(local, timeout_s=90.0, check_busy=False)
+            final = stream_align(local, meta_local, flac, take)
+        except PlaceFailed as e:
+            log.error("align: local CPU worker failed (%s) after %d of %d cues. Nothing was written. "
+                      "Check: journalctl -u subtitle-sync-align -n 50 --no-pager on %s", e,
+                      len(job["results"]), len(cues), local_label())
+            raise RuntimeError(f"Lokaal rekenproces ({local_label()}) onbereikbaar of mislukt: {e.reason}. "
+                               f"Op {local_label()}: journalctl -u subtitle-sync-align -n 50") from e
+        finals[LOCAL] = final
+        if not final.get("done"):
+            log.error("align: local CPU worker reported %s after %d of %d cues. Nothing was written.",
+                      final.get("error"), len(job["results"]), len(cues))
+            raise RuntimeError(f"rekenproces stopte: {final.get('error')}. "
+                               f"Op {local_label()}: journalctl -u subtitle-sync-align -n 50")
+
+    applied = align_rules.apply(cues, job["results"], settings)
+    moved = sum(1 for a in applied if a["state"] in ("verschoven", "ingekort"))
+    notspoken = sum(1 for a in applied if a["state"] == "niet_gesproken")
+    unsure = sum(1 for a in applied if a["state"] in ("onzeker", "conflict"))
+    shifts = [a["shift"] for a in applied if a["state"] in ("verschoven", "ingekort")]
+    median = statistics.median(shifts) / 1000 if shifts else 0.0
+    log.info("aligned: %d moved, %d not spoken, %d unsure, median shift %+.1f s, %.0f s, device %s",
+             moved, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL)
+    if len(cues) and unsure > 0.3 * len(cues):
+        log.warning("align: more than 30%% of the cues (%d of %d) are unsure; the subtitle may not belong "
+                    "to this audio or may drift more than the search window", unsure, len(cues))
+    job["finals"] = finals
+
+
+def _final_reason(final: dict) -> str:
+    err = str(final.get("error", "onbekende fout"))
+    return {"gpu time limit": "GPU-tijdslimiet (8 min) bereikt",
+            "gpu claim lost": "GPU-claim kwijtgeraakt"}.get(err, err[:200])
+
+
+def _fallback_reason(e: PlaceFailed) -> str:
+    return {"unreachable": f"{remote_label()} onbereikbaar", "token": "token geweigerd",
+            "dropped": f"{remote_label()} viel weg"}.get(e.kind, e.reason)
+
+
+def _tell_token_refused() -> None:
+    log.error("%s refused the token of this machine; computing locally instead", remote_label())
+    notify.notify_once(TOKEN_KEY, f"{remote_label()} weigert het token van {local_label()}. Eerst: vergelijk "
+                                  f"het tokenbestand op {local_label()} (ALIGN_REMOTE_TOKEN_FILE) met het "
+                                  f"tokenbestand van de uitlijndienst op {remote_label()} (--token-file).")

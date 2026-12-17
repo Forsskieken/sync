@@ -1,0 +1,22 @@
+# CPU worker machine, the one with the web service (system unit): /etc/systemd/system/subtitle-sync-align.socket
+# systemd listens here and starts subtitle-sync-align.service on the first
+# request; the worker stops itself after 10 minutes without work, so the model
+# (3-4 GB of memory) is only loaded while someone is aligning.
+[Unit]
+Description=subtitle-sync alignment worker (socket)
+
+[Socket]
+ListenStream=/run/subtitle-sync/align.sock
+# Only the service account and its group; this socket has no token.
+SocketMode=0660
+SocketUser=<service user>
+SocketGroup=<service group>
+# systemd creates /run/subtitle-sync itself, owned by root:root, whatever
+# SocketUser says. With 0750 the web service (not root) could not even walk
+# through the directory to the socket (EACCES), and the CPU fallback would
+# never work. 0755 is safe: the socket file's own mode (0660) is the lock.
+# Check after `systemctl enable --now`:  ls -ld /run/subtitle-sync  (drwxr-xr-x)
+DirectoryMode=0755
+
+[Install]
+WantedBy=sockets.target

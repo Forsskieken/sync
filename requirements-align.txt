@@ -1,0 +1,23 @@
+# Dependencies of the alignment worker (its own venv, see install-align.sh).
+# The web service keeps its small requirements.txt; torch never enters that venv.
+#
+# torch/torchaudio are pinned with the "+cpu" local version. Only the PyTorch
+# CPU index carries that tag, so pip can never satisfy these pins with the
+# default PyPI wheel, which is the CUDA build (several GB of nvidia-* packages).
+# install-align.sh supplies the CPU index and checks afterwards that no
+# nvidia/cuda package slipped in.
+#
+# torchaudio is in maintenance mode since 2.8. 2.11 still has
+# functional.forced_align and the MMS_FA / WAV2VEC2_ASR_LARGE_LV60K_960H
+# pipelines; the pin keeps it that way. Fallback if a later version drops them:
+# ctc-forced-aligner (same technique, maintained separately).
+torch==2.11.0+cpu
+torchaudio==2.11.0+cpu
+numpy==2.5.5
+
+# Route B (Cohere Transcribe 2 Nano) is native in transformers from 5.27.0;
+# no trust_remote_code needed.
+transformers==5.27.1
+# Route A1 fallback. Brings ctranslate2, av, onnxruntime and tokenizers.
+faster-whisper==1.2.1
+huggingface_hub==2.7.0
