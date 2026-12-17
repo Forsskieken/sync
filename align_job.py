@@ -27,9 +27,14 @@ from typing import Callable, List, Optional
 import httpx
 
 import align_rules
+import align_shape
 import notify
 
 log = logging.getLogger("align")
+
+# Same limits as the worker's validate_meta; a longer list is refused there.
+MAX_ANCHORS = 2000
+DEFAULT_JUMP_SEARCH_MS = 5 * 60 * 1000
 
 REMOTE = "remote-gpu"
 LOCAL = "local-cpu"
@@ -210,6 +215,7 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
                place_label="", reason=None)
     sha = prepare_flac(src, flac)
     meta = {"job_id": job["id"][:32], "audio_sha256": sha, "from_ms": from_ms, "window_ms": window_ms,
+            "jump_search_ms": int(settings.get("jump_search_ms", DEFAULT_JUMP_SEARCH_MS)),
             "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"]} for n, c in enumerate(cues)]}
 
     def take(msg: dict) -> None:
@@ -251,10 +257,11 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
         meta_local = dict(meta)
         if job["results"]:
             # Cues already done stay as they are; the CPU only does the rest but
-            # still gets all cues as context, and the offset found so far.
+            # still gets all cues as context, and what the first place learned: one
+            # anchor (nominal start, offset) per good cue. A single median would be
+            # wrong for every stretch once the subtitle jumped or drifted.
             meta_local["todo"] = pending
-            offs = [r["spoken_start"] - cues[n]["start"] for n, r in job["results"].items() if r["status"] == "ok"]
-            meta_local["shift_ms"] = int(statistics.median(offs)) if offs else 0
+            meta_local["anchors"] = _anchors(cues, job["results"])
         try:
             # The first request starts the socket-activated worker, which checks
             # its model files (about 1 GB of sha256) before it answers: be patient.
@@ -277,14 +284,52 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     moved = sum(1 for a in applied if a["state"] in ("verschoven", "ingekort"))
     notspoken = sum(1 for a in applied if a["state"] == "niet_gesproken")
     unsure = sum(1 for a in applied if a["state"] in ("onzeker", "conflict"))
+    searches = sum(f.get("jump_searches") or 0 for f in finals.values())
+    jumps = sum(f.get("jumps_found") or 0 for f in finals.values())
     shifts = [a["shift"] for a in applied if a["state"] in ("verschoven", "ingekort")]
     median = statistics.median(shifts) / 1000 if shifts else 0.0
     log.info("aligned: %d moved, %d not spoken, %d unsure, median shift %+.1f s, %.0f s, device %s",
              moved, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL)
+    _describe_shape(job, cues)
     if len(cues) and unsure > 0.3 * len(cues):
         log.warning("align: more than 30%% of the cues (%d of %d) are unsure; the subtitle may not belong "
-                    "to this audio or may drift more than the search window", unsure, len(cues))
+                    "to this audio or may drift more than the search window (%d jump searches, %d confirmed)",
+                    unsure, len(cues), searches, jumps)
     job["finals"] = finals
+
+
+def _anchors(cues: List[dict], results: dict) -> List[list]:
+    """[nominal start, spoken - nominal] of every good cue, in time order, thinned to
+    at most MAX_ANCHORS by taking every n-th (a worker refuses more)."""
+    pts = sorted([cues[n]["start"], r["spoken_start"] - cues[n]["start"]]
+                 for n, r in results.items() if r.get("status") == "ok" and r.get("spoken_start") is not None)
+    step = -(-len(pts) // MAX_ANCHORS) or 1
+    return pts[::step]
+
+
+def _describe_shape(job: dict, cues: List[dict]) -> None:
+    """job["shape"]: jumps and the frame-rate proposal, from the good cues of all places."""
+    points = [(cues[n]["start"], r["spoken_start"] - cues[n]["start"]) for n, r in job["results"].items()
+              if r.get("status") == "ok" and r.get("spoken_start") is not None]
+    shape = align_shape.shape_of(points)
+    job["shape"] = shape
+    jumps = ", ".join(f"{_mmss(j['at_ms'])} ({j['delta_ms'] / 1000:+.1f} s)" for j in shape["jumps"])
+    head = f"shape: {len(shape['segments'])} segments" + (f", jumps at {jumps}" if jumps else "")
+    if shape["rate"] is None:
+        tail = "rate not estimated (too few good cues)"
+    elif shape["fps_from"]:
+        tail = (f"rate {shape['rate']:.5f} over {shape['rate_cues']} cues -> fps "
+                f"{shape['fps_from']:g} -> {shape['fps_to']:g} suggested")
+    elif not shape["rate_reliable"]:
+        tail = f"rate {shape['rate']:.5f} over {shape['rate_cues']} cues is not steady, no conversion"
+    else:
+        tail = f"rate {shape['rate']:.5f}, no conversion"
+    log.info("%s; %s", head, tail)
+
+
+def _mmss(ms: int) -> str:
+    s = int(ms) // 1000
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 
 def _final_reason(final: dict) -> str:

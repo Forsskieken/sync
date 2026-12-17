@@ -10,9 +10,12 @@ The text rules are shared with tools/align_bench.py, which imports them from
 here, so the measurement and the product cannot drift apart.
 """
 
+import bisect
+import itertools
 import re
 import statistics
 import sys
+import time
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, List, Optional
@@ -113,18 +116,134 @@ def slice_f32(pcm, start_s: float, end_s: float):
 
 # ------------------------------------------------------------------ driver
 
-class RunningOffset:
-    """Median of (spoken start - nominal start) over the last 5 good cues, so a
-    subtitle that drifts away gradually is followed instead of lost."""
+# A drift is only a plausible frame-rate error below this slope: the largest
+# real ratio in the list (30 -> 25 fps) is 20 %, but only 25 -> 23.976 (4.3 %) and
+# its relatives occur between subtitle and video of one episode. A steeper line
+# through twelve points is noise, and the median is then the safer guess.
+MAX_SLOPE = 0.05
+# Good cues the line is drawn through. The blueprint said 12, but twelve cues of
+# dense dialogue (one every 4-5 s) span under a minute, and the line needs at least
+# FIT_MIN_SPAN_MS to be more than noise; 24 reach that in dense scenes too.
+FIT_POINTS = 24
+FIT_MIN_POINTS = 6       # fewer than this and a slope is noise
+FIT_MIN_SPAN_MS = 60_000  # ... and so are points closer together than this
+# Pairs closer than this give slopes dominated by the +-0.1 s timing noise.
+FIT_MIN_PAIR_MS = 5_000
+KEEP_SLOPE_SPAN_MS = 300_000   # a slope measured over less is not carried across a jump
+JUMP_SPLIT_MS = 10_000          # between neighbouring good cues, a step bigger than this is a jump
 
-    def __init__(self, seed: Iterable[int] = ()):
-        self.recent = deque(seed, maxlen=5)
 
-    def value(self) -> int:
-        return int(statistics.median(self.recent)) if self.recent else 0
+def theil_sen(points) -> Optional[tuple]:
+    """(intercept, slope) of the Theil-Sen line through (x, y) points: the slope
+    is the median of the slopes between pairs, so a few wrong points and the
+    stretch behind a jump do not tilt it the way a least-squares line would.
+    None when no pair is far enough apart."""
+    slopes = [(y2 - y1) / (x2 - x1) for (x1, y1), (x2, y2) in itertools.combinations(points, 2)
+              if abs(x2 - x1) >= FIT_MIN_PAIR_MS]
+    if not slopes:
+        return None
+    b = statistics.median(slopes)
+    a = statistics.median(y - b * x for x, y in points)
+    return a, b
 
-    def add(self, offset_ms: int) -> None:
+
+class OffsetTracker:
+    """Predicts (spoken start - nominal start) for the next cue.
+
+    With enough good cues spread over enough time it draws a straight line
+    through the last 24 (offset = a + b * time), so a subtitle made for
+    another frame rate is followed even across a stretch of unsure cues; a median
+    of the last 5 offsets stood still there and walked away from the truth at
+    2.6 s per minute. With fewer points it is that median, as before.
+    """
+
+    def __init__(self, prior: Iterable[int] = (), points: Iterable[tuple] = ()):
+        self.points = deque(points, maxlen=FIT_POINTS)         # (nominal start ms, offset ms)
+        self.recent = deque(prior or [y for _, y in self.points], maxlen=5)   # offsets only, in order of arrival
+        self.kept_slope: Optional[float] = None
+
+    def add(self, nominal_ms: int, offset_ms: int) -> None:
+        self.points.append((nominal_ms, offset_ms))
         self.recent.append(offset_ms)
+
+    def load(self, points: List[tuple]) -> None:
+        """Replace the state by points chosen by the caller (the anchors of a takeover),
+        nearest to the cue first."""
+        self.points = deque(points, maxlen=FIT_POINTS)
+        self.recent = deque((y for _, y in list(points)[:5]), maxlen=5)
+
+    def _line(self) -> Optional[tuple]:
+        pts = self.points
+        if len(pts) < FIT_MIN_POINTS:
+            return None
+        xs = [x for x, _ in pts]
+        if max(xs) - min(xs) < FIT_MIN_SPAN_MS:
+            return None
+        fit = theil_sen(pts)
+        if fit is None or abs(fit[1]) > MAX_SLOPE:
+            return None
+        return fit
+
+    def slope(self) -> float:
+        """Best knowledge of the drift per ms (0.0 = none known)."""
+        line = self._line()
+        if line:
+            return line[1]
+        return self.kept_slope or 0.0
+
+    def predict(self, nominal_ms: int) -> int:
+        line = self._line()
+        if line:
+            return int(round(line[0] + line[1] * nominal_ms))
+        if self.points and self.kept_slope is not None:
+            # just after a jump: the new level, with the drift of before the jump
+            b = self.kept_slope
+            return int(round(statistics.median(y - b * x for x, y in self.points) + b * nominal_ms))
+        if self.recent:
+            return int(statistics.median(self.recent))
+        return 0
+
+    def reset(self, anchor_ms: int, offset_ms: int) -> None:
+        """After a confirmed jump: forget the points of before it. The slope stays
+        when it was measured over 5 minutes or more: a frame-rate error does not
+        change because a commercial block was cut out."""
+        pts = list(self.points)
+        line = self._line()
+        if line and pts and max(x for x, _ in pts) - min(x for x, _ in pts) >= KEEP_SLOPE_SPAN_MS:
+            self.kept_slope = line[1]
+        self.points.clear()
+        self.recent.clear()
+        self.add(anchor_ms, offset_ms)
+
+
+def _nearest_same_side(known: List[tuple], nominal_ms: int, n: int) -> List[tuple]:
+    """Up to n points of `known` (sorted by nominal time) nearest to nominal_ms,
+    nearest first, from the same stretch as the nearest one: a step of more than
+    JUMP_SPLIT_MS in offset between neighbours is a jump, and the points behind
+    it say nothing about this side."""
+    if not known:
+        return []
+    i = bisect.bisect_left(known, (nominal_ms, -10 ** 12))
+    if i == 0:
+        start = 0
+    elif i == len(known):
+        start = len(known) - 1
+    else:
+        start = i - 1 if nominal_ms - known[i - 1][0] <= known[i][0] - nominal_ms else i
+    out = [known[start]]
+    lo, hi = start - 1, start + 1
+    while len(out) < n:
+        can_lo = lo >= 0 and abs(known[lo][1] - known[lo + 1][1]) <= JUMP_SPLIT_MS
+        can_hi = hi < len(known) and abs(known[hi][1] - known[hi - 1][1]) <= JUMP_SPLIT_MS
+        if not (can_lo or can_hi):
+            break
+        if can_lo and (not can_hi or nominal_ms - known[lo][0] <= known[hi][0] - nominal_ms):
+            out.append(known[lo])
+            lo -= 1
+        else:
+            out.append(known[hi])
+            hi += 1
+    return out
 
 
 def order_indices(cues: List[Cue], from_ms: int) -> List[int]:
@@ -137,57 +256,278 @@ def order_indices(cues: List[Cue], from_ms: int) -> List[int]:
     return ahead + behind
 
 
+# Three cues with words in a row that give no answer: the subtitle has probably
+# jumped (a commercial block of another length). Two is common in a quiet scene
+# with an unclear voice; with four the search starts after more than 15 s of
+# lost cues for nothing. Chosen by reasoning, not by measurement: step 9 of the
+# blueprint measures it.
+JUMP_AFTER = 3
+# Per run and per place. A subtitle that does not belong to the audio at all
+# would otherwise search for ever and eat the 8 minutes the GPU is lent for.
+MAX_JUMP_SEARCHES = 8
+JUMP_CONFIRM_TOL_MS = 1000
+SEARCH_LOOKAHEAD = 4        # the cue to search with is the first of the next 4 ...
+SEARCH_MIN_WORDS = 4        # ... that has this many words: a long sentence is least likely a chance hit
+OVERLAP_S = 2.0             # blocks of a jump search overlap, so no position is skipped
+
+
+def _log(level: str, msg: str) -> None:
+    # stderr of the compute child goes to the worker's journal; level is the
+    # journal priority word, the same convention as the lines elsewhere here.
+    print(f"align_core: {level} {msg}" if level != "INFO" else f"align_core: {msg}", file=sys.stderr, flush=True)
+
+
+def _speaks(cue: Cue) -> bool:
+    return cue.kind is None and bool(cue.words)
+
+
+def _fmt_time(ms: int) -> str:
+    s = abs(int(ms)) // 1000
+    return f"{s // 3600}:{s // 60 % 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
+
+
 def run_alignment(cues: List[Cue], from_ms: int, window_s: float, duration_s: float, engine,
                   emit: Callable[[int, Result], None], todo: Optional[Iterable[int]] = None,
-                  initial_shift_ms: int = 0, should_stop: Callable[[], bool] = lambda: False) -> int:
+                  initial_shift_ms: int = 0, should_stop: Callable[[], bool] = lambda: False,
+                  *, jump_search_s: float = 0.0, anchors: Iterable[tuple] = (),
+                  max_jump_searches: int = MAX_JUMP_SEARCHES, stats: Optional[dict] = None) -> int:
     """Align the cues one by one with `engine`; `emit(cue.i, result)` is called
-    as soon as a cue is done. `engine.align(context, target, ws, we)` returns a
-    Result. Returns the number of cues processed.
+    as soon as a cue is done (a cue may be emitted twice: after a jump the cues
+    in front of it get a second try and the later answer replaces the first).
+    `engine.align(context, target, ws, we)` returns a Result. Returns the number
+    of cues processed.
 
-    Forward and backward passes keep separate running offsets: the offset at
-    `from_ms` says nothing about the start of the episode. The backward pass is
-    seeded with the first good offsets of the forward pass, which is the
-    nearest knowledge we have.
+    Forward and backward passes keep separate trackers: the offset at `from_ms`
+    says nothing about the start of the episode. The backward pass starts with
+    the first good points of the forward pass, which is the nearest knowledge we
+    have.
+
+    jump_search_s  > 0: after JUMP_AFTER unsure cues in a row, look for the
+                   speech up to this far (seconds) from where it was expected
+    anchors        [(nominal ms, offset ms)] of cues a previous place already
+                   did; each cue starts from the nearest ones (a takeover)
+    stats          if given, filled with jump_searches, jumps_found, model_calls
     """
+    drv = _Driver(cues, window_s, duration_s, engine, emit, should_stop, jump_search_s,
+                  anchors, max_jump_searches)
     wanted = None if todo is None else set(todo)
     order = [k for k in order_indices(cues, from_ms) if wanted is None or cues[k].i in wanted]
     forward = [k for k in order if cues[k].start >= from_ms]
     backward = [k for k in order if cues[k].start < from_ms]
     seed = [initial_shift_ms] if initial_shift_ms else []
-    first_good: List[int] = []
-    done = failures = 0
-    for pass_no, group in enumerate((forward, backward)):
-        offs = RunningOffset(seed if pass_no == 0 else (first_good or seed))
-        for k in group:
-            if should_stop():
-                return done
-            cue = cues[k]
-            shift = offs.value()
+    try:
+        if drv.run_pass(forward, OffsetTracker(seed), collect_first=True):
+            drv.run_pass(backward, OffsetTracker(seed, points=drv.first_points))
+    finally:
+        if stats is not None:
+            stats.update(jump_searches=drv.searches, jumps_found=drv.jumps_found, model_calls=drv.calls)
+    return len(drv.done)
+
+
+class _Driver:
+    """The state of one run_alignment call: what was emitted, the failure count
+    and the jump-search budget are shared by the forward and the backward pass."""
+
+    def __init__(self, cues, window_s, duration_s, engine, emit, should_stop, jump_search_s, anchors,
+                 max_jump_searches):
+        self.cues, self.window_s, self.duration_s = cues, window_s, duration_s
+        self.engine, self.emit_cb, self.should_stop = engine, emit, should_stop
+        self.jump_search_ms = int(jump_search_s * 1000)
+        self.max_searches = max_jump_searches
+        self.known = sorted(anchors)           # [(nominal ms, offset ms)], anchors and our own good cues
+        self.use_known = bool(self.known)
+        self.status = {}                       # cue.i -> last emitted status
+        self.done = set()
+        self.failures = 0
+        self.searches = self.jumps_found = self.calls = 0
+        self.budget_warned = False
+        self.first_points: List[tuple] = []
+
+    # ---- bookkeeping
+    def emit(self, cue: Cue, res: Result) -> None:
+        self.status[cue.i] = res.status
+        self.done.add(cue.i)
+        self.emit_cb(cue.i, res)
+
+    def good(self, tracker: "OffsetTracker", cue: Cue, res: Result) -> int:
+        off = int(res.start_s * 1000) - cue.start
+        tracker.add(cue.start, off)
+        if self.use_known:
+            bisect.insort(self.known, (cue.start, off))
+        return off
+
+    def predict(self, tracker: "OffsetTracker", nominal_ms: int) -> int:
+        if self.use_known:
+            near = _nearest_same_side(self.known, nominal_ms, FIT_POINTS)
+            if near:
+                tracker.load(near)
+        return tracker.predict(nominal_ms)
+
+    # ---- one model call (or a few), with the failure rule
+    def align_one(self, cue: Cue, shift: int) -> Result:
+        """_align_one, but a crash becomes a "fout" result and five in a row end the run."""
+        try:
+            res = _align_one(self.cues, cue, shift, self.window_s, self.duration_s, self.counted())
+            self.failures = 0
+            return res
+        except Exception as e:  # noqa: BLE001 - one bad cue must not lose the run
+            return self._failed(cue, e)
+
+    def align_block(self, cue: Cue, shift: int, w: float) -> Result:
+        try:
+            res = _align_at(self.cues, cue, shift, w, self.duration_s, self.counted())
+            self.failures = 0
+            return res
+        except Exception as e:  # noqa: BLE001
+            return self._failed(cue, e)
+
+    def _failed(self, cue: Cue, e: Exception) -> Result:
+        res = Result("fout", reason=f"{type(e).__name__}: {e}"[:120])
+        self.failures += 1
+        _log("WARN", f"cue {cue.i} failed: {res.reason}")
+        if self.failures >= MAX_CONSECUTIVE_FAILURES:
+            # a broken model or a full GPU fails every cue; stop instead of
+            # reporting hundreds of identical errors as results
+            raise RuntimeError(f"{self.failures} cues failed in a row, last: {res.reason}") from e
+        return res
+
+    def counted(self):
+        drv = self
+
+        class Counting:
+            def align(self, *a):
+                drv.calls += 1
+                return drv.engine.align(*a)
+        return Counting()
+
+    # ---- the pass
+    def run_pass(self, group: List[int], tracker: "OffsetTracker", collect_first: bool = False) -> bool:
+        """False when should_stop ended it early."""
+        streak, last_good, idx = 0, -1, 0
+        failed = 0                 # searches in a row that found nothing, no good cue in between
+        while idx < len(group):
+            if self.should_stop():
+                return False
+            cue = self.cues[group[idx]]
+            shift = self.predict(tracker, cue.start)
             if cue.kind:
                 res = Result("niet_gesproken", reason=cue.kind, source="rule")
             elif cue.has_digits and not cue.words:
                 res = Result("onzeker", reason="digits_only")
             else:
-                try:
-                    res = _align_one(cues, cue, shift, window_s, duration_s, engine)
-                    failures = 0
-                except Exception as e:  # noqa: BLE001 - one bad cue must not lose the run
-                    res = Result("fout", reason=f"{type(e).__name__}: {e}"[:120])
-                    failures += 1
-                    print(f"align_core: cue {cue.i} failed: {res.reason}", file=sys.stderr)
-                    if failures >= MAX_CONSECUTIVE_FAILURES:
-                        # a broken model or a full GPU fails every cue; stop instead of
-                        # reporting hundreds of identical errors as results
-                        raise RuntimeError(f"{failures} cues failed in a row, last: {res.reason}") from e
-            res = plausible(cue, res, shift, window_s)
+                res = self.align_one(cue, shift)
+            res = plausible(cue, res, shift, self.window_s)
+            self.emit(cue, res)
             if res.status == "ok":
-                off = int(res.start_s * 1000) - cue.start
-                offs.add(off)
-                if pass_no == 0 and len(first_good) < 5:
-                    first_good.append(off)
-            emit(cue.i, res)
-            done += 1
-    return done
+                self.good(tracker, cue, res)
+                if collect_first and len(self.first_points) < FIT_POINTS:
+                    self.first_points.append((cue.start, int(res.start_s * 1000) - cue.start))
+                streak, last_good, failed = 0, idx, 0
+            elif _speaks(cue) and res.status in ("onzeker", "niet_gevonden"):
+                streak += 1
+            idx += 1
+            # After a search that found nothing, the next one waits for twice as many
+            # unsure cues (3, 6, 12, then 12 again): a stretch of audio that is really
+            # missing (an inserted scene, music) is searched for the same nothing every
+            # 3 cues otherwise, and would use up the budget before the real jump comes.
+            if streak >= JUMP_AFTER * min(4, 2 ** failed) and self.jump_search_ms > 0:
+                outcome = self.search_jump(group, idx, last_good, tracker)
+                if outcome is not None:
+                    streak = 0
+                    failed = failed + 1 if outcome < 0 else 0
+                    if outcome >= 0:                 # confirmed: carry on after the cues it used
+                        idx, last_good = outcome + 1, outcome
+        return True
+
+    # ---- jump search
+    def search_jump(self, group: List[int], idx: int, last_good: int, tracker: "OffsetTracker") -> Optional[int]:
+        """Look for where the speech went. None: nothing was searched (no budget,
+        no suitable cue); -1: searched, nothing confirmed; otherwise the index in
+        `group` of the last cue the search handled."""
+        if self.searches >= self.max_searches:
+            if not self.budget_warned:
+                self.budget_warned = True
+                _log("WARN", f"jump search budget ({self.max_searches}) used up at cue "
+                             f"{self.cues[group[idx - 1]].i}; remaining unsure cues are left as they are. "
+                             f"Likely cause: the subtitle does not belong to this audio.")
+            return None
+        pick = next((j for j in range(idx, min(idx + SEARCH_LOOKAHEAD, len(group)))
+                     if _speaks(self.cues[group[j]]) and len(self.cues[group[j]].words) >= SEARCH_MIN_WORDS), None)
+        if pick is None:
+            return None
+        cue = self.cues[group[pick]]
+        confirm = [j for j in range(pick + 1, len(group)) if _speaks(self.cues[group[j]])
+                   and not (self.cues[group[j]].has_digits and not self.cues[group[j]].words)][:2]
+        self.searches += 1
+        t0, calls0 = time.monotonic(), self.calls
+        base = tracker.predict(cue.start)
+        slope = tracker.slope()
+        dur_s = (cue.end - cue.start) / 1000
+        w = max(3.0, (MAX_WINDOW_S - dur_s) / 2)
+        step_ms = max(5000, int((MAX_WINDOW_S - dur_s - OVERLAP_S) * 1000))
+        kmax = -(-self.jump_search_ms // step_ms)
+        found = None
+        for k in range(1, kmax + 1):
+            for sign in (1, -1):
+                if self.should_stop():
+                    return -1
+                cand = base + sign * k * step_ms
+                if (cue.start + cand) / 1000 - w >= self.duration_s or (cue.end + cand) / 1000 + w <= 0:
+                    continue                       # this block lies outside the audio
+                res = plausible(cue, self.align_block(cue, cand, w), cand, self.window_s)
+                if res.status != "ok":
+                    continue
+                found = self._confirm(pick, cue, res, group, confirm, slope)
+                if found:
+                    break
+            if found:
+                break
+        took = time.monotonic() - t0
+        used = self.calls - calls0
+        if not found:
+            _log("INFO", f"jump search at cue {cue.i} (nominal {_fmt_time(cue.start)}): nothing within "
+                         f"+-{self.jump_search_ms // 1000} s, keeping {base / 1000:+.1f} s "
+                         f"({used} model calls, {took:.1f} s)")
+            return -1
+        new_off, hits = found
+        self.jumps_found += 1
+        _log("INFO", f"jump search at cue {cue.i} (nominal {_fmt_time(cue.start)}): found {new_off / 1000:+.1f} s "
+                     f"(was {base / 1000:+.1f} s), confirmed by {len(hits)} cues, {used} model calls, {took:.1f} s")
+        tracker.reset(cue.start, new_off)
+        for jj, c2, r2 in hits:
+            self.emit(c2, r2)
+            self.good(tracker, c2, r2)
+        # The cues between the last good one and the anchor lie on one side of the
+        # jump or the other; one more try at the new level for those not yet ok.
+        # What really lies before the jump stays unsure, which is correct.
+        for j in range(last_good + 1, pick):
+            gc = self.cues[group[j]]
+            if _speaks(gc) and not (gc.has_digits and not gc.words) and self.status.get(gc.i) != "ok":
+                sh = tracker.predict(gc.start)
+                r = plausible(gc, self.align_one(gc, sh), sh, self.window_s)
+                if r.status == "ok":
+                    self.emit(gc, r)
+                    self.good(tracker, gc, r)
+        return max(j for j, _, _ in hits)
+
+    def _confirm(self, pick: int, cue: Cue, res: Result, group, confirm, slope):
+        """A hit counts only when the next cues, searched in the ordinary window at
+        the new level, land on the same level. CTC pins a sentence somewhere in
+        any audio, so a single hit proves nothing."""
+        new_off = int(res.start_s * 1000) - cue.start
+        offsets = [new_off]
+        hits = []
+        for j in confirm:
+            c2 = self.cues[group[j]]
+            expected = int(new_off + slope * (c2.start - cue.start))
+            r2 = plausible(c2, self.align_one(c2, expected), expected, self.window_s)
+            if r2.status != "ok":
+                return None
+            offsets.append(int(r2.start_s * 1000) - c2.start - slope * (c2.start - cue.start))
+            hits.append((j, c2, r2))
+        if not hits or max(offsets) - min(offsets) > JUMP_CONFIRM_TOL_MS:
+            return None
+        return new_off, [(pick, cue, res)] + hits
 
 
 MAX_CONSECUTIVE_FAILURES = 5

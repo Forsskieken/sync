@@ -217,6 +217,14 @@ press **Opslaan**, which saves like always. English only, and it works on the
 episode that is open, never on a folder. The subtitle may be off by up to 25 s
 (the search window, adjustable); a larger offset is nudged by hand first.
 
+**Jumps and frame rates.** When the subtitle suddenly sits minutes off from some
+point on (a commercial block of another length), the aligner searches the audio
+up to 5 minutes around where it expects the speech (menu: *Sprong zoeken tot*, 0
+switches it off), accepts a hit only when the next cues confirm it, and reports
+the jump. When the offset instead grows evenly over the episode, it proposes the
+frame-rate conversion (e.g. 25 -> 23.976) as one button that converts and aligns
+again; it never converts by itself.
+
 ### Two workers, one protocol
 
 `align_worker.py` is the same program in two places and speaks the same HTTP in
@@ -411,8 +419,8 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/player/seek` | POST | Move the TV player to a position |
 | `/api/player/refresh` | POST | After a save: refresh the item in Jellyfin and make the playing client load the subtitle again (`{session_id, item_id, saved_path, kind: "srt"\|"mkv", track_hint?, method?}`) |
 | `/api/align/where` | GET | Where a job would run now: `{place, label}` |
-| `/api/align/start` | POST | `{path, cues, from_ms, lang, settings?}` → starts aligning, returns `{job}`; `400` for a non-English subtitle or settings out of range, `409` while another job (a mux too) runs |
-| `/api/align/job?id=` | GET | State, place and reason, counts; `rows` (new times and status per cue) when finished or with `rows=1` |
+| `/api/align/start` | POST | `{path, cues, from_ms, lang, settings?}` (settings include `jump_search_ms`, 0 to 600000) → starts aligning, returns `{job}`; `400` for a non-English subtitle or settings out of range, `409` while another job (a mux too) runs |
+| `/api/align/job?id=` | GET | State, place and reason, counts; `rows` (new times and status per cue) when finished or with `rows=1`; `shape` (jumps found and the frame-rate proposal) when finished |
 | `/api/mkv/tracks?path=` | GET | Tracks in a container, with `editable`/`reason` per track and the language tiles to offer |
 | `/api/mkv/extract` | POST | `{path, track_id}` → starts extracting an embedded track, returns `{job}` |
 | `/api/mkv/job?id=` | GET | State, percentage, phase and error of a track/mux job; a finished extract also carries `cues` |

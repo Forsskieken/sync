@@ -197,27 +197,33 @@ def main(argv=None) -> int:
 
     cues = [make_cue(c["i"], c["start"], c["end"], c["text"]) for c in meta["cues"]]
     t1 = time.monotonic()
-    processed = [0]
+    # A cue can be emitted twice (the second try after a jump); count it once.
+    seen = set()
 
     def emit(i, r: Result):
-        processed[0] += 1
+        seen.add(i)
         out({"i": i, "status": r.status,
              "spoken_start": None if r.start_s is None else int(round(r.start_s * 1000)),
              "spoken_end": None if r.end_s is None else int(round(r.end_s * 1000)),
              "confidence": r.conf, "reason": r.reason})
 
+    stats: dict = {}
     run_alignment(cues, meta["from_ms"], meta["window_ms"] / 1000, duration, engine, emit,
-                  todo=meta.get("todo"), initial_shift_ms=meta.get("shift_ms", 0))
+                  todo=meta.get("todo"), initial_shift_ms=meta.get("shift_ms", 0),
+                  jump_search_s=meta.get("jump_search_ms", 0) / 1000,
+                  anchors=[tuple(a) for a in meta.get("anchors", [])], stats=stats)
     run_s = time.monotonic() - t1
     covered = (max(c.end for c in cues) - min(c.start for c in cues)) / 1000 if cues else 0
     vram = None
     if args.device == "cuda":
         import torch
         vram = round(torch.cuda.max_memory_reserved() / 2**20)
-    out({"done": True, "processed": processed[0], "device": args.device, "run_s": round(run_s, 1),
+    out({"done": True, "processed": len(seen), "device": args.device, "run_s": round(run_s, 1),
          "rtf": round(run_s / covered, 4) if covered else None, "load_s": round(load_s, 1),
          "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
-         "torch_reserved_mib": vram})
+         "torch_reserved_mib": vram,
+         "jump_searches": stats.get("jump_searches", 0), "jumps_found": stats.get("jumps_found", 0),
+         "model_calls": stats.get("model_calls", 0)})
     return 0
 
 

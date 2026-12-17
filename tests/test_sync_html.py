@@ -72,7 +72,7 @@ def _handler(session):
             elif p == "/api/video/info":
                 self._send({"fps": 23.976})
             elif p == "/api/align/job":
-                self._send(ALIGN_JOB)
+                self._send(self.server.align_job)
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -130,12 +130,13 @@ document.body.appendChild(p)},@@WAIT@@);
 
 @unittest.skipUnless(CHROMIUM, "chromium niet gevonden")
 class SyncHtml(unittest.TestCase):
-    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None):
+    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(SESSION))
         srv.page = page.encode()
         srv.posts = []
+        srv.align_job = align_job or ALIGN_JOB
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
                                                 "position_ms": 2000, "verified": True}
         self.posts = srv.posts
@@ -232,6 +233,74 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(start["settings"]["fast_gap"], 700)
         self.assertEqual(len(start["cues"]), len(CUES))
 
+    # ---- sprongen en framerate (blueprint 2026-12-17, aanvulling)
+    SHAPE_JOB = {**ALIGN_JOB, "shape": {
+        "segments": [], "jumps": [{"at_ms": 1122000, "delta_ms": 185000}], "rate": 1.04268, "rate_reliable": True,
+        "rate_cues": 512, "start_offset_ms": 400, "drift_ms": 117600, "fps_from": 25, "fps_to": 23.976,
+        "fps_pairs": [[25, 23.976]]}}
+
+    def test_sprong_en_framerate_worden_getoond(self):
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);",
+            wait=6000, align_job=self.SHAPE_JOB,
+            extra="({jumps:[...document.querySelectorAll('#alignJumps .alignJump')].map(e=>e.textContent),"
+                  "fps:document.querySelector('#alignFpsTxt').textContent,"
+                  "hidden:document.querySelector('#alignFps').className})")
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual(x["jumps"], ["Sprong gevonden bij 18:42: +3:05"])
+        self.assertIn("25 fps gemaakt, video is 23,976 fps", x["fps"])
+        self.assertIn("van +0,4 s tot +118 s", x["fps"])
+        self.assertNotIn("hide", x["hidden"])
+
+    def test_geen_balk_zonder_framerate_voorstel(self):
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),2200);", wait=6000,
+                          extra="({hidden:document.querySelector('#alignFps').className,"
+                                "jumps:document.querySelectorAll('#alignJumps .alignJump').length})")
+        self.assertIn("hide", r["extra"]["hidden"])
+        self.assertEqual(r["extra"]["jumps"], 0)
+
+    def test_omzetten_en_opnieuw_uitlijnen_vult_de_lijsten_en_start_een_run(self):
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
+            "setTimeout(()=>{window.__t0=JSON.stringify(S.cues.map(c=>c.start));document.querySelector('#bFpsAlign').click()},5200);",
+            wait=8000, align_job=self.SHAPE_JOB,
+            extra="({from:document.querySelector('#fpsFrom').value,to:document.querySelector('#fpsTo').value,"
+                  "ops:S.ops.map(o=>o.type+(o.factor?':'+o.factor.toFixed(4):'')),"
+                  "before:JSON.parse(__t0),after:S.cues.map(c=>c.start)})")
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual((x["from"], x["to"]), ("25", "23.976"))
+        self.assertEqual(x["ops"], ["scale:1.0427"])
+        self.assertAlmostEqual(x["after"][1] / x["before"][1], 25 / 23.976, places=3)
+        starts = [b for p, b in self.posts if p == "/api/align/start"]
+        self.assertEqual(len(starts), 2)                           # de eerste run en de nieuwe
+        # de nieuwe run krijgt de omgezette cues
+        self.assertAlmostEqual(starts[1]["cues"][1]["start"] / starts[0]["cues"][1]["start"], 25 / 23.976, places=3)
+
+    def test_sprong_zoeken_menu_keuze_gaat_mee_naar_de_server(self):
+        r = self.run_page(
+            "setTimeout(()=>{document.querySelector('#tileJump').click();document.querySelector('#bAlign').click()},2200);",
+            wait=5000, extra="({shown:document.querySelector('#tileJump').textContent,stored:localStorage.getItem('sync.settings')})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["shown"], "10 min")                # van de standaard 5 naar 10
+        self.assertEqual(json.loads(r["extra"]["stored"])["jump_min"], 10)
+        start = [b for p, b in self.posts if p == "/api/align/start"][0]
+        self.assertEqual(start["settings"]["jump_search_ms"], 600000)
+
+    def test_sprong_zoeken_standaard_5_min_en_url_en_uit(self):
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500,
+                          extra="({d:document.querySelector('#tileJump').textContent})")
+        self.assertEqual(r["extra"]["d"], "5 min")
+        start = [b for p, b in self.posts if p == "/api/align/start"][0]
+        self.assertEqual(start["settings"]["jump_search_ms"], 300000)
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500, query="?jump=0",
+                          extra="({d:document.querySelector('#tileJump').textContent})")
+        self.assertEqual(r["extra"]["d"], "uit")
+        self.assertEqual([b for p, b in self.posts if p == "/api/align/start"][0]["settings"]["jump_search_ms"], 0)
+        r = self.run_page("", wait=2000, query="?jump=7", extra="({d:CFG.jump_min})")       # geen keuze: standaard
+        self.assertEqual(r["extra"]["d"], 5)
+
     def test_overnemen_weigert_na_ongedaan_en_een_nieuwe_stap(self):
         """Regressie: de controle telde alleen het aantal stappen. Ongedaan gevolgd door
         een andere stap laat dat aantal gelijk, terwijl de rijen bij andere cues horen."""
@@ -300,3 +369,4 @@ class SyncHtml(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

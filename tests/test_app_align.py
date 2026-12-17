@@ -82,7 +82,8 @@ class Endpoints(unittest.TestCase):
         self.assertIn("Engels", r.json()["detail"])
 
     def test_settings_outside_their_range_are_400(self):
-        for bad in ({"lead": 5000}, {"lead": "150"}, {"lead": True}, {"nope": 1}, {"cps": 3}, {"window_ms": 100}):
+        for bad in ({"lead": 5000}, {"lead": "150"}, {"lead": True}, {"nope": 1}, {"cps": 3}, {"window_ms": 100},
+                    {"jump_search_ms": 600001}, {"jump_search_ms": -1}, {"jump_search_ms": "300000"}):
             with self.subTest(bad):
                 self.assertEqual(self.start(settings=bad).status_code, 400)
 

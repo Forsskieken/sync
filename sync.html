@@ -227,6 +227,10 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 /* ---- uitlijnen ---- */
 .alignHint{font:400 12px/1.4 var(--sans);color:var(--dim);margin-top:6px}
 .alignSum{font:600 13px/1.4 var(--sans);color:var(--cyan);margin:10px 0 8px}
+.alignJump{font:600 12px/1.4 var(--sans);color:var(--yellow);margin:0 0 6px}
+.alignFps{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--cyan);border-radius:8px;padding:8px 10px;margin:0 0 8px;
+  font:400 12px/1.4 var(--sans);color:var(--text)}
+.alignFps span{flex:1 1 200px}
 .alignRows{max-height:300px;overflow-y:auto;border:1px solid var(--line);border-radius:8px;margin-bottom:10px}
 .arow{display:grid;grid-template-columns:34px 1fr;gap:2px 8px;padding:7px 10px;border-bottom:1px solid #20202C;cursor:pointer}
 .arow:last-child{border-bottom:0}
@@ -373,6 +377,11 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   </div>
   <div class="hide" id="alignRes">
     <div class="alignSum" id="alignSum"></div>
+    <div id="alignJumps"></div>
+    <div class="alignFps hide" id="alignFps">
+      <span id="alignFpsTxt"></span>
+      <button class="act" id="bFpsAlign">Omzetten en opnieuw uitlijnen</button>
+    </div>
     <div class="alignRows" id="alignRows"></div>
     <div class="grid" style="grid-template-columns:2fr 1fr;gap:8px">
       <button class="act primary" id="bTake">Overnemen</button>
@@ -1538,6 +1547,10 @@ const SETTINGS = [
   {k:'fast_lead', url:'fastlead', label:'Snelle wissel: voorloop', note:'ruimere voorloop bij een snelle wissel', unit:'ms', min:0,  max:1000,  step:50,  def:250},
   {k:'window_s',  url:'window',   label:'Zoekvenster',       note:'hoever naast de huidige tijd gezocht wordt', unit:'s', min:5,    max:60,    step:5,   def:25},
 ];
+// "Sprong zoeken tot": een keuze met tikken, geen invoerveld (minuten; 0 = uit). Gaat als
+// jump_search_ms naar de server, die dezelfde grenzen bewaakt (app.py, _ALIGN_RANGES).
+const JUMP_CHOICES = [0, 2, 5, 10];
+const JUMP_DEFAULT = 5;
 const METHODS = ['auto','toggle','replay','stop-resume'];
 const METHOD_TXT = {auto:'automatisch', toggle:'uit/aan', replay:'opnieuw starten', 'stop-resume':'stoppen en hervatten'};
 const CFG = {};        // de geldige waarden van nu
@@ -1556,6 +1569,8 @@ function loadSettings(){
     const fromUrl = intOf(q.get(d.url)), fromStore = intOf(stored[d.k]);
     CFG[d.k] = clampSetting(d, fromUrl ?? fromStore ?? d.def);
   });
+  const jq = intOf(q.get('jump')), js = intOf(stored.jump_min);
+  CFG.jump_min = JUMP_CHOICES.includes(jq) ? jq : (JUMP_CHOICES.includes(js) ? js : JUMP_DEFAULT);
   const r = q.get('refresh');
   CFG.refresh = r === '0' ? false : r === '1' ? true : (typeof stored.refresh === 'boolean' ? stored.refresh : true);
   const m = q.get('method');
@@ -1569,6 +1584,7 @@ function alignSettings(){
   const o = {};
   SETTINGS.forEach(d => { if(d.k !== 'window_s') o[d.k] = CFG[d.k]; });
   o.window_ms = CFG.window_s * 1000;
+  o.jump_search_ms = CFG.jump_min * 60000;
   return o;
 }
 
@@ -1600,6 +1616,12 @@ function buildMenu(){
     box.appendChild(settingRow(d.label, d.note, v,
       [tile('−', step(-1), d.label + ' lager'), tile('+', step(1), d.label + ' hoger')]));
   });
+  const jb = tile('', () => { CFG.jump_min = JUMP_CHOICES[(JUMP_CHOICES.indexOf(CFG.jump_min) + 1) % JUMP_CHOICES.length];
+    saveSettings(); paintMenu(); }, 'sprong zoeken tot');
+  jb.classList.add('wide'); jb.id = 'tileJump';
+  const labJ = document.createElement('div'); labJ.className = 'setting';
+  labJ.innerHTML = '<div class="lab">Sprong zoeken tot<small>tik om te wisselen; hoever de spraak gezocht wordt als de ondertitel plots minuten opschuift (reclame)</small></div>';
+  labJ.appendChild(jb); box.appendChild(labJ);
   const rv = document.createElement('span'); rv.className = 'v'; rv.id = 'set_refresh';
   const rb = tile('', () => { CFG.refresh = !CFG.refresh; saveSettings(); paintMenu(); }, 'speler bijwerken aan of uit');
   rb.classList.add('wide'); rb.id = 'tileRefresh';
@@ -1620,7 +1642,8 @@ function paintMenu(){
     el.textContent = `${CFG[d.k]} ${d.unit}`;
     el.classList.toggle('dflt', CFG[d.k] === d.def);
   });
-  const rb = $('#tileRefresh'), mb = $('#tileMethod');
+  const rb = $('#tileRefresh'), mb = $('#tileMethod'), jb = $('#tileJump');
+  if(jb) jb.textContent = CFG.jump_min ? `${CFG.jump_min} min` : 'uit';
   if(rb) rb.textContent = CFG.refresh ? 'aan' : 'uit';
   if(mb) mb.textContent = METHOD_TXT[CFG.method];
 }
@@ -1630,7 +1653,7 @@ $('#bMenu').onclick = () => {
 };
 $('#bMenuDefault').onclick = () => {
   SETTINGS.forEach(d => CFG[d.k] = d.def);
-  CFG.refresh = true; CFG.method = 'auto';
+  CFG.refresh = true; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
   saveSettings(); paintMenu();
 };
 
@@ -1747,6 +1770,7 @@ function renderAlignResult(A){
   if(c.ingekort) parts.push(`${c.ingekort} ingekort`);
   if(c.wacht) parts.push(`${c.wacht} niet berekend`);
   $('#alignSum').textContent = parts.join(' · ');
+  renderAlignShape(A);
 
   const box = $('#alignRows');
   box.innerHTML = '';
@@ -1776,6 +1800,48 @@ function renderAlignResult(A){
   $('#bTake').disabled = take === 0;
   $('#alignRes').classList.remove('hide');
 }
+
+// Sprongen en een framerate-fout die het uitlijnen onderweg zag (align_shape.py op de server).
+const mmss = ms => { const t = Math.round(Math.abs(ms) / 1000); return `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`; };
+function alignFpsPair(shape){
+  const pairs = shape.fps_pairs || [];
+  // Meerdere paren hebben dezelfde verhouding (24/23,976, 30/29,97, 60/59,94): kies het paar
+  // waarvan "naar" de framerate van de video is.
+  return pairs.find(p => S.videoFps && Math.abs(p[1] - S.videoFps) < 0.05) || pairs[0] || null;
+}
+function renderAlignShape(A){
+  const shape = (A.job && A.job.shape) || {};
+  const jumps = $('#alignJumps');
+  jumps.innerHTML = '';
+  (shape.jumps || []).forEach(j => {
+    const d = document.createElement('div');
+    d.className = 'alignJump';
+    d.textContent = `Sprong gevonden bij ${mmss(j.at_ms)}: ${j.delta_ms < 0 ? '\u2212' : '+'}${mmss(j.delta_ms)}`;
+    jumps.appendChild(d);
+  });
+  const pair = alignFpsPair(shape);
+  A.fpsPair = pair;
+  $('#alignFps').classList.toggle('hide', !pair);
+  if(pair){
+    const from = (shape.start_offset_ms || 0) / 1000, to = from + (shape.drift_ms || 0) / 1000;
+    const sg = v => (v < 0 ? '\u2212' : '+') + Math.abs(v).toFixed(Math.abs(v) < 10 ? 1 : 0).replace('.', ',') + ' s';
+    $('#alignFpsTxt').textContent = `Ondertitel lijkt op ${fmtFps(pair[0])} fps gemaakt, video is ${fmtFps(pair[1])} fps ` +
+      `(verschuiving groeit van ${sg(from)} tot ${sg(to)})`;
+  }
+}
+// De omzetting is de bestaande: dezelfde keuzelijsten, hetzelfde verankerd op 00:00:00. Daarna
+// opnieuw uitlijnen: de onzekere cues krijgen pas nu een juiste plek, en de goede worden
+// toch opnieuw gemeten, zodat er één bron van waarheid blijft.
+function fpsAndAlign(){
+  const A = S.align, pair = A && A.fpsPair;
+  if(!pair) return;
+  $('#fpsFrom').value = pair[0];
+  $('#fpsTo').value = pair[1];
+  const f = fpsFactor();
+  scale(f);
+  doAlign();
+}
+$('#bFpsAlign').onclick = fpsAndAlign;
 
 // Een tik op een rij: het stuk afspelen waar de spraak nu volgens de uitlijning zit.
 // Lokaal met de bestaande audio; op de tv zoekt de speler alleen naar het begin.

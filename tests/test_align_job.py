@@ -37,10 +37,11 @@ CUES = [{"start": 1000 * n, "end": 1000 * n + 800, "text": f"Line number {n}."} 
 class Served:
     """One worker, started in a thread, stopped on close()."""
 
-    def __init__(self, tmp: Path, name: str, mode: str, tcp: bool = False, gpu: bool = False, **cfg_kw):
+    def __init__(self, tmp: Path, name: str, mode: str, tcp: bool = False, gpu: bool = False,
+                 script: str = "fake_compute.py", **cfg_kw):
         (tmp / name).mkdir()
         self.cfg = aw.Config(gpu=gpu, token=TOKEN if tcp else None, models=tmp, cache=tmp / name,
-                             compute_cmd=[sys.executable, str(HERE / "fake_compute.py"), "--mode", mode],
+                             compute_cmd=[sys.executable, str(HERE / script), "--mode", mode],
                              gpu_max_s=5, cpu_max_s=5, renew_every_s=0.3, claim_timeout_s=5, **cfg_kw)
         self.state = aw.State(self.cfg)
         aw.Handler.state = self.state
@@ -194,6 +195,67 @@ class Job(unittest.TestCase):
     def test_local_worker_missing_is_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "this machine"):
             self.run_job(None, aj.Place(aj.LOCAL, "http://worker", uds=str(self.t / "none.sock")))
+
+
+    # The GPU place drops out after 40 % on a subtitle that jumped; the CPU place goes
+    # on with what the first one learned and does not search again.
+    def test_cpu_continues_after_a_jump_without_searching(self):
+        cues = [{"start": 4000 * n, "end": 4000 * n + 2500, "text": f"this line has plenty of words {n}"}
+                for n in range(120)]
+        truth = {"base": 5, "jumps": [[96, 180]]}           # a jump at 20 % of the cues
+        with mock.patch.dict(os.environ, {"FAKE_TRUTH": json.dumps(truth)}):
+            k = self.serve("k", "stop:0.4", tcp=True, script="fake_compute_core.py")
+            c = self.serve("c", "ok", script="fake_compute_core.py")
+            job = {"id": uuid.uuid4().hex, "state": "running"}
+            aj.execute(job, src=self.src, cues=cues, from_ms=0, window_ms=25000,
+                       settings={"jump_search_ms": 300000}, flac=self.flac,
+                       remote=k.place(aj.REMOTE, TOKEN), local=c.place(aj.LOCAL))
+        self.assertEqual(len(job["results"]), 120)
+        self.assertTrue(job["place_label"].startswith("this machine ("))
+        local = job["finals"][aj.LOCAL]
+        self.assertEqual(local["jump_searches"], 0)
+        self.assertLess(local["processed"], 120)
+        for n, r in job["results"].items():
+            self.assertEqual(r["status"], "ok", n)
+            want = cues[n]["start"] + 5000 + (180000 if cues[n]["start"] >= 96000 else 0)
+            self.assertAlmostEqual(r["spoken_start"], want, delta=100, msg=f"cue {n}")
+
+    def test_anchors_are_thinned_and_only_good_cues(self):
+        cues = [{"start": 1000 * n, "end": 1000 * n + 500, "text": "x"} for n in range(5000)]
+        res = {n: {"status": "ok", "spoken_start": 1000 * n + 500} for n in range(5000)}
+        res[3] = {"status": "onzeker", "spoken_start": None}
+        got = aj._anchors(cues, res)
+        self.assertLessEqual(len(got), aj.MAX_ANCHORS)
+        self.assertTrue(all(o == 500 for _, o in got))
+        self.assertEqual(got, sorted(got))
+
+    def test_the_job_describes_the_shape_and_logs_it(self):
+        cues = [{"start": 4000 * n, "end": 4000 * n + 2500, "text": f"this line has plenty of words {n}"}
+                for n in range(600)]
+        truth = {"base": 0.4, "ratio": 25 / 23.976}
+        with mock.patch.dict(os.environ, {"FAKE_TRUTH": json.dumps(truth)}):
+            c = self.serve("c", "ok", script="fake_compute_core.py")
+            job = {"id": uuid.uuid4().hex, "state": "running"}
+            with self.assertLogs("align", "INFO") as logs:
+                aj.execute(job, src=self.src, cues=cues, from_ms=0, window_ms=25000,
+                           settings={}, flac=self.flac, remote=None, local=c.place(aj.LOCAL))
+        shape = job["shape"]
+        self.assertEqual((shape["fps_from"], shape["fps_to"]), (25, 23.976))
+        line = next(m for m in logs.output if "shape:" in m)
+        self.assertIn("1 segments", line)
+        self.assertIn("fps 25 -> 23.976 suggested", line)
+
+    def test_a_clean_run_says_no_conversion(self):
+        cues = [{"start": 4000 * n, "end": 4000 * n + 2500, "text": f"this line has plenty of words {n}"}
+                for n in range(600)]
+        with mock.patch.dict(os.environ, {"FAKE_TRUTH": json.dumps({"base": 5})}):
+            c = self.serve("c", "ok", script="fake_compute_core.py")
+            job = {"id": uuid.uuid4().hex, "state": "running"}
+            with self.assertLogs("align", "INFO") as logs:
+                aj.execute(job, src=self.src, cues=cues, from_ms=0, window_ms=25000,
+                           settings={}, flac=self.flac, remote=None, local=c.place(aj.LOCAL))
+        self.assertTrue(any("no conversion" in m for m in logs.output))
+        self.assertIsNone(job["shape"]["fps_from"])
 
 
 if __name__ == "__main__":

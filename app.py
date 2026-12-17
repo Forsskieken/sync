@@ -677,12 +677,13 @@ async def player_refresh(body: RefreshBody):
 _ALIGN_RANGES = {
     "lead": (0, 1000), "tail": (0, 2000), "cps": (10, 30), "max_dur": (2000, 15000), "gap": (0, 500),
     "fast_gap": (0, 2000), "fast_lead": (0, 1000), "window_ms": (5000, 60000),
+    "jump_search_ms": (0, 600000),     # 0 = off; the menu offers 0, 2, 5 and 10 minutes
 }
 _MAX_CUES, _MAX_TEXT, _MAX_MS = 5000, 500, 6 * 3600 * 1000
 
 
 def _align_settings(raw: Optional[dict]) -> dict:
-    s = {**align_rules.DEFAULTS, "window_ms": 25000}
+    s = {**align_rules.DEFAULTS, "window_ms": 25000, "jump_search_ms": align_job.DEFAULT_JUMP_SEARCH_MS}
     for key, value in (raw or {}).items():
         if key not in _ALIGN_RANGES:
             raise HTTPException(400, f"Onbekende instelling: {str(key)[:30]}")
@@ -775,7 +776,7 @@ def align_job_state(id: str, rows: bool = False):
         raise HTTPException(404, "Onbekende taak")
     results = dict(job.get("results") or {})
     out = {k: job.get(k) for k in ("id", "state", "percent", "phase", "error", "started", "finished",
-                                   "place", "place_label", "reason", "total")}
+                                   "place", "place_label", "reason", "total", "shape")}
     out["done"] = len(results)
     # De regels kosten werk (en 60 kB) per aanroep; de pagina vraagt ze alleen als ze ze nodig heeft,
     # in elk geval bij het einde ("Gedeeltelijk overnemen" ook na een fout).

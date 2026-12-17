@@ -56,6 +56,9 @@ MAX_BODY = 100 * 1024 * 1024        # audio of 42 min is ~30 MB as FLAC; 100 MB 
 MAX_MS = 6 * 3600 * 1000            # nothing we align is longer than 6 hours
 MAX_CUES = 5000
 MAX_TEXT = 500
+MAX_ANCHORS = 2000                  # one per good cue of a previous place, thinned; an episode has 600-900 cues
+MAX_JUMP_SEARCH_MS = 15 * 60 * 1000  # the page offers at most 10 min; the worker accepts a bit more
+DEFAULT_JUMP_SEARCH_MS = 5 * 60 * 1000
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 JOB_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 HOLDER = "subtitle-sync"            # fixed in ga-gate's holder list
@@ -82,7 +85,8 @@ def validate_meta(m) -> dict:
     """The meta field comes from the network: check every field, refuse unknown ones."""
     if not isinstance(m, dict):
         raise BadRequest("meta must be an object")
-    allowed = {"job_id", "audio_sha256", "from_ms", "window_ms", "cues", "todo", "shift_ms"}
+    allowed = {"job_id", "audio_sha256", "from_ms", "window_ms", "cues", "todo", "shift_ms",
+               "jump_search_ms", "anchors"}
     extra = set(m) - allowed
     if extra:
         raise BadRequest(f"unknown meta field(s): {sorted(extra)[:3]}")
@@ -93,7 +97,10 @@ def validate_meta(m) -> dict:
     out = {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"],
            "from_ms": _int(m.get("from_ms"), 0, MAX_MS, "from_ms"),
            "window_ms": _int(m.get("window_ms"), 1000, 60000, "window_ms"),
-           "shift_ms": _int(m.get("shift_ms", 0), -MAX_MS, MAX_MS, "shift_ms")}
+           "shift_ms": _int(m.get("shift_ms", 0), -MAX_MS, MAX_MS, "shift_ms"),
+           # 0 switches the jump search off
+           "jump_search_ms": _int(m.get("jump_search_ms", DEFAULT_JUMP_SEARCH_MS), 0, MAX_JUMP_SEARCH_MS,
+                                  "jump_search_ms")}
     cues = m.get("cues")
     if not isinstance(cues, list) or not 1 <= len(cues) <= MAX_CUES:
         raise BadRequest(f"cues must be a list of 1..{MAX_CUES}")
@@ -110,6 +117,16 @@ def validate_meta(m) -> dict:
         clean.append({"i": i, "start": _int(c["start"], 0, MAX_MS, "cue start"),
                       "end": _int(c["end"], 0, MAX_MS, "cue end"), "text": c["text"]})
     out["cues"] = clean
+    if "anchors" in m:
+        anchors = m["anchors"]
+        if not isinstance(anchors, list) or len(anchors) > MAX_ANCHORS:
+            raise BadRequest(f"anchors must be a list of at most {MAX_ANCHORS} pairs")
+        out["anchors"] = []
+        for a in anchors:
+            if not isinstance(a, (list, tuple)) or len(a) != 2:
+                raise BadRequest("every anchor must be a [nominal_ms, offset_ms] pair")
+            out["anchors"].append([_int(a[0], 0, MAX_MS, "anchor nominal_ms"),
+                                   _int(a[1], -MAX_MS, MAX_MS, "anchor offset_ms")])
     if "todo" in m:
         todo = m["todo"]
         if not isinstance(todo, list) or len(todo) > MAX_CUES:
@@ -390,7 +407,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             meta_file = workdir / "job.json"
             meta_file.write_text(json.dumps({k: meta[k] for k in
-                                             ("from_ms", "window_ms", "cues", "todo", "shift_ms") if k in meta}))
+                                             ("from_ms", "window_ms", "cues", "todo", "shift_ms", "jump_search_ms",
+                                              "anchors") if k in meta}))
             os.chmod(meta_file, 0o600)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                        OMP_NUM_THREADS=str(cfg.threads))
@@ -432,9 +450,11 @@ class Handler(BaseHTTPRequestHandler):
             log.error("job=%s failed: %s. Nothing was written%s.", job, final.get("error"),
                       "; the CPU worker takes over" if cfg.gpu else "")
         else:
-            log.info("job=%s done: %s cues, rtf %s, load %s s, peak rss %s MiB, device %s", job,
+            log.info("job=%s done: %s cues, rtf %s, load %s s, peak rss %s MiB, device %s, "
+                     "%s jump searches (%s confirmed), %s model calls", job,
                      final.get("processed"), final.get("rtf"), final.get("load_s"),
-                     final.get("peak_rss_mib"), final.get("device"))
+                     final.get("peak_rss_mib"), final.get("device"),
+                     final.get("jump_searches"), final.get("jumps_found"), final.get("model_calls"))
         if not flags["gone"]:
             self._line(final, flags)
 
