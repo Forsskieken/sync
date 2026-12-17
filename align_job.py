@@ -313,6 +313,10 @@ def _describe_shape(job: dict, cues: List[dict]) -> None:
               if r.get("status") == "ok" and r.get("spoken_start") is not None]
     shape = align_shape.shape_of(points)
     job["shape"] = shape
+    if shape["chaotic"]:
+        log.info("shape: the good cues do not form consistent stretches (%d cues); the subtitle probably does "
+                 "not belong to this audio, no jumps or frame rate reported", len(points))
+        return
     jumps = ", ".join(f"{_mmss(j['at_ms'])} ({j['delta_ms'] / 1000:+.1f} s)" for j in shape["jumps"])
     head = f"shape: {len(shape['segments'])} segments" + (f", jumps at {jumps}" if jumps else "")
     if shape["rate"] is None:

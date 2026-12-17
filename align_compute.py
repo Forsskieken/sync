@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
-from align_core import SR, Result, make_cue, run_alignment, slice_f32
+from align_core import CPU_MAX_JUMP_SEARCHES, MAX_JUMP_SEARCHES, SR, Result, make_cue, run_alignment, slice_f32
 
 
 class CohereEngine:
@@ -211,7 +211,8 @@ def main(argv=None) -> int:
     run_alignment(cues, meta["from_ms"], meta["window_ms"] / 1000, duration, engine, emit,
                   todo=meta.get("todo"), initial_shift_ms=meta.get("shift_ms", 0),
                   jump_search_s=meta.get("jump_search_ms", 0) / 1000,
-                  anchors=[tuple(a) for a in meta.get("anchors", [])], stats=stats)
+                  anchors=[tuple(a) for a in meta.get("anchors", [])], stats=stats,
+                  max_jump_searches=MAX_JUMP_SEARCHES if args.device == "cuda" else CPU_MAX_JUMP_SEARCHES)
     run_s = time.monotonic() - t1
     covered = (max(c.end for c in cues) - min(c.start for c in cues)) / 1000 if cues else 0
     vram = None

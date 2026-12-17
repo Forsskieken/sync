@@ -122,6 +122,50 @@ class Jumps(JumpCase):
         _, _, _, st = run(t)
         self.assertLessEqual(st["jump_searches"], 5)
 
+    def test_a_phantom_level_that_holds_for_neighbouring_cues_is_not_a_jump(self):
+        """Measured on a real episode: forcing a block of text onto speech of another scene
+        gave 12 consecutive cues at levels within a second of each other, 100 s from the truth.
+        Here the phantom level (+80 s) holds for the cues in the 45 s after the jump; cues
+        further on are not fooled, so only a confirmation from far away can tell."""
+        t = truth_fn(jumps=[(1200, 180)])
+
+        def rogue(call_no, target, ws, we):
+            x = target.start / 1000
+            if 1200 <= x < 1245 and ws <= x + 80 and x + 82 <= we:
+                return Result("ok", x + 80, x + 81.5, -0.1)
+            return None
+        cues, got, _, st = run(t, rogue=rogue)
+        self.check(t, cues, got, minimum=0.9)
+        wrong = [c.i for c in cues if got[c.i].status == "ok" and abs(got[c.i].start_s - t(c)) > 0.1]
+        self.assertEqual(wrong, [])
+
+    def test_wrong_oks_after_a_jump_do_not_delay_the_search(self):
+        """Measured: right after a jump the aligner pinned cues in the wrong audio and called
+        them ok, 12 s off the trend; each such "ok" cancelled the count of unsure cues, so
+        the search began 14-25 cues late and those cues stayed wrong."""
+        t = truth_fn(jumps=[(1200, 180)])
+
+        def rogue(call_no, target, ws, we):
+            x = target.start / 1000
+            if 1200 <= x < 1245 and ws <= x + 17 and x + 19 <= we and not (ws <= x + 185 <= we):
+                return Result("ok", x + 17, x + 18.5, -0.1)       # a wrong place near the old level
+            return None
+        cues, got, _, st = run(t, rogue=rogue)
+        self.check(t, cues, got)
+        wrong = [c.i for c in cues if got[c.i].status == "ok" and abs(got[c.i].start_s - t(c)) > 0.1]
+        self.assertEqual(wrong, [])
+
+    def test_a_step_inside_the_ordinary_window_is_adopted_through_the_doubted_cues(self):
+        t = truth_fn(jumps=[(1200, 8)])          # 8 s: inside the 25 s window, over the 5 s doubt limit
+        cues, got, _, st = run(t)
+        self.check(t, cues, got)
+        self.assertEqual(st["jumps_found"], 1)
+
+    def test_with_search_off_a_step_is_taken_as_before(self):
+        t = truth_fn(jumps=[(1200, 8)])
+        cues, got, _, st = run(t, jump_search_s=0)
+        self.check(t, cues, got, minimum=0.99)
+
     def test_missing_audio_stretch_stays_unsure(self):
         # 30 cues of a block that is not in the audio, after a jump: unsure, and the rest is fine
         missing = set(range(300, 330))

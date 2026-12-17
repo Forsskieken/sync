@@ -116,10 +116,9 @@ def slice_f32(pcm, start_s: float, end_s: float):
 
 # ------------------------------------------------------------------ driver
 
-# A drift is only a plausible frame-rate error below this slope: the largest
-# real ratio in the list (30 -> 25 fps) is 20 %, but only 25 -> 23.976 (4.3 %) and
-# its relatives occur between subtitle and video of one episode. A steeper line
-# through twelve points is noise, and the median is then the safer guess.
+# A line steeper than this (5 %) is not a frame-rate error between a subtitle and its
+# video: the ones that occur (25 <-> 23.976 and its relatives) are 4.3 % at most. Such a
+# line through 24 points is noise, and the median is then the safer guess.
 MAX_SLOPE = 0.05
 # Good cues the line is drawn through. The blueprint said 12, but twelve cues of
 # dense dialogue (one every 4-5 s) span under a minute, and the line needs at least
@@ -265,7 +264,22 @@ JUMP_AFTER = 3
 # Per run and per place. A subtitle that does not belong to the audio at all
 # would otherwise search for ever and eat the 8 minutes the GPU is lent for.
 MAX_JUMP_SEARCHES = 8
+# On the CPU of the web machine one model call takes about 4.6 s (measured: 207 calls in
+# 960 s for 15 minutes of audio) and one search 10-50 calls, so a search costs 1-4 minutes
+# there against 1-4 seconds on the GPU. The blueprint's rule: more than a minute extra means
+# a lower budget on the CPU. Three searches keep the worst case near ten minutes.
+CPU_MAX_JUMP_SEARCHES = 3
 JUMP_CONFIRM_TOL_MS = 1000
+# Two cues this far (seconds) after the search cue confirm a jump. 40 s is more than a
+# window (34 s) plus the 4 s between cues, so they share no audio with the search block.
+CONFIRM_DISTANCES_S = (40, 80)
+# An "ok" result this far (ms) from where the tracker expected the speech is doubted
+# while jump search is on. On a measured episode 99 % of the good cues were within 3.1 s
+# of the trend and the worst within 4.0 s; a cue pinned in the wrong audio is anywhere
+# within the window. Without this, those wrong "ok"s break the run of unsure cues, so the
+# search starts late (after 14-25 wrong cues in a row on the test episode).
+DOUBT_MS = 5000
+DOUBT_MIN_POINTS = 3        # the trend needs a few good cues before it can doubt anything
 SEARCH_LOOKAHEAD = 4        # the cue to search with is the first of the next 4 ...
 SEARCH_MIN_WORDS = 4        # ... that has this many words: a long sentence is least likely a chance hit
 OVERLAP_S = 2.0             # blocks of a jump search overlap, so no position is skipped
@@ -405,6 +419,7 @@ class _Driver:
         """False when should_stop ended it early."""
         streak, last_good, idx = 0, -1, 0
         failed = 0                 # searches in a row that found nothing, no good cue in between
+        doubts: List[tuple] = []   # (index in group, cue, result) of "ok"s that were doubted
         while idx < len(group):
             if self.should_stop():
                 return False
@@ -417,12 +432,18 @@ class _Driver:
             else:
                 res = self.align_one(cue, shift)
             res = plausible(cue, res, shift, self.window_s)
+            if (res.status == "ok" and self.jump_search_ms > 0 and self.searches < self.max_searches
+                    and len(tracker.points) >= DOUBT_MIN_POINTS
+                    and abs(int(res.start_s * 1000) - cue.start - shift) > DOUBT_MS):
+                doubts.append((idx, cue, res))
+                res = Result("onzeker", res.start_s, res.end_s, res.conf, "off_trend", res.source)
             self.emit(cue, res)
             if res.status == "ok":
                 self.good(tracker, cue, res)
                 if collect_first and len(self.first_points) < FIT_POINTS:
                     self.first_points.append((cue.start, int(res.start_s * 1000) - cue.start))
                 streak, last_good, failed = 0, idx, 0
+                doubts.clear()
             elif _speaks(cue) and res.status in ("onzeker", "niet_gevonden"):
                 streak += 1
             idx += 1
@@ -431,7 +452,7 @@ class _Driver:
             # missing (an inserted scene, music) is searched for the same nothing every
             # 3 cues otherwise, and would use up the budget before the real jump comes.
             if streak >= JUMP_AFTER * min(4, 2 ** failed) and self.jump_search_ms > 0:
-                outcome = self.search_jump(group, idx, last_good, tracker)
+                outcome = self.search_jump(group, idx, last_good, tracker, [d for d in doubts if d[0] > last_good])
                 if outcome is not None:
                     streak = 0
                     failed = failed + 1 if outcome < 0 else 0
@@ -440,7 +461,8 @@ class _Driver:
         return True
 
     # ---- jump search
-    def search_jump(self, group: List[int], idx: int, last_good: int, tracker: "OffsetTracker") -> Optional[int]:
+    def search_jump(self, group: List[int], idx: int, last_good: int, tracker: "OffsetTracker",
+                    doubts: List[tuple]) -> Optional[int]:
         """Look for where the speech went. None: nothing was searched (no budget,
         no suitable cue); -1: searched, nothing confirmed; otherwise the index in
         `group` of the last cue the search handled."""
@@ -451,37 +473,45 @@ class _Driver:
                              f"{self.cues[group[idx - 1]].i}; remaining unsure cues are left as they are. "
                              f"Likely cause: the subtitle does not belong to this audio.")
             return None
-        pick = next((j for j in range(idx, min(idx + SEARCH_LOOKAHEAD, len(group)))
-                     if _speaks(self.cues[group[j]]) and len(self.cues[group[j]].words) >= SEARCH_MIN_WORDS), None)
-        if pick is None:
-            return None
-        cue = self.cues[group[pick]]
-        confirm = [j for j in range(pick + 1, len(group)) if _speaks(self.cues[group[j]])
-                   and not (self.cues[group[j]].has_digits and not self.cues[group[j]].words)][:2]
-        self.searches += 1
-        t0, calls0 = time.monotonic(), self.calls
-        base = tracker.predict(cue.start)
-        slope = tracker.slope()
-        dur_s = (cue.end - cue.start) / 1000
-        w = max(3.0, (MAX_WINDOW_S - dur_s) / 2)
-        step_ms = max(5000, int((MAX_WINDOW_S - dur_s - OVERLAP_S) * 1000))
-        kmax = -(-self.jump_search_ms // step_ms)
+        # 1. A doubted "ok" may be a step within the ordinary window (6-25 s): the same
+        #    far-away confirmation decides whether that level is real.
         found = None
-        for k in range(1, kmax + 1):
-            for sign in (1, -1):
-                if self.should_stop():
-                    return -1
-                cand = base + sign * k * step_ms
-                if (cue.start + cand) / 1000 - w >= self.duration_s or (cue.end + cand) / 1000 + w <= 0:
-                    continue                       # this block lies outside the audio
-                res = plausible(cue, self.align_block(cue, cand, w), cand, self.window_s)
-                if res.status != "ok":
-                    continue
-                found = self._confirm(pick, cue, res, group, confirm, slope)
+        t0, calls0 = time.monotonic(), self.calls
+        slope = tracker.slope()
+        for d_idx, d_cue, d_res in reversed(doubts[-2:]):
+            found = self._confirm(d_idx, d_cue, d_res, group, slope)
+            if found:
+                pick, cue, res = d_idx, d_cue, d_res
+                break
+        # 2. Otherwise look further away with a block of audio at a time.
+        if not found:
+            pick = next((j for j in range(idx, min(idx + SEARCH_LOOKAHEAD, len(group)))
+                         if _speaks(self.cues[group[j]]) and len(self.cues[group[j]].words) >= SEARCH_MIN_WORDS), None)
+            if pick is None:
+                return None
+            cue = self.cues[group[pick]]
+        self.searches += 1
+        base = tracker.predict(cue.start)
+        if not found:
+            dur_s = (cue.end - cue.start) / 1000
+            w = max(3.0, (MAX_WINDOW_S - dur_s) / 2)
+            step_ms = max(5000, int((MAX_WINDOW_S - dur_s - OVERLAP_S) * 1000))
+            kmax = -(-self.jump_search_ms // step_ms)
+            for k in range(1, kmax + 1):
+                for sign in (1, -1):
+                    if self.should_stop():
+                        return -1
+                    cand = base + sign * k * step_ms
+                    if (cue.start + cand) / 1000 - w >= self.duration_s or (cue.end + cand) / 1000 + w <= 0:
+                        continue                       # this block lies outside the audio
+                    res = plausible(cue, self.align_block(cue, cand, w), cand, self.window_s)
+                    if res.status != "ok":
+                        continue
+                    found = self._confirm(pick, cue, res, group, slope)
+                    if found:
+                        break
                 if found:
                     break
-            if found:
-                break
         took = time.monotonic() - t0
         used = self.calls - calls0
         if not found:
@@ -489,17 +519,20 @@ class _Driver:
                          f"+-{self.jump_search_ms // 1000} s, keeping {base / 1000:+.1f} s "
                          f"({used} model calls, {took:.1f} s)")
             return -1
-        new_off, hits = found
+        new_off, far = found
         self.jumps_found += 1
         _log("INFO", f"jump search at cue {cue.i} (nominal {_fmt_time(cue.start)}): found {new_off / 1000:+.1f} s "
-                     f"(was {base / 1000:+.1f} s), confirmed by {len(hits)} cues, {used} model calls, {took:.1f} s")
+                     f"(was {base / 1000:+.1f} s), confirmed by {len(far)} cues {CONFIRM_DISTANCES_S[0]}-"
+                     f"{CONFIRM_DISTANCES_S[1]} s further on, {used} model calls, {took:.1f} s")
         tracker.reset(cue.start, new_off)
-        for jj, c2, r2 in hits:
-            self.emit(c2, r2)
-            self.good(tracker, c2, r2)
+        self.emit(cue, res)
+        self.good(tracker, cue, res)
+        for c2, r2 in far:                   # not emitted: they come up in their turn, now at the right level
+            tracker.add(c2.start, int(r2.start_s * 1000) - c2.start)
         # The cues between the last good one and the anchor lie on one side of the
-        # jump or the other; one more try at the new level for those not yet ok.
-        # What really lies before the jump stays unsure, which is correct.
+        # jump or the other; one more try at the new level for those not yet ok
+        # (doubted ones included). What really lies before the jump stays unsure,
+        # which is correct.
         for j in range(last_good + 1, pick):
             gc = self.cues[group[j]]
             if _speaks(gc) and not (gc.has_digits and not gc.words) and self.status.get(gc.i) != "ok":
@@ -508,26 +541,38 @@ class _Driver:
                 if r.status == "ok":
                     self.emit(gc, r)
                     self.good(tracker, gc, r)
-        return max(j for j, _, _ in hits)
+        return pick
 
-    def _confirm(self, pick: int, cue: Cue, res: Result, group, confirm, slope):
-        """A hit counts only when the next cues, searched in the ordinary window at
-        the new level, land on the same level. CTC pins a sentence somewhere in
-        any audio, so a single hit proves nothing."""
-        new_off = int(res.start_s * 1000) - cue.start
-        offsets = [new_off]
-        hits = []
-        for j in confirm:
+    def _confirm(self, pick: int, cue: Cue, res: Result, group, slope: float):
+        """A hit counts only when cues well away from the search cue land on the same
+        level, each searched on its own in the ordinary window.
+
+        Neighbouring cues prove nothing: the alignment forces the whole text of a window
+        onto the audio in order, so on a measured episode a block of 12 consecutive cues
+        was placed in speech of another scene, 100 s from the truth, at levels within
+        1 s of each other for the first five. Cues CONFIRM_DISTANCES_S further on share
+        no window with the search cue; if their text really lies at the same level they
+        are found there, and if the first hit was an accident they are not."""
+        o0 = int(res.start_s * 1000) - cue.start
+        far = []
+        for dist_s in CONFIRM_DISTANCES_S:
+            j = next((j for j in range(pick + 1, len(group))
+                      if _speaks(self.cues[group[j]]) and not (self.cues[group[j]].has_digits and not self.cues[group[j]].words)
+                      and abs(self.cues[group[j]].start - cue.start) >= dist_s * 1000), None)
+            if j is None:
+                return None            # too close to the end of the audio to be sure: leave it unsure
             c2 = self.cues[group[j]]
-            expected = int(new_off + slope * (c2.start - cue.start))
+            expected = int(o0 + slope * (c2.start - cue.start))
             r2 = plausible(c2, self.align_one(c2, expected), expected, self.window_s)
             if r2.status != "ok":
                 return None
-            offsets.append(int(r2.start_s * 1000) - c2.start - slope * (c2.start - cue.start))
-            hits.append((j, c2, r2))
-        if not hits or max(offsets) - min(offsets) > JUMP_CONFIRM_TOL_MS:
+            far.append((c2.start - cue.start, int(r2.start_s * 1000) - c2.start, c2, r2))
+        (x1, o1, _, _), (x2, o2, _, _) = far
+        # the three levels must lie on one line that is no steeper than a frame-rate error can be
+        b = (o2 - o0) / x2
+        if abs(b) > MAX_SLOPE or abs(o1 - (o0 + b * x1)) > JUMP_CONFIRM_TOL_MS:
             return None
-        return new_off, [(pick, cue, res)] + hits
+        return o0, [(c2, r2) for _, _, c2, r2 in far]
 
 
 MAX_CONSECUTIVE_FAILURES = 5

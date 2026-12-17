@@ -78,6 +78,12 @@ class Shape(unittest.TestCase):
         self.assertEqual(len(s["jumps"]), 1)
         self.assertEqual((s["fps_from"], s["fps_to"]), (25, 23.976))
 
+    def test_the_size_of_a_jump_is_not_biased_by_the_drift(self):
+        # the speech sits 150 s later after the cut, on top of a 4 % drift
+        s = sh.shape_of(pts(ratio=23.976 / 25, jumps=[(1500, 150)]))
+        self.assertEqual(len(s["jumps"]), 1)
+        self.assertAlmostEqual(s["jumps"][0]["delta_ms"], 150_000, delta=3000)
+
     def test_too_few_cues_claim_no_rate(self):
         s = sh.shape_of(pts(n=20, ratio=25 / 23.976))
         self.assertIsNone(s["rate"])
@@ -93,6 +99,29 @@ class Shape(unittest.TestCase):
     def test_sparse_stretch_in_a_drifting_subtitle_is_not_a_jump(self):
         p = [q for q in pts(ratio=25 / 23.976) if not 800_000 < q[0] < 1_100_000]    # 5 minutes without cues
         self.assertEqual(len(sh.segments(p)), 1)
+
+    def test_a_real_subtitle_drifts_a_little_by_itself_and_is_still_recognised(self):
+        # measured: a correct subtitle on the test episode has its own drift of 0.3 %
+        s = sh.shape_of(pts(ratio=(23.976 / 25) * 1.0028))
+        self.assertEqual((s["fps_from"], s["fps_to"]), (23.976, 25))
+
+    def test_the_natural_drift_alone_proposes_nothing(self):
+        for r in (1.0028, 1.006, 0.995):
+            self.assertIsNone(sh.shape_of(pts(ratio=r))["fps_from"], r)
+
+    def test_cues_pinned_in_the_wrong_audio_are_not_a_list_of_jumps(self):
+        rnd = random.Random(3)
+        p = [(k * 4000, int(rnd.uniform(-90, 90) * 1000)) for k in range(500)]      # a subtitle of another episode
+        s = sh.shape_of(p)
+        self.assertEqual(s["jumps"], [])
+        self.assertTrue(s["chaotic"])
+        self.assertIsNone(s["fps_from"])
+
+    def test_a_stray_cue_is_not_a_segment(self):
+        p = pts(base=5.0)
+        p[200] = (p[200][0], p[200][1] + 60_000)
+        s = sh.shape_of(p)
+        self.assertEqual((len(s["segments"]), s["jumps"]), (1, []))
 
     def test_empty(self):
         self.assertEqual(sh.segments([]), [])

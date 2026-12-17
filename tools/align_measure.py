@@ -86,7 +86,7 @@ def run(args) -> int:
             continue
         m = json.loads(line)
         if "i" in m:
-            results[m["i"]] = {k: m.get(k) for k in ("status", "spoken_start", "reason")}
+            results[m["i"]] = {k: m.get(k) for k in ("status", "spoken_start", "confidence", "reason")}
         elif "done" in m:
             final = m
     wall = time.monotonic() - t0

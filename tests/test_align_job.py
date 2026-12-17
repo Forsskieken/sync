@@ -245,6 +245,23 @@ class Job(unittest.TestCase):
         self.assertIn("1 segments", line)
         self.assertIn("fps 25 -> 23.976 suggested", line)
 
+    def test_a_subtitle_that_does_not_fit_logs_one_plain_line(self):
+        cues = [{"start": 4000 * n, "end": 4000 * n + 2500, "text": f"this line has plenty of words {n}"}
+                for n in range(600)]
+        import random
+        rnd = random.Random(5)
+        real = aj.align_shape.shape_of
+        # what a subtitle of another episode gives: the good cues sit at offsets all over the place
+        noisy = lambda pts, prefer_to=None: real([(x, int(rnd.uniform(-90, 90) * 1000)) for x, _ in pts])  # noqa: E731
+        with mock.patch.dict(os.environ, {"FAKE_TRUTH": json.dumps({"base": 0})}):
+            c = self.serve("c", "ok", script="fake_compute_core.py")
+            job = {"id": uuid.uuid4().hex, "state": "running"}
+            with mock.patch.object(aj.align_shape, "shape_of", side_effect=noisy), self.assertLogs("align", "INFO") as logs:
+                aj.execute(job, src=self.src, cues=cues, from_ms=0, window_ms=25000,
+                           settings={}, flac=self.flac, remote=None, local=c.place(aj.LOCAL))
+        self.assertTrue(any("do not form consistent stretches" in m for m in logs.output))
+        self.assertFalse(any("jumps at" in m for m in logs.output))
+
     def test_a_clean_run_says_no_conversion(self):
         cues = [{"start": 4000 * n, "end": 4000 * n + 2500, "text": f"this line has plenty of words {n}"}
                 for n in range(600)]

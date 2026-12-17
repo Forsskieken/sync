@@ -23,6 +23,7 @@ JUMP_SPLIT_MS = 10_000      # a step of more than this between neighbours is a j
 SPLIT_DRIFT = MAX_SLOPE     # ... beyond what a frame-rate error alone adds over the distance
 MIN_SEG_CUES = 10           # a segment with fewer cues says nothing about a slope
 MIN_SEG_SPAN_MS = 60_000
+MAX_SEGMENTS = 6            # more stretches than this is not a subtitle with a few jumps but one that does not fit
 MIN_CUES = 30               # the blueprint: 30 good cues over 10 minutes before a rate is claimed
 MIN_SPAN_MS = 10 * 60_000
 MAX_FIT_POINTS = 200        # Theil-Sen looks at all pairs; 200 points are 20 000, 900 would be 400 000
@@ -33,7 +34,15 @@ RATE_TOLERANCE = 0.0005     # 0.05 % relative: 25/24 and 25/23.976 differ by 0.1
 # 30/29.97 as not proposed, which no ratio test can do); match_fps returns every
 # pair and the page prefers the one whose "naar" is the video's frame rate.
 MIN_RATE_DEVIATION = 0.0008
-MAX_SPREAD = 0.0003         # slopes of the segments may differ this much before we do not trust the rate
+# Real subtitles are never exactly in step with their video: on the test episode the offset
+# of a correct subtitle grows 0.2-0.6 % (0.3 % on the whole), the slopes of its segments differ
+# by up to 0.15 %. The exact tolerances above hold for a ratio computed from a known
+# conversion (the unit tests); what shape_of applies to measured cues is looser, and
+# only large conversions (25 <-> 23.976 and its relatives, 4 %) are proposed: 24/23.976 and
+# 30/29.97 (0.1 %) disappear in that natural drift and the tracker follows them anyway.
+MEASURED_TOLERANCE = 0.005
+MEASURED_MIN_DEVIATION = 0.01
+MAX_SPREAD = 0.003         # slopes of the segments may differ this much before we do not trust the rate
 
 
 @dataclass
@@ -103,7 +112,8 @@ def estimate_rate(points: Sequence[Point]) -> Optional[RateGuess]:
                      drift_ms=int(slope * (pts_all[-1][0] - pts_all[0][0])))
 
 
-def match_fps(ratio: float, prefer_to: Optional[float] = None) -> List[Tuple[float, float]]:
+def match_fps(ratio: float, prefer_to: Optional[float] = None, tolerance: float = RATE_TOLERANCE,
+              min_deviation: float = MIN_RATE_DEVIATION) -> List[Tuple[float, float]]:
     """The (van, naar) pairs from FPS that the page's "Framerate omzetten" would apply
     as exactly this ratio. Empty when none fits or the ratio is too close to 1.
 
@@ -115,21 +125,50 @@ def match_fps(ratio: float, prefer_to: Optional[float] = None) -> List[Tuple[flo
     Several pairs share a ratio (24/23.976, 30/29.97 and 60/59.94 are all 1.001);
     the one whose `naar` is the video's frame rate, when given, comes first.
     """
-    if abs(ratio - 1) < MIN_RATE_DEVIATION:
+    if abs(ratio - 1) < min_deviation:
         return []
-    hits = [(a, b) for a in FPS for b in FPS if a != b and abs(ratio / (a / b) - 1) <= RATE_TOLERANCE]
-    hits.sort(key=lambda p: (p[1] != prefer_to, abs(ratio / (p[0] / p[1]) - 1)))
+    hits = [(a, b) for a in FPS for b in FPS if a != b and abs(ratio / (a / b) - 1) <= tolerance]
+    # Pairs within 0.2 % of each other cannot be told apart by a measured ratio (24 and
+    # 23.976 as the source rate): they count as equally close, and the list order, which
+    # starts with 23.976, decides. The video's rate comes first when the page knows it.
+    hits.sort(key=lambda p: (p[1] != prefer_to, round(abs(ratio / (p[0] / p[1]) - 1) / 0.002),
+                             FPS.index(p[0]), FPS.index(p[1])))
     return hits
 
 
 def shape_of(points: Sequence[Point], prefer_to: Optional[float] = None) -> dict:
     """Everything the job and the page need: the segments, the jumps between them,
     and the frame-rate proposal (None when the rate is not clear)."""
-    segs = segments(points)
-    jumps = [{"at_ms": b.from_ms, "delta_ms": b.offset_ms - a.offset_ms} for a, b in zip(segs, segs[1:])]
     guess = estimate_rate(points)
-    pairs = match_fps(guess.ratio, prefer_to) if guess and guess.reliable else []
+    # A jump needs a real stretch on both sides. Cues pinned in the wrong audio make one-cue
+    # "segments" all over a subtitle that does not belong to the episode (37 of them on the
+    # test episode); those are not jumps, and more than MAX_SEGMENTS real stretches means
+    # the same: say nothing instead of listing noise.
+    parts = [p for p in _split(points) if len(p) >= MIN_SEG_CUES and p[-1][0] - p[0][0] >= MIN_SEG_SPAN_MS]
+    # a stray cue in the middle of a good stretch cuts it in three; the two halves are one stretch
+    merged: List[List[Point]] = []
+    for p in parts:
+        if merged and abs(statistics.median(y for _, y in p) - statistics.median(y for _, y in merged[-1])) <= JUMP_SPLIT_MS:
+            merged[-1] = merged[-1] + p
+        else:
+            merged.append(p)
+    parts = merged
+    # most cues in no real stretch, or too many stretches: the subtitle does not fit this audio
+    chaotic = len(parts) > MAX_SEGMENTS or (len(points) >= MIN_CUES and sum(len(p) for p in parts) < 0.6 * len(points))
+    if chaotic:
+        parts = []
+    segs = [Segment(p[0][0], p[-1][0], int(statistics.median(y for _, y in p)), len(p)) for p in parts]
+    # A jump is the step between the levels of two stretches *with the drift taken out*: with a
+    # frame-rate error the two medians differ by the drift between them as well (a 150 s jump
+    # showed as 92 s on a 4 % drift).
+    slope = (guess.ratio - 1) if guess else 0.0
+    levels = [statistics.median(y - slope * x for x, y in p) for p in parts]
+    jumps = [{"at_ms": b.from_ms, "delta_ms": int(round(l2 - l1))} for (a, b), (l1, l2) in
+             zip(zip(segs, segs[1:]), zip(levels, levels[1:]))]
+    pairs = (match_fps(guess.ratio, prefer_to, MEASURED_TOLERANCE, MEASURED_MIN_DEVIATION)
+             if guess and guess.reliable else [])
     return {"segments": [s.__dict__ for s in segs], "jumps": jumps,
+            "chaotic": chaotic,
             "rate": None if guess is None else round(guess.ratio, 5),
             "rate_reliable": bool(guess and guess.reliable),
             "rate_cues": guess.cues if guess else 0,
