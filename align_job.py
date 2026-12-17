@@ -147,9 +147,14 @@ def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict
             have = c.head(f"/audio/{meta['audio_sha256']}")
             if have.status_code == 401:
                 raise PlaceFailed("token", "token geweigerd")
-            files = None if have.status_code == 200 else {"audio": ("audio.flac", flac.open("rb"), "audio/flac")}
+            # meta always goes as a file part: with only `data=` httpx sends a
+            # urlencoded body, which the worker refuses (it happened as soon as the
+            # audio was already cached, i.e. on every second run of an episode).
+            files = {"meta": (None, json.dumps(meta), "application/json")}
+            if have.status_code != 200:
+                files["audio"] = ("audio.flac", flac.open("rb"), "audio/flac")
             try:
-                with c.stream("POST", "/align", data={"meta": json.dumps(meta)}, files=files) as r:
+                with c.stream("POST", "/align", files=files) as r:
                     if r.status_code != 200:
                         r.read()
                         raise _refusal(r)
@@ -163,7 +168,7 @@ def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict
                         elif "i" in msg:
                             on_result(msg)
             finally:
-                if files:
+                if "audio" in files:
                     files["audio"][1].close()
     except (httpx.HTTPError, ValueError) as e:
         # ValueError: a line that is not JSON; the stream is not trustworthy any more.

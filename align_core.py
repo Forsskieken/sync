@@ -198,8 +198,24 @@ MAX_WINDOW_S = 34
 
 
 def _align_one(cues: List[Cue], cue: Cue, shift: int, window_s: float, duration_s: float, engine) -> Result:
+    """One chunk holds at most MAX_WINDOW_S of audio, so a wide window (25 s)
+    does not fit around one centre. Try the centre first; only when that gives
+    no certain answer, look again with the chunk moved later and earlier, so the
+    outer edges reach `window_s`. Costs extra model calls only for the unsure cues."""
     dur_s = (cue.end - cue.start) / 1000
     w = max(3.0, min(window_s, (MAX_WINDOW_S - dur_s) / 2))
+    res = _align_at(cues, cue, shift, w, duration_s, engine)
+    reach_ms = int((window_s - w) * 1000)
+    if res.status == "ok" or reach_ms <= 0:
+        return res
+    for extra in (reach_ms, -reach_ms):
+        alt = _align_at(cues, cue, shift + extra, w, duration_s, engine)
+        if alt.status == "ok":
+            return alt
+    return res
+
+
+def _align_at(cues: List[Cue], cue: Cue, shift: int, w: float, duration_s: float, engine) -> Result:
     ws = max(0.0, (cue.start + shift) / 1000 - w)
     we = min(duration_s, (cue.end + shift) / 1000 + w)
     # Neighbouring cues in the window are aligned together with the target:
