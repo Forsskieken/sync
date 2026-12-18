@@ -150,6 +150,18 @@ def die_with_parent(parent_pid: int) -> None:
         sys.exit(4)
 
 
+def exit_on_sigterm() -> None:
+    """Turn SIGTERM into an exception in the main thread. The worker stops us with SIGTERM
+    (cancel, timeout); with the default action we died on the spot and the whisper
+    grandchild was only killed afterwards by the kernel (PDEATHSIG), so the worker could
+    release the GPU claim while that process still held the memory. As an exception it
+    runs `run_transcription`'s `except BaseException: kill(); wait()`, so the grandchild is
+    dead and waited for before we exit."""
+    def handler(signum, frame):
+        raise SystemExit(128 + signum)
+    signal.signal(signal.SIGTERM, handler)
+
+
 def decode_flac(path: Path):
     """The 16 kHz mono FLAC as int16. Through ffmpeg (an argument list) so no
     torchcodec/soundfile is needed; a wrong rate or channel count is made
@@ -261,6 +273,7 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.parent_pid:
         die_with_parent(args.parent_pid)
+    exit_on_sigterm()
 
     # The worker also sets these in our environment; repeated here so a hand
     # run cannot fetch anything from the network either.

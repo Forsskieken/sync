@@ -228,6 +228,21 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(r.json()["source"], "orig")
         self.assertEqual([c["text"] for c in self.wait(r.json()["job"])["cues"]], ["Kept original."])
 
+    def test_the_kept_original_of_an_sdh_track_is_found(self):
+        self.local_worker()
+        video = MEDIA / "sdh.mkv"
+        srt = Path(self.tmp.name) / "in.srt"
+        write_srt_file(srt, CUES)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=2",
+                        "-i", str(srt), "-map", "0:a", "-map", "1:s", "-c:a", "aac", "-c:s", "srt",
+                        "-metadata:s:s:0", "language=eng", "-disposition:s:0", "hearing_impaired",
+                        str(video)], check=True)
+        track = next(t for t in appmod.mkv.identify(video)["tracks"] if t["type"] == "subtitles")
+        self.assertTrue(track["hearing_impaired"])
+        write_srt_file(appmod.mkv.track_orig_path(video, track), [{"start": 5, "end": 900, "text": "Kept SDH."}])
+        r = self.start(path=str(video), sub_path=None, track_id=track["id"])
+        self.assertEqual(r.json()["source"], "orig")
+
     def test_second_job_while_one_runs_is_409(self):
         self.local_worker("sleep")
         j1 = self.start().json()["job"]
@@ -363,6 +378,29 @@ class EmbedOnSave(unittest.TestCase):
         orig = appmod.mkv.orig_path(v, "eng")
         self.assertEqual(subs.parse_srt(subs.read_text(orig))[0]["start"], 0)
         self.assertEqual(len(appmod.mkv.identify(v)["tracks"]), 2)         # audio + one subtitle, not two
+
+    def test_two_matching_tracks_refuse_instead_of_guessing(self):
+        v = self.dir / "T.mkv"
+        srt = self.dir / "two.tmp"
+        write_srt_file(srt, CUES)
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=5",
+                        "-f", "srt", "-i", str(srt), "-f", "srt", "-i", str(srt),
+                        "-map", "0:a", "-map", "1:s", "-map", "2:s", "-c:a", "aac", "-c:s", "srt",
+                        "-metadata:s:s:0", "language=eng", "-metadata:s:s:1", "language=eng", str(v)], check=True)
+        loose = self.dir / "T.en.srt"
+        write_srt_file(loose, CUES)
+        with self.assertRaises(appmod.mkv.MkvError) as cm:
+            appmod.mkv.submit_embed_srt(v, loose, self.dir.parent / "mycache")
+        self.assertIn("meer dan een spoor", str(cm.exception))
+        self.assertEqual(len([t for t in appmod.mkv.identify(v)["tracks"] if t["type"] == "subtitles"]), 2)
+
+    def test_an_sdh_srt_does_not_replace_the_plain_track(self):
+        v = self.video("S.mkv", True)
+        loose = self.dir / "S.en.sdh.srt"
+        write_srt_file(loose, CUES)
+        job = appmod.mkv.submit_embed_srt(v, loose, self.dir.parent / "mycache")
+        self.assertEqual(self.wait(job["id"])["state"], "done")
+        self.assertEqual(len([t for t in appmod.mkv.identify(v)["tracks"] if t["type"] == "subtitles"]), 2)
 
     def test_without_a_track_of_that_language_a_track_is_added(self):
         v = self.video("B.mkv", False)

@@ -1743,10 +1743,17 @@ function alignLang(){
 function alignVideo(){ return S.subOrigin === 'embedded' ? S.mkvPath : S.videoPath; }
 // Welke ondertitel de server van schijf moet lezen: het spoor in de MKV of de losse srt.
 function alignSub(){ return S.subOrigin === 'embedded' ? {track_id: S.trackId} : {sub_path: S.subPath}; }
+// Vóór de start weten we niet welke bron de server kiest (.orig, de srt zelf of het
+// spoor): dan blijft de tekst neutraal. Na de start staat de echte bron in S.align.source.
 function alignOrigNote(){
-  const n = S.subOrigin === 'embedded'
-    ? 'het spoor in de MKV (of het bewaarde origineel ernaast)'
-    : (S.subPath ? S.subPath.split('/').pop() + '.orig' : 'de ondertitel');
+  const src = S.align && S.align.source;
+  const name = S.subPath ? S.subPath.split('/').pop() : '';
+  let n;
+  if(src === 'orig') n = S.subOrigin === 'embedded' ? 'het bewaarde origineel van het spoor, naast de video' : `${name}.orig`;
+  else if(src === 'srt') n = `${name}, er is geen .orig`;
+  else if(src === 'mkv') n = 'het spoor in de MKV';
+  else n = S.subOrigin === 'embedded' ? 'het bewaarde origineel naast de video, anders het spoor in de MKV'
+                                      : (name ? `${name}.orig als dat er is, anders ${name}` : 'de ondertitel');
   $('#alignOrigNote').textContent = `Uitlijnen vertrekt van het origineel op schijf (${n}); niet-opgeslagen wijzigingen gaan niet mee.`;
 }
 
@@ -1783,6 +1790,7 @@ async function doAlign(scale){
         settings:alignSettings(), ...(typeof scale === 'number' ? {scale} : {})})});
     if(S.align !== A) return;          // intussen van bestand gewisseld
     A.source = d.source;
+    alignOrigNote();
     A.cancel = pollJob('/api/align/job?id=' + encodeURIComponent(d.job), {
       interval:1000,
       onTick: j => { if(S.align === A) alignTick(A, j); },

@@ -60,7 +60,7 @@ class KeepOriginal(unittest.TestCase):
 
     def test_the_first_replacement_keeps_the_old_track_as_orig_and_later_ones_leave_it_alone(self):
         orig = mkv.orig_path(self.video, "eng")
-        self.assertEqual(orig.name, "Show S01E01.eng.srt.orig")
+        self.assertEqual(orig.name, "Show S01E01.eng.mkvtrack.orig")
         self.assertFalse(orig.exists())
         mkv.replace_subtitle(self.video, sub_track(self.video)["id"], NEW, self.cache)
         self.assertEqual([c["text"] for c in subs.parse_srt(subs.read_text(orig))], [c["text"] for c in OLD])
@@ -74,6 +74,22 @@ class KeepOriginal(unittest.TestCase):
         assert_starts(self, embedded_cues(self.video, self.t), newer)
         # nothing but the video, the orig and the cache is left in the media directory
         self.assertEqual(sorted(p.name for p in self.media.iterdir()), [orig.name, self.video.name])
+
+    def test_original_of_a_track_and_backup_of_a_loose_srt_do_not_collide(self):
+        # Show S01E01.eng.srt is backed up as Show S01E01.eng.srt.orig; the track's
+        # original must not take (or lose to) that same name.
+        loose = self.media / "Show S01E01.eng.srt"
+        loose.write_text(subs.render_srt(NEW), encoding="utf-8")
+        backup = subs.write_srt(loose, OLD)
+        mkv.replace_subtitle(self.video, sub_track(self.video)["id"], NEW, self.cache)
+        track_orig = mkv.orig_path(self.video, "eng")
+        self.assertNotEqual(track_orig, backup)
+        assert_starts(self, subs.parse_srt(subs.read_text(backup)), NEW)      # the srt as it was
+        assert_starts(self, subs.parse_srt(subs.read_text(track_orig)), OLD)  # the track as it was
+
+    def test_track_orig_path_includes_the_sdh_flag(self):
+        t = {"language": "eng", "forced": False, "hearing_impaired": True}
+        self.assertEqual(mkv.track_orig_path(self.video, t).name, "Show S01E01.eng.sdh.mkvtrack.orig")
 
     def test_find_srts_does_not_list_the_orig(self):
         mkv.replace_subtitle(self.video, sub_track(self.video)["id"], NEW, self.cache)

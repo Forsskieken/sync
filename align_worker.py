@@ -256,7 +256,19 @@ class State:
 
 def prune_cache(cache: Path, keep: Path) -> None:
     """Oldest first, until under the limit: the GPU machine keeps at most 2 GB. The transcripts
-    (`*.words.json`) are pruned with the audio they were made from, by age like the rest."""
+    (`*.words.json`) are pruned with the audio they were made from, by age like the rest.
+
+    Also removes the leftovers of a job that was killed (`.*.whisper`, `.*.part`: a hard kill
+    or power loss skips the `finally` that deletes them) once they are older than the longest
+    a job may run; younger ones can belong to the job that is running right now."""
+    stale = time.time() - max(GPU_MAX_S, CPU_MAX_S)
+    for f in (f for pattern in (".*.whisper", ".*.part") for f in cache.glob(pattern)):
+        try:
+            if f.is_file() and not f.is_symlink() and f.stat().st_mtime < stale:
+                f.unlink()
+                log.info("cache: removed %s, left behind by a job that did not finish", f.name)
+        except OSError as e:
+            log.warning("cache: could not remove %s: %s", f.name, e.strerror)
     files = sorted((f for pattern in ("*.flac", "*.words.json") for f in cache.glob(pattern) if f != keep),
                    key=lambda f: f.stat().st_mtime)
     total = sum(f.stat().st_size for f in files) + (keep.stat().st_size if keep.exists() else 0)

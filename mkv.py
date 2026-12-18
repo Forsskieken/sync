@@ -1267,11 +1267,20 @@ def orig_path(video: Path, language: str, forced: bool = False, hearing_impaired
     after what identifies the track (language, forced, SDH) and not after its track number,
     because the number changes with every replacement (the new track is written last).
 
-    The ending is `.srt.orig` like the backup that `subs.write_srt` makes of a loose srt:
-    `find_srts` only lists names ending in `.srt`, so Jellyfin and the page never offer it
-    as a subtitle of its own."""
+    The ending is `.mkvtrack.orig` and NOT `.srt.orig`: `subs.write_srt` backs a loose
+    `<video>.eng.srt` up as `<video>.eng.srt.orig`, and with the same name the one written
+    first would win and the other original would be lost. A backup of a srt always ends in
+    `.srt.orig`, so this name can never collide with it. `find_srts` only lists names ending
+    in `.srt`, so Jellyfin and the page never offer it as a subtitle of its own."""
     tags = "".join((f".{language}", ".forced" if forced else "", ".sdh" if hearing_impaired else ""))
-    return video.with_name(f"{video.stem}{tags}.srt.orig")
+    return video.with_name(f"{video.stem}{tags}.mkvtrack.orig")
+
+
+def track_orig_path(video: Path, track: dict) -> Path:
+    """The one place that turns a track (as `identify` returns it) into the path of its
+    original: `keep_original` writes it and the page's align source reads it through this,
+    so the two cannot drift apart (they did once: the SDH flag was left out on one side)."""
+    return orig_path(video, track["language"], bool(track["forced"]), bool(track["hearing_impaired"]))
 
 
 def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
@@ -1282,7 +1291,7 @@ def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
     that cannot be undone. Returns the path of the `.orig`.
 
     Written to a part file next to it and renamed, so a `.orig` is either complete or absent."""
-    dest = orig_path(path, track["language"], track["forced"], track["hearing_impaired"])
+    dest = track_orig_path(path, track)
     if dest.exists() or dest.is_symlink():
         return dest
     if dest.parent != path.parent:
@@ -1735,7 +1744,15 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
     label = plan["label"]
     existing = [t for t in identify(video)["tracks"]
                 if t["type"] == "subtitles" and t["editable"] is not False
-                and _same_sub_key(t["language"], t["forced"], label["language"], label["forced"])]
+                and _same_sub_key(t["language"], t["forced"], label["language"], label["forced"])
+                and bool(t["hearing_impaired"]) == bool(label.get("hearing_impaired"))]
+    if len(existing) > 1:
+        # Two tracks with the same language, forced and SDH: guessing would replace
+        # (and throw away) the wrong one.
+        ids = ", ".join(str(t["id"]) for t in existing)
+        raise MkvError(f"{video.name} heeft meer dan een spoor dat bij {srt.name} past "
+                       f"(sporen {ids}: zelfde taal, forced en SDH); kies zelf welk spoor "
+                       f"vervangen wordt. Niets ingebed.")
     if existing:
         cues = parse_srt(read_text(srt), source=str(srt))
         if not cues:
@@ -1743,7 +1760,10 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
         log.info("inbedden: %s vervangt spoor %s van %s", srt.name, existing[0]["id"], video.name)
         return submit_replace_subtitle(video, existing[0]["id"], cues, cache_dir)
     log.info("inbedden: %s wordt een nieuw spoor in %s", srt.name, video.name)
-    return submit_ingest(video, srt, cache_dir)
+    # force=True: the check above already decided that no track matches on language, forced
+    # AND SDH; ingest's own skip knows no SDH flag and would drop a SDH srt next to a plain
+    # track of the same language.
+    return submit_ingest(video, srt, cache_dir, force=True)
 
 
 def _run_ingest_job(job: dict, video: Path, srt: Path, cache_dir: Path,

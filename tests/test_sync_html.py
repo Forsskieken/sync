@@ -251,9 +251,17 @@ class SyncHtml(unittest.TestCase):
                           "vis:document.querySelector('#alignOrigNote').offsetParent!==null})")
         self.assertEqual(r["errs"], [])
         self.assertIn("vertrekt van het origineel op schijf", r["extra"]["note"])
-        self.assertIn(Path(SRT).name + ".orig", r["extra"]["note"])
+        # before the start the server's choice is unknown: neutral, and it must not claim a .orig
+        self.assertIn(Path(SRT).name + ".orig als dat er is", r["extra"]["note"])
         self.assertIn("niet-opgeslagen wijzigingen gaan niet mee", r["extra"]["note"])
         self.assertTrue(r["extra"]["vis"])
+
+    def test_melding_na_de_start_noemt_de_echte_bron_van_de_server(self):
+        # the mock server answers source "srt": there is no .orig, the note must not say there is
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),2200);", wait=4500,
+                          extra="({note:document.querySelector('#alignOrigNote').textContent})")
+        self.assertEqual(r["errs"], [])
+        self.assertIn("er is geen .orig", r["extra"]["note"])
 
     def test_ingebed_spoor_wordt_bij_nummer_aan_de_server_genoemd(self):
         r = self.run_page(

@@ -784,7 +784,7 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int])
     """(path of the original, "orig" | "srt" | "mkv", cues).
 
     Order (blueprint 2026-12-18): `<srt>.orig` if it exists, else the srt itself, else
-    the track in the MKV. For a track the `.orig` is the one that `mkv.orig_path` names;
+    the track in the MKV. For a track the `.orig` is the one that `mkv.track_orig_path` names;
     only when that is missing is the track extracted, and that takes a while on a big
     MKV, so for kind "mkv" the cues are None here and `align_start` extracts them in
     the background task. Nothing is written."""
@@ -804,7 +804,7 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int])
         raise HTTPException(400, f"Spoor {track_id} bestaat niet in {video.name}")
     if track["editable"] is False:
         raise HTTPException(400, f"Spoor {track_id} is niet bewerkbaar: {track['reason'] or 'onbekende reden'}")
-    orig = _checked_orig(mkv.orig_path(video, track["language"], track["forced"]))
+    orig = _checked_orig(mkv.track_orig_path(video, track))
     if orig:
         return orig, "orig", parse_srt(read_text(orig), source=str(orig))
     return video, "mkv", None

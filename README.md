@@ -238,7 +238,7 @@ from disk, and takes the original, not what is on screen now. The original is
 `<name>.srt.orig` when it exists (the backup that saving makes), else the srt itself,
 else the embedded track. Unsaved edits are not part of it (the page says so before it
 starts). Before the first track of an MKV is replaced, the original track is kept next
-to the video as `<video>.<lang>[.forced][.sdh].srt.orig`, once; the player's subtitle
+to the video as `<video>.<lang>[.forced][.sdh].mkvtrack.orig`, once; the player's subtitle
 lists ignore `.orig` files.
 
 **Saving embeds.** Saving a loose srt next to an MKV also puts it into the video as a

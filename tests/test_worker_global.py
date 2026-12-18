@@ -174,6 +174,23 @@ class Pruning(unittest.TestCase):
             self.assertFalse(old.exists())
             self.assertTrue(keep.exists())
 
+    def test_orphaned_part_and_whisper_files_are_removed_only_when_older_than_a_job_can_run(self):
+        with tempfile.TemporaryDirectory() as t:
+            cache = Path(t)
+            keep = cache / ("a" * 64 + ".flac")
+            keep.write_bytes(b"x")
+            long_ago = time.time() - max(aw.GPU_MAX_S, aw.CPU_MAX_S) - 60
+            names = {"old": [f".{'b' * 64}.123.part", f".{'b' * 64}.words.json.123.part", f".{'b' * 64}.123.whisper"],
+                     "young": [f".{'c' * 64}.456.part", f".{'c' * 64}.456.whisper"]}
+            for n in names["old"] + names["young"]:
+                (cache / n).write_bytes(b"z")
+            for n in names["old"]:
+                os.utime(cache / n, (long_ago, long_ago))
+            aw.prune_cache(cache, keep)
+            self.assertEqual([n for n in names["old"] if (cache / n).exists()], [])
+            self.assertEqual([n for n in names["young"] if not (cache / n).exists()], [])   # a running job's
+            self.assertTrue(keep.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
