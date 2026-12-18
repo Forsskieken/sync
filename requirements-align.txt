@@ -18,6 +18,7 @@ numpy==2.5.5
 # Route B (Cohere Transcribe 2 Nano) is native in transformers from 5.27.0;
 # no trust_remote_code needed.
 transformers==5.27.1
-# Route A1 fallback. Brings ctranslate2, av, onnxruntime and tokenizers.
+# The global route (faster-whisper writes the episode out) and the bench tool's route A1. Brings
+# ctranslate2, av, onnxruntime and tokenizers.
 faster-whisper==1.2.1
 huggingface_hub==2.7.0

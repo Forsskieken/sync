@@ -29,6 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import subs  # noqa: E402
+from align_compare import text_key  # noqa: E402
 
 
 class _Unix(http.client.HTTPConnection):
@@ -58,6 +59,9 @@ def run(args) -> int:
             "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"]} for n, c in enumerate(cues)]}
     if args.jump_ms is not None:
         meta["jump_search_ms"] = args.jump_ms
+    if args.method != "window":
+        # only sent for the global route: a worker that has not been upgraded refuses unknown fields
+        meta.update(method=args.method, refine=not args.no_refine)
     headers = {}
     if args.token_file:
         tok = Path(args.token_file).read_text().strip()      # never printed
@@ -90,7 +94,10 @@ def run(args) -> int:
         elif "done" in m:
             final = m
     wall = time.monotonic() - t0
-    out = {"wall_s": round(wall, 1), "final": final, "jump_ms": args.jump_ms,
+    out = {"wall_s": round(wall, 1), "final": final, "jump_ms": args.jump_ms, "method": args.method,
+           "refine": not args.no_refine if args.method == "global" else None,
+           # a short hash of every cue's text, so runs can be paired by what the cue says (align_compare.py)
+           "keys": [text_key(c["text"]) for c in cues],
            "cues": [{"i": n, "start": cues[n]["start"], **results.get(n, {"status": "missing", "spoken_start": None})}
                     for n in range(len(cues))]}
     Path(args.out).write_text(json.dumps(out))
@@ -138,6 +145,8 @@ def main(argv=None) -> int:
     r.add_argument("--token-file")
     r.add_argument("--jump-ms", type=int)
     r.add_argument("--from-ms", type=int, default=0)
+    r.add_argument("--method", choices=("window", "global"), default="window")
+    r.add_argument("--no-refine", action="store_true", help="global route without the MMS_FA refinement (G0)")
     r.add_argument("--window-ms", type=int, default=25000)
     r.add_argument("--timeout", type=float, default=1800)
     r.add_argument("--out", required=True)

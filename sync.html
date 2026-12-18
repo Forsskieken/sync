@@ -371,6 +371,9 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 <section class="panel" id="alignBar">
   <button class="act" id="bAlign" style="width:100%" disabled>Uitlijnen op spraak</button>
   <div class="alignHint" id="alignHint"></div>
+  <!-- De server leest de ondertitel zelf van schijf (blueprint 2026-12-18): wat hier nog niet
+       is opgeslagen gaat niet mee, en een eerder opgeslagen correctie wordt niet opnieuw bewerkt. -->
+  <div class="alignHint" id="alignOrigNote"></div>
   <div class="prog hide" id="alignProg" style="margin-top:8px;padding:0;border-bottom:0">
     <div class="lbl"><span id="alignTxt">uitlijnen</span><b id="alignPct">0%</b></div>
     <div class="bar"><div class="fill" id="alignFill"></div></div>
@@ -504,7 +507,7 @@ const S = {
   convCancel:null,  // voortgang-poller van doConvert()
   convLangChoice:null,
   convStage:0, convTimer:null,
-  align:null,       // lopende of klare uitlijning: {state, cues (snapshot), rows, job, cancel}
+  align:null,       // lopende of klare uitlijning: {state, cues (van schijf, via de server), rows, job, cancel}
   alignStopT:null,
 };
 
@@ -596,6 +599,10 @@ function applyOps(){
       for(const ch of op.changes){
         S.cues[ch.i].start = ch.start; S.cues[ch.i].end = ch.end;
       }
+    } else if(op.type === 'replace'){
+      // Uitlijnen vertrekt van het origineel op schijf, niet van wat hier getoond werd: Overnemen
+      // vervangt de hele lijst door dat origineel met de nieuwe tijden. Eén stap voor Ongedaan.
+      S.cues = op.cues.map(c => ({...c}));
     }
   }
   S.dirty = S.ops.length > 0;
@@ -1247,6 +1254,44 @@ async function refreshTrackAfterSave(path){
   updateMkvBar();
 }
 
+// Na het opslaan van een losse srt: het inbedden in de MKV volgen op dezelfde balk als het opslaan van
+// een spoor. De srt zelf is al opgeslagen; een mislukt inbedden laat hem staan en zegt dat.
+async function embedHint(video, language){
+  const d = await api('/api/mkv/tracks?path=' + encodeURIComponent(video));
+  const subs = d.tracks.filter(t => t.type === 'subtitles');
+  const same = subs.filter(t => t.language === language);
+  // Het nieuwe spoor wordt altijd het laatste van zijn taal (zie player.py).
+  return same.length ? {language, codec:'subrip', ordinal: same.length - 1} : null;
+}
+function followEmbed(jobId, video, srtPath){
+  const prog = $('#muxProg');
+  prog.classList.remove('hide', 'done', 'err');
+  $('#muxTxt').textContent = 'inbedden in de MKV'; $('#muxPct').textContent = '0%';
+  $('#muxFill').style.width = '0%';
+  const startedAt = performance.now();
+  const language = alignLang();
+  S.muxCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(jobId), {
+    onTick: j => { $('#muxFill').style.width = (j.percent||0) + '%'; updateMuxLabel(j, startedAt); },
+    onDone: async j => {
+      S.muxCancel = null;
+      $('#muxFill').style.width = '100%';
+      prog.classList.add('done');
+      $('#muxTxt').textContent = 'ingebed'; $('#muxPct').textContent = '100%';
+      toast('Opgeslagen en ingebed in de MKV', 'ok');
+      let hint = null;
+      try{ hint = language ? await embedHint(video, language) : null; }catch(e){ /* zonder hint zoekt de server zelf */ }
+      refreshPlayer('mkv', video, hint);
+    },
+    onError: j => {
+      S.muxCancel = null;
+      prog.classList.add('err');
+      $('#muxTxt').textContent = j.error || 'inbedden mislukt';
+      toast('Opgeslagen als srt, maar inbedden mislukte: ' + (j.error || 'onbekende fout'), 'err', 8000);
+      refreshPlayer('srt', srtPath, null);
+    },
+  });
+}
+
 async function doMkvSave(){
   const btn = $('#bSave');
   btn.disabled = true;
@@ -1552,6 +1597,9 @@ const SETTINGS = [
 const JUMP_CHOICES = [0, 2, 5, 10];
 const JUMP_DEFAULT = 5;
 const METHODS = ['auto','toggle','replay','stop-resume'];
+// Uitlijnmethode: null = wat de server als standaard heeft (ALIGN_METHOD, via /api/align/where).
+const ALIGN_METHODS = [null, 'window', 'global'];
+const ALIGN_METHOD_TXT = {window:'per cue', global:'hele aflevering'};
 const METHOD_TXT = {auto:'automatisch', toggle:'uit/aan', replay:'opnieuw starten', 'stop-resume':'stoppen en hervatten'};
 const CFG = {};        // de geldige waarden van nu
 const STORE = 'sync.settings';
@@ -1573,6 +1621,10 @@ function loadSettings(){
   CFG.jump_min = JUMP_CHOICES.includes(jq) ? jq : (JUMP_CHOICES.includes(js) ? js : JUMP_DEFAULT);
   const r = q.get('refresh');
   CFG.refresh = r === '0' ? false : r === '1' ? true : (typeof stored.refresh === 'boolean' ? stored.refresh : true);
+  const em = q.get('embed');
+  CFG.embed = em === '0' ? false : em === '1' ? true : (typeof stored.embed === 'boolean' ? stored.embed : true);
+  const am = q.get('alignmethod');
+  CFG.align_method = ALIGN_METHODS.includes(am) && am ? am : (ALIGN_METHODS.includes(stored.align_method) ? stored.align_method : null);
   const m = q.get('method');
   CFG.method = METHODS.includes(m) ? m : (METHODS.includes(stored.method) ? stored.method : 'auto');
 }
@@ -1585,6 +1637,8 @@ function alignSettings(){
   SETTINGS.forEach(d => { if(d.k !== 'window_s') o[d.k] = CFG[d.k]; });
   o.window_ms = CFG.window_s * 1000;
   o.jump_search_ms = CFG.jump_min * 60000;
+  // Alleen meesturen als de gebruiker kiest; anders beslist de server (zo blijft een oude server heel).
+  if(CFG.align_method) o.method = CFG.align_method;
   return o;
 }
 
@@ -1628,11 +1682,22 @@ function buildMenu(){
   const lab = document.createElement('div'); lab.className = 'setting';
   lab.innerHTML = '<div class="lab">Speler bijwerken<small>na opslaan de ondertitel opnieuw laten laden</small></div>';
   lab.appendChild(rb); box2.appendChild(lab);
+  const eb = tile('', () => { CFG.embed = !CFG.embed; saveSettings(); paintMenu(); }, 'inbedden bij opslaan aan of uit');
+  eb.classList.add('wide'); eb.id = 'tileEmbed';
+  const labE = document.createElement('div'); labE.className = 'setting';
+  labE.innerHTML = '<div class="lab">Inbedden bij opslaan<small>een opgeslagen losse srt ook als spoor in de MKV zetten (het origineel wordt eerst bewaard)</small></div>';
+  labE.appendChild(eb); box2.appendChild(labE);
   const mb = tile('', () => { CFG.method = METHODS[(METHODS.indexOf(CFG.method) + 1) % METHODS.length]; saveSettings(); paintMenu(); }, 'methode van herladen');
   mb.classList.add('wide'); mb.id = 'tileMethod';
   const lab2 = document.createElement('div'); lab2.className = 'setting';
   lab2.innerHTML = '<div class="lab">Methode<small>tik om te wisselen; automatisch probeert de volgende als de eerste niet werkt</small></div>';
   lab2.appendChild(mb); box2.appendChild(lab2);
+  const ab = tile('', () => { CFG.align_method = ALIGN_METHODS[(ALIGN_METHODS.indexOf(CFG.align_method) + 1) % ALIGN_METHODS.length]; saveSettings(); paintMenu(); }, 'uitlijnmethode');
+  ab.classList.add('wide'); ab.id = 'tileAlignMethod';
+  const labA = document.createElement('div'); labA.className = 'setting';
+  labA.innerHTML = '<div class="lab">Uitlijnen<small>tik om te wisselen; per cue zoekt elke regel zijn eigen stuk spraak, hele aflevering schrijft eerst alles uit (zonder GPU duurt dat langer)</small></div>';
+  labA.appendChild(ab); box2.appendChild(labA);
+  fetch('/api/align/where').then(r => r.ok ? r.json() : null).then(w => { if(w && w.method){ S.serverAlignMethod = w.method; paintMenu(); } }).catch(() => {});
   paintMenu();
 }
 function paintMenu(){
@@ -1642,7 +1707,11 @@ function paintMenu(){
     el.textContent = `${CFG[d.k]} ${d.unit}`;
     el.classList.toggle('dflt', CFG[d.k] === d.def);
   });
-  const rb = $('#tileRefresh'), mb = $('#tileMethod'), jb = $('#tileJump');
+  const rb = $('#tileRefresh'), mb = $('#tileMethod'), jb = $('#tileJump'), eb = $('#tileEmbed');
+  if(eb) eb.textContent = CFG.embed ? 'aan' : 'uit';
+  const ab = $('#tileAlignMethod');
+  if(ab) ab.textContent = CFG.align_method ? ALIGN_METHOD_TXT[CFG.align_method]
+    : `standaard${S.serverAlignMethod ? ' (' + ALIGN_METHOD_TXT[S.serverAlignMethod] + ')' : ''}`;
   if(jb) jb.textContent = CFG.jump_min ? `${CFG.jump_min} min` : 'uit';
   if(rb) rb.textContent = CFG.refresh ? 'aan' : 'uit';
   if(mb) mb.textContent = METHOD_TXT[CFG.method];
@@ -1653,7 +1722,7 @@ $('#bMenu').onclick = () => {
 };
 $('#bMenuDefault').onclick = () => {
   SETTINGS.forEach(d => CFG[d.k] = d.def);
-  CFG.refresh = true; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
+  CFG.refresh = true; CFG.embed = true; CFG.align_method = null; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
   saveSettings(); paintMenu();
 };
 
@@ -1672,6 +1741,14 @@ function alignLang(){
   return (S.subMeta && S.subMeta.language) || null;
 }
 function alignVideo(){ return S.subOrigin === 'embedded' ? S.mkvPath : S.videoPath; }
+// Welke ondertitel de server van schijf moet lezen: het spoor in de MKV of de losse srt.
+function alignSub(){ return S.subOrigin === 'embedded' ? {track_id: S.trackId} : {sub_path: S.subPath}; }
+function alignOrigNote(){
+  const n = S.subOrigin === 'embedded'
+    ? 'het spoor in de MKV (of het bewaarde origineel ernaast)'
+    : (S.subPath ? S.subPath.split('/').pop() + '.orig' : 'de ondertitel');
+  $('#alignOrigNote').textContent = `Uitlijnen vertrekt van het origineel op schijf (${n}); niet-opgeslagen wijzigingen gaan niet mee.`;
+}
 
 // Waarom de knop grijs is, in gewone woorden; '' als hij mag.
 function alignBlock(){
@@ -1689,20 +1766,23 @@ function updateAlignButton(){
   $('#bAlign').disabled = !!why;
   $('#bAlign').textContent = busy ? 'Uitlijnen…' : 'Uitlijnen op spraak';
   if(!busy && !S.align) $('#alignHint').textContent = why;
+  alignOrigNote();
 }
 
-async function doAlign(){
+async function doAlign(scale){
   const why = alignBlock();
   if(why){ toast(why, 'err'); return; }
   alignReset();
-  const snapshot = S.cues.map(c => ({start:Math.round(c.start), end:Math.round(c.end), text:c.text}));
-  const A = S.align = {state:'running', cues:snapshot, startedAt:performance.now(), token:S._fileToken};
+  // De cues komen van de server (van schijf) en staan er pas als de taak klaar is.
+  const A = S.align = {state:'running', cues:[], startedAt:performance.now(), token:S._fileToken};
   $('#alignHint').textContent = '';
   setAlignProg(0, 'starten…');
   try{
     const d = await api('/api/align/start', {method:'POST', headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({path:alignVideo(), cues:snapshot, from_ms:Math.round(livePos()), lang:'eng', settings:alignSettings()})});
+      body:JSON.stringify({path:alignVideo(), ...alignSub(), from_ms:Math.round(livePos()), lang:'eng',
+        settings:alignSettings(), ...(typeof scale === 'number' ? {scale} : {})})});
     if(S.align !== A) return;          // intussen van bestand gewisseld
+    A.source = d.source;
     A.cancel = pollJob('/api/align/job?id=' + encodeURIComponent(d.job), {
       interval:1000,
       onTick: j => { if(S.align === A) alignTick(A, j); },
@@ -1726,10 +1806,12 @@ function setAlignProg(pct, txt){
   $('#alignTxt').textContent = txt;
 }
 function alignTick(A, j){
-  const total = j.total || A.cues.length, done = j.done || 0;
+  const total = j.total || 0, done = j.done || 0;
   let txt = j.place_label || j.phase || 'uitlijnen';
-  if(total) txt += ` · ${done} van ${total} cues`;
-  if(done > 3){
+  // De hele-aflevering-route levert pas aan het eind cues; dan telt alleen de voortgang in de audio.
+  if(j.global_progress) txt = `${j.place_label ? j.place_label + ' · ' : ''}${j.phase || 'hele aflevering wordt uitgeschreven'}`;
+  else if(total) txt += ` · ${done} van ${total} cues`;
+  if(!j.global_progress && done > 3){
     const el = (performance.now() - A.startedAt) / 1000;
     txt += ` · nog ~${fmtDur(el / done * (total - done))}`;
   }
@@ -1738,6 +1820,7 @@ function alignTick(A, j){
 function alignFinish(A, j){
   A.state = j.state === 'done' ? 'done' : 'failed';
   A.job = j; A.rows = j.rows || [];
+  A.cues = j.cues || [];             // het origineel van schijf, waar de rijen bij horen
   const prog = $('#alignProg');
   const where = j.place_label ? ` · ${j.place_label}` : '';
   if(j.state === 'done'){
@@ -1844,11 +1927,12 @@ function fpsAndAlign(){
   $('#fpsFrom').value = pair[0];
   $('#fpsTo').value = pair[1];
   const f = fpsFactor();
-  scale(f);
-  // Toegepast: het voorstel verdwijnt, ook als het nieuwe resultaat er nog niet is.
+  // De omzetting gaat mee naar de server, die haar op het origineel van schijf toepast;
+  // de cues hier zelf omrekenen zou niets doen, want die gaan niet meer naar de server.
+  // Het voorstel verdwijnt, ook als het nieuwe resultaat er nog niet is.
   A.fpsPair = null;
   $('#alignFps').classList.add('hide');
-  doAlign();
+  doAlign(f);
 }
 $('#bFpsAlign').onclick = fpsAndAlign;
 
@@ -1869,20 +1953,15 @@ function playAlignRow(r){
 
 function takeAlign(){
   const A = S.align;
-  if(!A || !A.rows) return;
-  // De uitlijning is berekend op de cues zoals ze bij het starten waren. Zijn die
-  // intussen veranderd, dan horen de rijnummers niet meer bij de juiste cues.
-  // Vergelijk de tijden zelf, niet het aantal stappen: Ongedaan gevolgd door een
-  // nieuwe stap laat het aantal gelijk terwijl de cues anders zijn.
-  const same = S.cues.length === A.cues.length && A.cues.every((c, i) =>
-    Math.round(S.cues[i].start) === c.start && Math.round(S.cues[i].end) === c.end && S.cues[i].text === c.text);
-  if(!same){
-    toast('De cues zijn intussen gewijzigd — start de uitlijning opnieuw', 'err', 4000);
-    return;
-  }
-  const changes = A.rows.filter(takeable).map(r => ({i:r.i, start:r.start, end:r.end}));
+  if(!A || !A.rows || !A.cues.length) return;
+  // De rijen horen bij de cues van schijf (A.cues), niet bij wat hier nu staat: Overnemen
+  // vervangt de lijst door die cues met de nieuwe tijden. Wat hier niet opgeslagen was,
+  // is daarmee weg; Ongedaan brengt het terug.
+  const changes = A.rows.filter(takeable);
   if(!changes.length) return;
-  S.ops.push({type:'align', changes});
+  const cues = A.cues.map(c => ({...c}));
+  changes.forEach(r => { cues[r.i].start = r.start; cues[r.i].end = r.end; });
+  S.ops.push({type:'replace', cues});
   applyOps(); render();
   const n = changes.length;
   alignReset();
@@ -1897,7 +1976,7 @@ function alignReset(){
   $('#alignRows').innerHTML = '';
   updateAlignButton();
 }
-$('#bAlign').onclick = doAlign;
+$('#bAlign').onclick = () => doAlign();
 $('#bTake').onclick = takeAlign;
 $('#bDrop').onclick = alignReset;
 
@@ -2216,16 +2295,24 @@ $('#bSave').onclick = async ()=>{
     if(!S.subPath || !S.dirty) return;
     $('#bSave').disabled = true;
     try{
+      const video = CFG.embed ? S.videoPath : null;
       const d = await api('/api/subtitle/save',{method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({path:S.subPath, cues:S.cues.map(c=>({
+        body:JSON.stringify({path:S.subPath, video_path: video || null, cues:S.cues.map(c=>({
           start:Math.round(c.start), end:Math.round(c.end), text:c.text}))})});
       // Wat op schijf staat is nu de nieuwe basis.
       S.base = S.cues.map(c=>({...c, start:Math.round(c.start), end:Math.round(c.end)}));
       S.ops = []; applyOps();
       toast(`Opgeslagen \u00b7 backup ${d.backup.split('/').pop()}`,'ok');
       render();
-      refreshPlayer('srt', S.subPath, null);
+      if(d.embed && d.embed.job){
+        // Het spoor in de MKV wordt vervangen: de speler wordt pas herladen als dat klaar is, want
+        // tot dan wordt het bestand nog herschreven.
+        followEmbed(d.embed.job, video, S.subPath);
+      } else {
+        if(d.embed && d.embed.error) toast(d.embed.error, 'err', 7000);
+        refreshPlayer('srt', S.subPath, null);
+      }
     }catch(e){ toast(e.message,'err'); $('#bSave').disabled = false; }
     return;
   }

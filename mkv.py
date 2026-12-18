@@ -1260,6 +1260,59 @@ def _execute_transaction(source: Path, target: Path, drop_track_ids: List[int],
             chunk.unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------- het origineel bewaren
+
+def orig_path(video: Path, language: str, forced: bool = False, hearing_impaired: bool = False) -> Path:
+    """Where the original of an embedded subtitle track is kept: next to the video, named
+    after what identifies the track (language, forced, SDH) and not after its track number,
+    because the number changes with every replacement (the new track is written last).
+
+    The ending is `.srt.orig` like the backup that `subs.write_srt` makes of a loose srt:
+    `find_srts` only lists names ending in `.srt`, so Jellyfin and the page never offer it
+    as a subtitle of its own."""
+    tags = "".join((f".{language}", ".forced" if forced else "", ".sdh" if hearing_impaired else ""))
+    return video.with_name(f"{video.stem}{tags}.srt.orig")
+
+
+def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
+    """Before the FIRST replacement of a track: keep the track as it is now as its
+    `.orig`, unless there already is one. The replacement throws the old track away, so
+    without this "start again from the original" (blueprint 2026-12-18, step 1) has
+    nothing to start from. Failing here stops the replacement: better no save than a save
+    that cannot be undone. Returns the path of the `.orig`.
+
+    Written to a part file next to it and renamed, so a `.orig` is either complete or absent."""
+    dest = orig_path(path, track["language"], track["forced"], track["hearing_impaired"])
+    if dest.exists() or dest.is_symlink():
+        return dest
+    if dest.parent != path.parent:
+        raise MkvError(f"het pad van het origineel ({dest}) ligt niet naast {path.name}")
+    # The page has normally extracted the track already; the cache key contains the
+    # modification time of the video, so a cached file is never from an older version.
+    src = cache_path(cache_dir, path, track["id"])
+    if not src.is_file():
+        job["phase"] = "origineel bewaren"
+        extract(path, track["id"], src, job=job)
+    cues = parse_srt(read_text(src), source=str(src))
+    if not cues:
+        raise MkvError(f"spoor {track['id']} van {path.name} heeft geen leesbare cues; "
+                       f"het origineel is niet bewaard en er is niets vervangen")
+    part = dest.with_name(dest.name + ".part")
+    try:
+        shutil.copyfile(src, part)
+        os.chmod(part, 0o644)
+        if len(parse_srt(read_text(part), source=str(part))) != len(cues):
+            raise MkvError(f"het bewaarde origineel van {path.name} wijkt af van het spoor; niets vervangen")
+        os.replace(part, dest)
+    except OSError as e:
+        raise MkvError(f"het origineel van {path.name} kon niet bewaard worden als {dest.name}: "
+                       f"{e.strerror or e}. Er is niets vervangen.") from e
+    finally:
+        part.unlink(missing_ok=True)
+    log.info("origineel bewaard: %s (%d cues, spoor %s)", dest.name, len(cues), track["id"])
+    return dest
+
+
 def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Path,
                      language: Optional[str] = None, job: Optional[dict] = None) -> dict:
     """Vervangt tekstspoor track_id in path door cues (kind "replace-sub").
@@ -1312,6 +1365,7 @@ def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Pat
              path.name, track_id, len(cues), lang_code,
              "" if language is None else " (opgegeven)")
 
+    keep_original(path, track, cache_dir, job)
     _execute_transaction(path, path, [track_id], add_srt, label, cache_dir, job)
     return {"path": str(path), "track_id": track_id, "language": lang_code}
 
@@ -1663,6 +1717,33 @@ def submit_ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[st
                      args=(job, video, srt, cache_dir, language, drop_srt, force, file_lock),
                      daemon=True, name=f"mkv-ingest-{job['id'][:8]}").start()
     return dict(job)
+
+
+def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
+    """Puts a saved loose srt into the MKV as a track, as a background task: replaces the
+    track with the same (language, forced) key if there is one, else adds one. This is
+    what "every subtitle is embedded when saved" needs; `ingest` alone would skip when a
+    track of that language exists, and `replace_subtitle` alone needs a track number.
+
+    Only for an MKV: for AVI/MP4 embedding means converting the container and renaming
+    the video (a different file for Jellyfin), which stays the explicit convert button.
+    The loose srt itself is never touched or removed here."""
+    if video.suffix.lower() != ".mkv":
+        raise MkvError(f"{video.name} is geen MKV; inbedden vraagt omzetten naar MKV (de omzetknop)")
+    # force=True: we want the plan (language, forced) and not the "already there" skip.
+    plan = _resolve_ingest(video, srt, None, True)
+    label = plan["label"]
+    existing = [t for t in identify(video)["tracks"]
+                if t["type"] == "subtitles" and t["editable"] is not False
+                and _same_sub_key(t["language"], t["forced"], label["language"], label["forced"])]
+    if existing:
+        cues = parse_srt(read_text(srt), source=str(srt))
+        if not cues:
+            raise MkvError(f"{srt.name} bevat geen leesbare cues; niets ingebed")
+        log.info("inbedden: %s vervangt spoor %s van %s", srt.name, existing[0]["id"], video.name)
+        return submit_replace_subtitle(video, existing[0]["id"], cues, cache_dir)
+    log.info("inbedden: %s wordt een nieuw spoor in %s", srt.name, video.name)
+    return submit_ingest(video, srt, cache_dir)
 
 
 def _run_ingest_job(job: dict, video: Path, srt: Path, cache_dir: Path,

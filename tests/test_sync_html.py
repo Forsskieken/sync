@@ -73,6 +73,10 @@ def _handler(session):
                 self._send({"fps": 23.976})
             elif p == "/api/align/job":
                 self._send(self.server.align_job)
+            elif p == "/api/align/where":
+                self._send({"place": "remote", "label": "GPU", "method": "window"})
+            elif p == "/api/mkv/job":
+                self._send({"id": "e1", "state": "done", "percent": 100, "kind": "replace-sub"})
             else:
                 self.send_response(404)
                 self.end_headers()
@@ -85,9 +89,12 @@ def _handler(session):
                 self._send({"job": {"id": "j1", "state": "done", "percent": 100,
                                     "cues": EMB_CUES}})
             elif p == "/api/align/start":
-                self._send({"job": "a1"})
+                self._send({"job": "a1", "source": "srt"})
             elif p == "/api/subtitle/save":
-                self._send({"saved": SRT, "backup": SRT + ".orig", "cues": len(CUES)})
+                answer = {"saved": SRT, "backup": SRT + ".orig", "cues": len(CUES)}
+                if self.server.embed:
+                    answer["embed"] = self.server.embed
+                self._send(answer)
             elif p == "/api/player/refresh":
                 self._send(self.server.refresh_answer)
             else:
@@ -103,6 +110,8 @@ def _handler(session):
 ALIGN_JOB = {
     "id": "a1", "state": "done", "percent": 100, "phase": None, "error": None, "place": "local-cpu",
     "place_label": "this machine (GPU machine onbereikbaar)", "reason": "GPU machine onbereikbaar", "total": 4, "done": 4,
+    # the cues as the server read them from disk; the rows below belong to these
+    "cues": CUES,
     "rows": [
         {"i": 0, "start": 6850, "end": 8400, "state": "verschoven", "shift": 5850, "reason": ""},
         {"i": 1, "start": 9161, "end": 11360, "state": "niet_gesproken", "shift": 0, "reason": ""},
@@ -130,13 +139,14 @@ document.body.appendChild(p)},@@WAIT@@);
 
 @unittest.skipUnless(CHROMIUM, "chromium niet gevonden")
 class SyncHtml(unittest.TestCase):
-    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None):
+    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(SESSION))
         srv.page = page.encode()
         srv.posts = []
         srv.align_job = align_job or ALIGN_JOB
+        srv.embed = embed
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
                                                 "position_ms": 2000, "verified": True}
         self.posts = srv.posts
@@ -231,7 +241,47 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual((start["lang"], start["path"]), ("eng", VIDEO))
         self.assertEqual(start["settings"]["window_ms"], 25000)
         self.assertEqual(start["settings"]["fast_gap"], 700)
-        self.assertEqual(len(start["cues"]), len(CUES))
+        # the server reads the cues from disk: the page names the srt and sends no cues
+        self.assertEqual(start["sub_path"], SRT)
+        self.assertNotIn("cues", start)
+        self.assertNotIn("track_id", start)
+
+    def test_melding_dat_uitlijnen_van_het_origineel_op_schijf_vertrekt(self):
+        r = self.run_page("", wait=3000, extra="({note:document.querySelector('#alignOrigNote').textContent,"
+                          "vis:document.querySelector('#alignOrigNote').offsetParent!==null})")
+        self.assertEqual(r["errs"], [])
+        self.assertIn("vertrekt van het origineel op schijf", r["extra"]["note"])
+        self.assertIn(Path(SRT).name + ".orig", r["extra"]["note"])
+        self.assertIn("niet-opgeslagen wijzigingen gaan niet mee", r["extra"]["note"])
+        self.assertTrue(r["extra"]["vis"])
+
+    def test_ingebed_spoor_wordt_bij_nummer_aan_de_server_genoemd(self):
+        r = self.run_page(
+            "setTimeout(()=>{const s=document.querySelector('#subSel');s.value='emb:2';s.dispatchEvent(new Event('change'))},2500);"
+            "setTimeout(()=>{S.subLangChoice={code:'eng'};updateAlignButton();document.querySelector('#bAlign').click()},5500);", wait=9000, extra="({why:alignBlock(),path:S.mkvPath,tid:S.trackId})")
+        self.assertEqual(r["errs"], [])
+        # (the track in the mock is Romanian; the user taps English, which is what aligning needs)
+        start = [b for p, b in self.posts if p == "/api/align/start"][0]
+        self.assertEqual((start["path"], start["track_id"]), (VIDEO, 2))
+        self.assertNotIn("sub_path", start)
+        self.assertNotIn("cues", start)
+
+    def test_overnemen_neemt_de_cues_van_schijf_en_laat_browserwijzigingen_los(self):
+        # De gebruiker verschuift eerst in de browser (niet opgeslagen); uitlijnen vertrekt van
+        # schijf, dus Overnemen levert de cues van schijf met de nieuwe tijden, zonder die +1 s.
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('button[data-d=\"1000\"]').click(),1800);"
+            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
+            "setTimeout(()=>{document.querySelector('#bTake').click();window.__after=JSON.stringify(S.cues)},5200);"
+            "setTimeout(()=>document.querySelector('#bUndo').click(),5600);",
+            wait=7500, extra="({after:JSON.parse(__after),ops:S.ops.map(o=>o.type),first:S.cues[0].start,"
+                             "second:S.cues[1].start})")
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual(x["after"][0]["start"], 6850)        # uitgelijnd
+        self.assertEqual(x["after"][1]["start"], 9161)        # niet gesproken: zoals op schijf, niet +1 s
+        self.assertEqual(x["ops"], ["shift"])                 # Ongedaan haalt alleen Overnemen weg
+        self.assertEqual(x["second"], 10161)                  # de handmatige +1 s staat er nog
 
     # ---- sprongen en framerate (blueprint 2026-12-17, aanvulling)
     SHAPE_JOB = {**ALIGN_JOB, "shape": {
@@ -271,12 +321,13 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["errs"], [])
         x = r["extra"]
         self.assertEqual((x["from"], x["to"]), ("25", "23.976"))
-        self.assertEqual(x["ops"], ["scale:1.0427"])
-        self.assertAlmostEqual(x["after"][1] / x["before"][1], 25 / 23.976, places=3)
+        self.assertEqual(x["ops"], [])                             # de omzetting gaat naar de server, niet naar de browsercues
         starts = [b for p, b in self.posts if p == "/api/align/start"]
         self.assertEqual(len(starts), 2)                           # de eerste run en de nieuwe
-        # de nieuwe run krijgt de omgezette cues
-        self.assertAlmostEqual(starts[1]["cues"][1]["start"] / starts[0]["cues"][1]["start"], 25 / 23.976, places=3)
+        # de nieuwe run vraagt de omzetting aan; de server past haar toe op het origineel van schijf
+        self.assertNotIn("scale", starts[0])
+        self.assertAlmostEqual(starts[1]["scale"], 25 / 23.976, places=4)
+        self.assertNotIn("cues", starts[1])
 
     def test_voorstel_verdwijnt_na_omzetten_en_een_tweede_tik_zet_niet_nog_eens_om(self):
         r = self.run_page(
@@ -286,7 +337,7 @@ class SyncHtml(unittest.TestCase):
             wait=8000, align_job=self.SHAPE_JOB,
             extra="({ops:S.ops.map(o=>o.type),hidden:window.__h})")
         self.assertEqual(r["errs"], [])
-        self.assertEqual(r["extra"]["ops"], ["scale"])             # een omzetting, geen twee
+        self.assertEqual(len([b for p, b in self.posts if p == "/api/align/start" and "scale" in b]), 1)  # een omzetting, geen twee
         self.assertIn("hide", r["extra"]["hidden"])
 
     def test_omzetten_gebeurt_niet_als_uitlijnen_niet_mag(self):
@@ -306,6 +357,31 @@ class SyncHtml(unittest.TestCase):
         start = [b for p, b in self.posts if p == "/api/align/start"][0]
         self.assertEqual(start["settings"]["jump_search_ms"], 600000)
 
+    def test_uitlijnmethode_standaard_van_de_server_en_keuze_gaat_mee(self):
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500,
+                          extra="({d:document.querySelector('#tileAlignMethod').textContent})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["d"], "standaard (per cue)")
+        self.assertNotIn("method", [b for p, b in self.posts if p == "/api/align/start"][0]["settings"])
+        r = self.run_page(
+            "setTimeout(()=>{const t=document.querySelector('#tileAlignMethod');t.click();t.click();"
+            "document.querySelector('#bAlign').click()},2200);",
+            wait=5000, extra="({d:document.querySelector('#tileAlignMethod').textContent})")
+        self.assertEqual(r["extra"]["d"], "hele aflevering")
+        self.assertEqual([b for p, b in self.posts if p == "/api/align/start"][0]["settings"]["method"], "global")
+        self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500, query="?alignmethod=global")
+        self.assertEqual([b for p, b in self.posts if p == "/api/align/start"][0]["settings"]["method"], "global")
+
+    def test_hele_aflevering_toont_voortgang_zonder_cuetelling(self):
+        job = dict(ALIGN_JOB, state="running", percent=42, done=0, global_progress=True,
+                   phase="hele aflevering wordt uitgeschreven", rows=[], cues=[])
+        r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500, align_job=job,
+                          extra="({t:document.querySelector('#alignTxt').textContent,p:document.querySelector('#alignPct').textContent})")
+        self.assertEqual(r["errs"], [])
+        self.assertIn("hele aflevering wordt uitgeschreven", r["extra"]["t"])
+        self.assertNotIn("cues", r["extra"]["t"])
+        self.assertEqual(r["extra"]["p"], "42%")
+
     def test_sprong_zoeken_standaard_5_min_en_url_en_uit(self):
         r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),1500);", wait=3500,
                           extra="({d:document.querySelector('#tileJump').textContent})")
@@ -318,19 +394,6 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual([b for p, b in self.posts if p == "/api/align/start"][0]["settings"]["jump_search_ms"], 0)
         r = self.run_page("", wait=2000, query="?jump=7", extra="({d:CFG.jump_min})")       # geen keuze: standaard
         self.assertEqual(r["extra"]["d"], 5)
-
-    def test_overnemen_weigert_na_ongedaan_en_een_nieuwe_stap(self):
-        """Regressie: de controle telde alleen het aantal stappen. Ongedaan gevolgd door
-        een andere stap laat dat aantal gelijk, terwijl de rijen bij andere cues horen."""
-        r = self.run_page(
-            "setTimeout(()=>document.querySelector('button[data-d=\"1000\"]').click(),1800);"
-            "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
-            "setTimeout(()=>{document.querySelector('#bUndo').click();"
-            "document.querySelector('button[data-d=\"-1000\"]').click();"
-            "document.querySelector('#bTake').click()},5200);",
-            wait=7000, extra="({ops:S.ops.map(o=>o.type)})")
-        self.assertEqual(r["errs"], [])
-        self.assertEqual(r["extra"]["ops"], ["shift"])       # geen 'align'-stap erbij
 
     def test_verwerpen_laat_alles_zoals_het_was(self):
         r = self.run_page(
@@ -352,6 +415,32 @@ class SyncHtml(unittest.TestCase):
                          ("srt", SRT, "auto", "item-1"))
         self.assertIn("Ondertitel ververst", r["extra"]["toast"])
         self.assertIn("opnieuw gestart op", r["extra"]["toast"])
+
+    SAVE = ("setTimeout(()=>{document.querySelector('button[data-d=\"1000\"]').click();"
+            "document.querySelector('#bSave').click()},2500);")
+
+    def test_opslaan_vraagt_inbedden_en_herlaadt_pas_als_dat_klaar_is(self):
+        r = self.run_page(self.SAVE, wait=8000, embed={"job": "e1"},
+                          extra="({toast:document.querySelector('#toast').textContent,"
+                                "mux:document.querySelector('#muxTxt').textContent})")
+        self.assertEqual(r["errs"], [])
+        save = [b for p, b in self.posts if p == "/api/subtitle/save"][0]
+        self.assertEqual(save["video_path"], VIDEO)
+        refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
+        self.assertEqual(len(refresh), 1)                   # een keer, na het inbedden
+        self.assertEqual((refresh[0]["kind"], refresh[0]["saved_path"]), ("mkv", VIDEO))
+        self.assertEqual(r["extra"]["mux"], "ingebed")
+
+    def test_inbedden_uit_in_het_menu_stuurt_geen_video_mee(self):
+        self.run_page(self.SAVE, wait=6000, query="?embed=0")
+        save = [b for p, b in self.posts if p == "/api/subtitle/save"][0]
+        self.assertIsNone(save["video_path"])
+
+    def test_inbedden_geweigerd_toont_de_reden_en_herlaadt_de_srt(self):
+        r = self.run_page(self.SAVE, wait=6000, embed={"error": "Opgeslagen als srt, maar niet ingebed: er loopt al een taak"},
+                          extra="({toast:document.querySelector('#toast').textContent})")
+        refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
+        self.assertEqual([b["kind"] for b in refresh], ["srt"])
 
     def test_speler_bijwerken_uit_laat_de_speler_met_rust(self):
         self.run_page(

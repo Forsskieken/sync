@@ -275,5 +275,72 @@ class Job(unittest.TestCase):
         self.assertIsNone(job["shape"]["fps_from"])
 
 
+
+class GlobalJobs(unittest.TestCase):
+    """The web service's side of the global route (blueprint 2026-12-18)."""
+    serve = Job.serve
+    tearDown = Job.tearDown
+
+    def setUp(self):
+        Job.setUp(self)
+        from test_worker_global import install_fake_models    # the files the worker verifies for a global job
+        install_fake_models(self.t)
+
+    def run_job(self, remote, local, settings=None):
+        job = {"id": uuid.uuid4().hex, "state": "running"}
+        aj.execute(job, src=self.src, cues=CUES, from_ms=0, window_ms=25000, settings={"method": "global"} if settings is None else settings,
+                   flac=self.flac, remote=remote, local=local)
+        return job
+
+    def test_the_gpu_machine_does_the_global_route_and_progress_reaches_the_job(self):
+        k = self.serve("k", "ok", tcp=True)
+        c = self.serve("c", "ok")
+        job = self.run_job(k.place(aj.REMOTE, TOKEN), c.place(aj.LOCAL))
+        self.assertEqual((job["place"], len(job["results"])), (aj.REMOTE, 6))
+        self.assertEqual(job["finals"][aj.REMOTE]["method"], "global")
+        self.assertTrue(job["global_progress"])
+        self.assertEqual(job["phase"], "hele aflevering wordt uitgeschreven")
+        self.assertEqual(job["method_used"], "global")
+
+    def test_a_global_job_that_does_not_finish_on_the_gpu_continues_with_the_window_route_locally(self):
+        k = self.serve("k", "crash", tcp=True)       # dies in the middle of its transcription
+        c = self.serve("c", "ok")
+        with self.assertLogs("align", "WARNING") as logs:
+            job = self.run_job(k.place(aj.REMOTE, TOKEN), c.place(aj.LOCAL))
+        self.assertTrue(any("global route did not finish on gpu; local cpu takes over with the window method" in m
+                            for m in logs.output))
+        self.assertEqual(job["method_used"], "window")
+        self.assertNotIn("method", job["finals"][aj.LOCAL])          # the local worker got the old kind of job
+        self.assertEqual(len(job["results"]), 6)
+        self.assertTrue(job["place_label"].startswith("this machine ("))
+
+    def test_when_the_gpu_machine_is_not_there_at_all_the_local_worker_does_the_global_route(self):
+        c = self.serve("c", "ok")
+        dead = aj.Place(aj.REMOTE, "http://127.0.0.1:1", TOKEN)
+        job = self.run_job(dead, c.place(aj.LOCAL))
+        self.assertEqual(job["finals"][aj.LOCAL]["method"], "global")
+        self.assertEqual(job["method_used"], "global")
+
+    def test_the_window_route_sends_no_method_field(self):
+        sent = {}
+        orig = aj.stream_align
+
+        def spy(place, meta, flac, on_result, on_progress=None):
+            sent.update(meta)
+            return orig(place, meta, flac, on_result, on_progress)
+        c = self.serve("c", "ok")
+        with mock.patch.object(aj, "stream_align", spy):
+            self.run_job(None, c.place(aj.LOCAL), settings={})
+        self.assertNotIn("method", sent)
+        self.assertNotIn("refine", sent)
+
+    def test_a_long_cue_text_is_cut_for_the_worker_only(self):
+        c = self.serve("c", "ok")
+        long_cues = [{"start": 0, "end": 1000, "text": "x" * 800}]
+        job = {"id": uuid.uuid4().hex, "state": "running"}
+        aj.execute(job, src=self.src, cues=long_cues, from_ms=0, window_ms=25000, settings={}, flac=self.flac,
+                   remote=None, local=c.place(aj.LOCAL))
+        self.assertEqual(len(job["results"]), 1)
+
 if __name__ == "__main__":
     unittest.main()

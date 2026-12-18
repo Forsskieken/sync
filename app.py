@@ -14,7 +14,7 @@ import re
 import subprocess
 import threading
 from pathlib import Path
-from typing import Dict, List, Literal, Optional
+from typing import Dict, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
@@ -262,6 +262,9 @@ class Cue(BaseModel):
 class SaveBody(BaseModel):
     path: str
     cues: List[Cue]
+    # The video this srt belongs to: when given (and it is an MKV) the saved srt is also
+    # embedded as a track (requirement: every subtitle is embedded when saved).
+    video_path: Optional[str] = None
 
 
 @app.post("/api/subtitle/save")
@@ -269,9 +272,33 @@ def subtitle_save(body: SaveBody):
     f = safe_path(body.path)
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {body.path}")
+    video = _video_path(body.video_path) if body.video_path else None
     cues = sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"])
     backup = write_srt(f, cues)
-    return {"saved": str(f), "backup": str(backup), "cues": len(cues)}
+    out = {"saved": str(f), "backup": str(backup), "cues": len(cues)}
+    if video is not None:
+        out["embed"] = _embed_after_save(video, f)
+    return out
+
+
+def _embed_after_save(video: Path, srt: Path) -> dict:
+    """{"job": id} when embedding started, else {"skipped"|"error": reason}. The srt
+    is already saved at this point and stays; a refused or failed embedding is shown
+    to the user but never turns the save into an error."""
+    if video.suffix.lower() != ".mkv":
+        return {"skipped": "geen MKV: inbedden vraagt omzetten (de omzetknop)"}
+    try:
+        job = mkv.submit_embed_srt(video, srt, CACHE_DIR)
+    except mkv.MkvBusy as e:
+        log.warning("embed: %s saved but not embedded, busy with %s", srt.name, e)
+        return {"error": f"Opgeslagen als srt, maar niet ingebed: er loopt al een taak ({e})"}
+    except mkv.MkvLanguageUnknown:
+        log.warning("embed: %s saved but not embedded, language unknown", srt.name)
+        return {"error": "Opgeslagen als srt, maar niet ingebed: de taal van de srt is niet te bepalen (zet .en of .nl in de naam)"}
+    except mkv.MkvError as e:
+        log.warning("embed: %s saved but not embedded: %s", srt.name, e)
+        return {"error": f"Opgeslagen als srt, maar niet ingebed: {e}"}
+    return {"job": job["id"]}
 
 
 @app.get("/api/browse")
@@ -681,10 +708,37 @@ _ALIGN_RANGES = {
 }
 _MAX_CUES, _MAX_TEXT, _MAX_MS = 5000, 500, 6 * 3600 * 1000
 
+# "window": every cue is looked for in a window (the measured route); "global": the whole episode
+# is written out once and the subtitle laid against it (blueprint 2026-12-18). The choice stays
+# "window" until the measurement has been judged; the page can ask for the other per run.
+ALIGN_METHODS = ("window", "global")
+
+
+def _load_align_method() -> str:
+    raw = os.environ.get("ALIGN_METHOD", "window").strip() or "window"
+    if raw not in ALIGN_METHODS:
+        log.warning("ALIGN_METHOD %r is not one of %s, using window", raw[:30], list(ALIGN_METHODS))
+        return "window"
+    return raw
+
+
+ALIGN_METHOD = _load_align_method()
+
 
 def _align_settings(raw: Optional[dict]) -> dict:
-    s = {**align_rules.DEFAULTS, "window_ms": 25000, "jump_search_ms": align_job.DEFAULT_JUMP_SEARCH_MS}
+    s = {**align_rules.DEFAULTS, "window_ms": 25000, "jump_search_ms": align_job.DEFAULT_JUMP_SEARCH_MS,
+         "method": ALIGN_METHOD, "refine": True}
     for key, value in (raw or {}).items():
+        if key == "method":
+            if value not in ALIGN_METHODS:
+                raise HTTPException(400, f"method moet een van {list(ALIGN_METHODS)} zijn")
+            s[key] = value
+            continue
+        if key == "refine":
+            if not isinstance(value, bool):
+                raise HTTPException(400, "refine moet true of false zijn")
+            s[key] = value
+            continue
         if key not in _ALIGN_RANGES:
             raise HTTPException(400, f"Onbekende instelling: {str(key)[:30]}")
         lo, hi = _ALIGN_RANGES[key]
@@ -695,11 +749,65 @@ def _align_settings(raw: Optional[dict]) -> dict:
 
 
 class AlignStartBody(BaseModel):
-    path: str
-    cues: List[Cue]
+    path: str                              # the video
+    # Which subtitle: a loose srt next to the video, or a track in the MKV. The
+    # server reads the cues itself (blueprint 2026-12-18, "Origineel van schijf").
+    sub_path: Optional[str] = None
+    track_id: Optional[int] = None
+    # Still accepted for one release so that a page that was opened before the
+    # upgrade does not break; ignored, with a WARN.
+    cues: Optional[List[Cue]] = None
     from_ms: int = 0
     lang: str
+    # Frame-rate conversion (factor on the original's times), for "convert and align
+    # again": the page used to scale its own cues, which now no longer reach the server.
+    scale: Optional[float] = None
     settings: Optional[dict] = None
+
+
+ORIG_SUFFIX = ".orig"
+
+
+def _checked_orig(candidate: Path) -> Optional[Path]:
+    """The `.orig` file at `candidate`, or None when there is none. A symlink that
+    leaves the media directories (or a dangling one) is refused with a 400: this is
+    read as input for a computation, and what it points to was not vetted. Only read."""
+    if not (candidate.exists() or candidate.is_symlink()):
+        return None
+    real = resolve_in_roots(str(candidate), ALLOWED_ROOTS)
+    if real is None or not real.is_file():
+        raise HTTPException(400, f"{candidate.name} wijst buiten de toegelaten mappen of naar niets")
+    return real
+
+
+def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]) -> Tuple[Path, str, Optional[List[dict]]]:
+    """(path of the original, "orig" | "srt" | "mkv", cues).
+
+    Order (blueprint 2026-12-18): `<srt>.orig` if it exists, else the srt itself, else
+    the track in the MKV. For a track the `.orig` is the one that `mkv.orig_path` names;
+    only when that is missing is the track extracted, and that takes a while on a big
+    MKV, so for kind "mkv" the cues are None here and `align_start` extracts them in
+    the background task. Nothing is written."""
+    if (sub_path is None) == (track_id is None):
+        raise HTTPException(400, "Geef precies een ondertitel op: sub_path (losse srt) of track_id (spoor in de MKV)")
+    if sub_path is not None:
+        srt = _srt_path(sub_path)
+        orig = _checked_orig(srt.with_name(srt.name + ORIG_SUFFIX))
+        src, kind = (orig, "orig") if orig else (srt, "srt")
+        return src, kind, parse_srt(read_text(src), source=str(src))
+    try:
+        info = mkv.identify(video)
+    except mkv.MkvError as e:
+        raise HTTPException(500, str(e))
+    track = next((t for t in info["tracks"] if t["id"] == track_id), None)
+    if track is None:
+        raise HTTPException(400, f"Spoor {track_id} bestaat niet in {video.name}")
+    if track["editable"] is False:
+        raise HTTPException(400, f"Spoor {track_id} is niet bewerkbaar: {track['reason'] or 'onbekende reden'}")
+    orig = _checked_orig(mkv.orig_path(video, track["language"], track["forced"]))
+    if orig:
+        return orig, "orig", parse_srt(read_text(orig), source=str(orig))
+    return video, "mkv", None
 
 
 def _remote_place():
@@ -728,14 +836,16 @@ def _local_place():
 def align_where():
     """Waar zou nu gerekend worden? Dezelfde controle als bij het starten (1 s)."""
     remote, problem = _remote_place()
+    # `method`: what the server uses when the page does not choose (ALIGN_METHOD).
     if remote is None:
         local = align_job.local_label()
-        return {"place": align_job.LOCAL, "label": f"{local} ({problem})" if problem else local}
+        return {"place": align_job.LOCAL, "label": f"{local} ({problem})" if problem else local, "method": ALIGN_METHOD}
     try:
         align_job.health(remote)
     except align_job.PlaceFailed as e:
-        return {"place": align_job.LOCAL, "label": f"{align_job.local_label()} ({align_job._fallback_reason(e)})"}
-    return {"place": align_job.REMOTE, "label": align_job.remote_label()}
+        return {"place": align_job.LOCAL, "label": f"{align_job.local_label()} ({align_job._fallback_reason(e)})",
+                "method": ALIGN_METHOD}
+    return {"place": align_job.REMOTE, "label": align_job.remote_label(), "method": ALIGN_METHOD}
 
 
 @app.post("/api/align/start")
@@ -743,19 +853,42 @@ def align_start(body: AlignStartBody):
     f = _video_path(body.path)
     if lang.normalize(body.lang) != "eng":
         raise HTTPException(400, "Uitlijnen werkt alleen op Engelse ondertitels")
-    if not 1 <= len(body.cues) <= _MAX_CUES:
-        raise HTTPException(400, f"Aantal cues moet 1 tot {_MAX_CUES} zijn")
-    cues = []
-    for c in body.cues:
-        if len(c.text) > _MAX_TEXT or not (0 <= c.start <= _MAX_MS and 0 <= c.end <= _MAX_MS):
-            raise HTTPException(400, f"Een cue is te lang (tekst hoogstens {_MAX_TEXT} tekens) of heeft een tijd buiten 0 tot 6 uur")
-        cues.append({"start": c.start, "end": c.end, "text": c.text})
+    if body.cues is not None:
+        log.warning("align: the request carries %d cues; they are ignored, the cues are read from disk "
+                    "(an old page is open; reload it)", len(body.cues))
     if not 0 <= body.from_ms <= _MAX_MS:
         raise HTTPException(400, "from_ms buiten bereik")
+    if body.scale is not None and not 0.8 <= body.scale <= 1.25:
+        raise HTTPException(400, "scale moet tussen 0,8 en 1,25 liggen")
     settings = _align_settings(body.settings)
+    source, kind, cues = _align_source(f, body.sub_path, body.track_id)
     flac = CACHE_DIR / f"{cache_key(f)}.align.flac"
 
+    def check(found: List[dict]) -> List[dict]:
+        # The same limits as before, now on what is on disk instead of what the browser sent.
+        if not 1 <= len(found) <= _MAX_CUES:
+            raise RuntimeError(f"Aantal cues moet 1 tot {_MAX_CUES} zijn (gevonden: {len(found)}) in {source.name}")
+        if any(not (0 <= c["start"] <= _MAX_MS and 0 <= c["end"] <= _MAX_MS) for c in found):
+            raise RuntimeError(f"{source.name} heeft een cue met een tijd buiten 0 tot 6 uur")
+        if body.scale:
+            found = [{**c, "start": round(c["start"] * body.scale), "end": round(c["end"] * body.scale)} for c in found]
+        return found
+
+    if cues is not None:
+        # Fail now, with a 400, not as a task that turns into an error a second later.
+        try:
+            cues = check(cues)
+        except RuntimeError as e:
+            raise HTTPException(400, str(e))
+
     def work(job: dict) -> None:
+        nonlocal cues
+        if cues is None:
+            job["phase"] = "ondertitel uit de MKV halen"
+            dest = mkv.cache_path(CACHE_DIR, f, body.track_id)
+            if not dest.is_file():
+                mkv.extract(f, body.track_id, dest, job=job)
+            cues = check(parse_srt(read_text(dest), source=str(dest)))
         job["align_cues"], job["align_settings"] = cues, settings
         remote, problem = _remote_place()
         align_job.execute(job, src=f, cues=cues, from_ms=body.from_ms, window_ms=settings["window_ms"],
@@ -766,7 +899,8 @@ def align_start(body: AlignStartBody):
         job = mkv.submit_task("align", f, CACHE_DIR, work)
     except mkv.MkvBusy as e:
         raise HTTPException(409, str(e))
-    return {"job": job["id"]}
+    log.info("align: %s, subtitle from %s (%s)", f.name, source.name, kind)
+    return {"job": job["id"], "source": kind}
 
 
 @app.get("/api/align/job")
@@ -782,4 +916,6 @@ def align_job_state(id: str, rows: bool = False):
     # in elk geval bij het einde ("Gedeeltelijk overnemen" ook na een fout).
     if (rows or job["state"] in ("done", "error")) and job.get("align_cues"):
         out["rows"] = align_rules.apply(job["align_cues"], results, job.get("align_settings"))
+        # The cues the rows belong to: the page shows and takes over these, not its own.
+        out["cues"] = job["align_cues"]
     return out

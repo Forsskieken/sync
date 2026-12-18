@@ -34,6 +34,7 @@ log = logging.getLogger("align")
 
 # Same limits as the worker's validate_meta; a longer list is refused there.
 MAX_ANCHORS = 2000
+MAX_TEXT = 500                    # the worker refuses a longer cue text; the page still keeps the whole text
 DEFAULT_JUMP_SEARCH_MS = 5 * 60 * 1000
 
 REMOTE = "remote-gpu"
@@ -139,8 +140,10 @@ def health(place: Place, timeout_s: float = 1.0, check_busy: bool = True) -> Non
         raise PlaceFailed("busy", "bezet met een andere uitlijning")
 
 
-def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict], None]) -> dict:
-    """POST /align and hand every cue line to `on_result`. Returns the final line.
+def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict], None],
+                 on_progress: Optional[Callable[[dict], None]] = None) -> dict:
+    """POST /align and hand every cue line to `on_result` (and every {"progress": ...} line of
+    the global route to `on_progress`). Returns the final line.
 
     Raises PlaceFailed when the worker refuses before the first line (nothing
     computed) or the connection breaks midway ("dropped"; the lines that came
@@ -172,6 +175,8 @@ def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict
                             final = msg
                         elif "i" in msg:
                             on_result(msg)
+                        elif "progress" in msg and on_progress is not None:
+                            on_progress(msg)
             finally:
                 if "audio" in files:
                     files["audio"][1].close()
@@ -216,11 +221,26 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     sha = prepare_flac(src, flac)
     meta = {"job_id": job["id"][:32], "audio_sha256": sha, "from_ms": from_ms, "window_ms": window_ms,
             "jump_search_ms": int(settings.get("jump_search_ms", DEFAULT_JUMP_SEARCH_MS)),
-            "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"]} for n, c in enumerate(cues)]}
+            "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"][:MAX_TEXT]} for n, c in enumerate(cues)]}
+    method = settings.get("method", "window")
+    job["method"] = job["method_used"] = method
+    if method == "global":
+        # Only sent for the global route: a worker that has not been upgraded refuses unknown meta fields.
+        meta.update(method="global", refine=bool(settings.get("refine", True)))
 
     def take(msg: dict) -> None:
         job["results"][msg["i"]] = msg
-        job["percent"] = min(99, int(100 * len(job["results"]) / max(1, len(cues))))
+        # The global route sends all cues at the end, after its progress lines: the bar then
+        # stays where the transcription left it until the cues arrive.
+        if not job.get("global_progress"):
+            job["percent"] = min(99, int(100 * len(job["results"]) / max(1, len(cues))))
+
+    def progress(msg: dict) -> None:
+        total = msg.get("total") or 0
+        job["global_progress"] = True
+        job["phase"] = "hele aflevering wordt uitgeschreven"
+        if total:
+            job["percent"] = min(99, int(100 * float(msg["progress"]) / float(total)))
 
     finals = {}
     reason = remote_problem       # e.g. the token file is missing: the GPU machine is configured but unusable
@@ -229,7 +249,7 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
         log.info("align start: %s, %d cues, place %s", src.name, len(cues), REMOTE)
         try:
             health(remote)
-            final = stream_align(remote, meta, flac, take)
+            final = stream_align(remote, meta, flac, take, progress)
             finals[REMOTE] = final
             if final.get("done"):
                 notify.clear(TOKEN_KEY)
@@ -239,6 +259,14 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
             reason = _fallback_reason(e)
             log.warning("align: %s did not finish (%s); %s takes over %d of %d cues. reason=%s",
                         REMOTE, e, local_label(), len(cues) - len(job["results"]), len(cues), reason)
+            if meta.get("method") == "global" and e.kind in ("failed", "dropped"):
+                # The GPU had started and did not get to the end (time limit, lost claim, crash):
+                # a global transcript is all or nothing, so the CPU does not start the same
+                # slow transcription but takes the per-cue route that is known to be finished.
+                log.warning("align: global route did not finish on gpu; local cpu takes over with the window method")
+                meta = {k: v for k, v in meta.items() if k not in ("method", "refine")}
+                job["global_progress"] = False
+                job["method_used"] = "window"
             if e.kind == "token":
                 _tell_token_refused()
     else:
@@ -266,7 +294,7 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
             # The first request starts the socket-activated worker, which checks
             # its model files (about 1 GB of sha256) before it answers: be patient.
             health(local, timeout_s=90.0, check_busy=False)
-            final = stream_align(local, meta_local, flac, take)
+            final = stream_align(local, meta_local, flac, take, progress)
         except PlaceFailed as e:
             log.error("align: local CPU worker failed (%s) after %d of %d cues. Nothing was written. "
                       "Check: journalctl -u subtitle-sync-align -n 50 --no-pager on %s", e,
@@ -290,11 +318,15 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     jumps = sum(f.get("jumps_found") or 0 for f in finals.values())
     shifts = [a["shift"] for a in applied if a["state"] in ("verschoven", "ingekort")]
     median = statistics.median(shifts) / 1000 if shifts else 0.0
+    used = job["method_used"]
     log.info("aligned: %d moved (%d of them estimated from neighbours), %d not spoken, %d unsure, "
-             "median shift %+.1f s, %.0f s, device %s",
-             moved + estimated, estimated, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL)
+             "median shift %+.1f s, %.0f s, device %s, method %s",
+             moved + estimated, estimated, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL, used)
     _describe_shape(job, cues)
-    if len(cues) and unsure > 0.3 * len(cues):
+    if len(cues) and unsure > 0.3 * len(cues) and used == "global":
+        log.warning("align: more than 30%% of the cues (%d of %d) are unsure; the subtitle probably does not "
+                    "belong to this audio", unsure, len(cues))
+    elif len(cues) and unsure > 0.3 * len(cues):
         log.warning("align: more than 30%% of the cues (%d of %d) are unsure; the subtitle may not belong "
                     "to this audio or may drift more than the search window (%d jump searches, %d confirmed)",
                     unsure, len(cues), searches, jumps)

@@ -20,6 +20,24 @@ def out(o):
 
 
 out({"event": "loaded", "load_s": 0.1, "device": args.device, "rss_mib": 10})
+if meta.get("method") == "global":
+    # The global route: progress lines first, then every cue at once, then a final line with its own counters.
+    for done in (5.0, 10.0, 20.0):
+        out({"progress": done, "total": 20.0})
+    if mode in ("sleep", "crash"):
+        if mode == "crash":
+            sys.exit(2)
+        open(os.environ["FAKE_PIDFILE"], "w").write(str(os.getpid()))
+        time.sleep(60)
+    for c in meta["cues"]:
+        out({"i": c["i"], "status": "ok", "spoken_start": c["start"] + 5000, "spoken_end": c["end"] + 5000,
+             "confidence": 0.9, "reason": ""})
+    out({"done": True, "processed": len(meta["cues"]), "device": args.device, "method": "global",
+         "model": "small.en" if args.device == "cpu" else "large-v3-turbo", "refine": meta.get("refine", True),
+         "cached": False, "rtf": 0.02, "load_s": 0.1, "words": 12, "ok": len(meta["cues"]), "unsure": 0, "not_found": 0,
+         "not_spoken": 0, "matched_share": float(os.environ.get("FAKE_SHARE", "1.0")),
+         "loops": json.loads(os.environ.get("FAKE_LOOPS", "[]")), "peak_rss_mib": 10})
+    sys.exit(0)
 if mode == "device-echo":
     out({"i": meta["cues"][0]["i"], "status": "ok", "spoken_start": 1, "spoken_end": 2,
          "confidence": None, "reason": args.device})

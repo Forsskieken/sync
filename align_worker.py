@@ -47,7 +47,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
+import align_global
+import align_transcribe
 import gpu_claim
+import notify
 
 log = logging.getLogger("subtitle-align")
 
@@ -59,6 +62,11 @@ MAX_TEXT = 500
 MAX_ANCHORS = 2000                  # one per good cue of a previous place, thinned; an episode has 600-900 cues
 MAX_JUMP_SEARCH_MS = 15 * 60 * 1000  # the page offers at most 10 min; the worker accepts a bit more
 DEFAULT_JUMP_SEARCH_MS = 5 * 60 * 1000
+METHODS = ("window", "global")
+# Fault key for notify_once: a model that does not match its hash stays wrong until someone fixes it.
+MODEL_KEY = "align-model"
+# A transcript that matches fewer cues than this does not belong to the subtitle (blueprint 2026-12-18).
+MIN_MATCHED_SHARE = 0.20
 SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 JOB_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 HOLDER = "subtitle-sync"            # fixed in ga-gate's holder list
@@ -86,7 +94,7 @@ def validate_meta(m) -> dict:
     if not isinstance(m, dict):
         raise BadRequest("meta must be an object")
     allowed = {"job_id", "audio_sha256", "from_ms", "window_ms", "cues", "todo", "shift_ms",
-               "jump_search_ms", "anchors"}
+               "jump_search_ms", "anchors", "method", "refine"}
     extra = set(m) - allowed
     if extra:
         raise BadRequest(f"unknown meta field(s): {sorted(extra)[:3]}")
@@ -101,6 +109,13 @@ def validate_meta(m) -> dict:
            # 0 switches the jump search off
            "jump_search_ms": _int(m.get("jump_search_ms", DEFAULT_JUMP_SEARCH_MS), 0, MAX_JUMP_SEARCH_MS,
                                   "jump_search_ms")}
+    method = m.get("method", "window")
+    if method not in METHODS:
+        raise BadRequest(f"method must be one of {list(METHODS)}")
+    refine = m.get("refine", True)
+    if not isinstance(refine, bool):
+        raise BadRequest("refine must be true or false")
+    out["method"], out["refine"] = method, refine
     cues = m.get("cues")
     if not isinstance(cues, list) or not 1 <= len(cues) <= MAX_CUES:
         raise BadRequest(f"cues must be a list of 1..{MAX_CUES}")
@@ -157,31 +172,40 @@ def parse_multipart(content_type: str, body: bytes) -> dict:
     return fields
 
 
-def verify_models(models: Path) -> Optional[str]:
-    """None when the route-B model matches SHA256SUMS, else why not. Only the
-    entries of the model we load: the file also lists the measurement-only models."""
+def verify_models(models: Path, needles=("cohere-transcribe-2.0-nano",)) -> Optional[str]:
+    """None when every model file whose SHA256SUMS line contains one of `needles` matches its
+    hash (and each needle has at least one line), else why not. Only the entries asked for:
+    the file also lists models that only another route or a measurement uses."""
     sums = models / "SHA256SUMS"
     try:
         lines = sums.read_text().splitlines()
     except OSError as e:
         return f"cannot read {sums}: {e.strerror}"
-    wanted = [ln.split(None, 1) for ln in lines if "cohere-transcribe-2.0-nano" in ln]
-    if not wanted:
-        return f"{sums} lists no cohere-transcribe-2.0-nano file; run install-align.sh"
-    for digest, rel in wanted:
-        f = (models / rel.strip().lstrip("*")).resolve()
-        if models.resolve() not in f.parents:
-            return f"{sums} names a file outside the model directory"
-        try:
-            h = hashlib.sha256()
-            with f.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-        except OSError as e:
-            return f"model file {f.name} unreadable: {e.strerror}; run install-align.sh"
-        if h.hexdigest() != digest:
-            return f"model file {f.name} does not match SHA256SUMS; run install-align.sh"
+    for needle in needles:
+        wanted = [ln.split(None, 1) for ln in lines if needle in ln]
+        if not wanted:
+            return f"{sums} lists no {needle} file; run install-align.sh"
+        for digest, rel in wanted:
+            f = (models / rel.strip().lstrip("*")).resolve()
+            if models.resolve() not in f.parents:
+                return f"{sums} names a file outside the model directory"
+            try:
+                h = hashlib.sha256()
+                with f.open("rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+            except OSError as e:
+                return f"model file {f.name} unreadable: {e.strerror}; run install-align.sh"
+            if h.hexdigest() != digest:
+                return f"model file {f.name} does not match SHA256SUMS; run install-align.sh"
     return None
+
+
+def global_model_needles(gpu: bool, refine: bool) -> tuple:
+    """What a global job loads: the whisper model of this device, and the wav2vec2 weights when refining."""
+    return (align_transcribe.MODEL_DIRS[align_transcribe.GPU_MODEL if gpu else align_transcribe.CPU_MODEL],
+            # torchaudio's MMS_FA checkpoint has the file name model.pt (install-align.sh puts it under TORCH_HOME)
+            *(("torch/hub/checkpoints/model.pt",) if refine else ()))
 
 
 class Config:
@@ -208,14 +232,33 @@ class State:
         self.cfg = cfg
         self.job_lock = threading.Lock()        # one job at a time, GPU or not
         self.last_activity = time.monotonic()
+        self._model_checks: dict = {}           # needles -> error text or None; the files are 1-2 GB, hash them once
+
+    def global_model_error(self, refine: bool) -> Optional[str]:
+        """Checked at the first global job, not at start: the window route must keep working on
+        a machine that has not installed the whisper models yet. Remembered until the worker
+        restarts (a model that changes under a running worker is not a case we guard against)."""
+        needles = global_model_needles(self.cfg.gpu, refine)
+        if needles not in self._model_checks:
+            err = verify_models(self.cfg.models, needles)
+            self._model_checks[needles] = err
+            if err:
+                log.error("global route model check failed: %s. Jobs with method global are refused (503) "
+                          "until this is fixed; the window route is not affected.", err)
+                notify.notify_once(MODEL_KEY, f"De uitlijndienst weigert de globale methode: {err}")
+            else:
+                notify.clear(MODEL_KEY)
+        return self._model_checks[needles]
 
     def touch(self):
         self.last_activity = time.monotonic()
 
 
 def prune_cache(cache: Path, keep: Path) -> None:
-    """Oldest audio first, until under the limit: the GPU machine keeps at most 2 GB."""
-    files = sorted((f for f in cache.glob("*.flac") if f != keep), key=lambda f: f.stat().st_mtime)
+    """Oldest first, until under the limit: the GPU machine keeps at most 2 GB. The transcripts
+    (`*.words.json`) are pruned with the audio they were made from, by age like the rest."""
+    files = sorted((f for pattern in ("*.flac", "*.words.json") for f in cache.glob(pattern) if f != keep),
+                   key=lambda f: f.stat().st_mtime)
     total = sum(f.stat().st_size for f in files) + (keep.stat().st_size if keep.exists() else 0)
     while files and total > CACHE_MAX_BYTES:
         f = files.pop(0)
@@ -342,6 +385,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"reason": str(e)}, close=True)
             except FileNotFoundError:
                 return self._json(404, {"reason": "audio not cached; send it with the request"}, close=True)
+            if meta["method"] == "global":
+                # Before the claim: a broken model must not cost the GPU a stop of ga-llm.
+                err = st.global_model_error(meta["refine"])
+                if err:
+                    return self._json(503, {"reason": err}, close=True)
             self._run(meta, audio)
         finally:
             st.job_lock.release()
@@ -408,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
             meta_file = workdir / "job.json"
             meta_file.write_text(json.dumps({k: meta[k] for k in
                                              ("from_ms", "window_ms", "cues", "todo", "shift_ms", "jump_search_ms",
-                                              "anchors") if k in meta}))
+                                              "anchors", "method", "refine") if k in meta}))
             os.chmod(meta_file, 0o600)
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
                        OMP_NUM_THREADS=str(cfg.threads))
@@ -449,6 +497,20 @@ class Handler(BaseHTTPRequestHandler):
         if final.get("done") is False:
             log.error("job=%s failed: %s. Nothing was written%s.", job, final.get("error"),
                       "; the CPU worker takes over" if cfg.gpu else "")
+        elif final.get("method") == "global":
+            # One closing line per job, with no subtitle text and no transcript in it.
+            log.info("job=%s done: %s cues, method global, model %s, refine %s%s, %s words, %s ok, %s unsure, "
+                     "%s not found, rtf %s, load %s s, peak rss %s MiB, device %s", job, final.get("processed"),
+                     final.get("model"), str(final.get("refine")).lower(), ", transcript from cache" if final.get("cached") else "",
+                     final.get("words"), final.get("ok"), final.get("unsure"), final.get("not_found"),
+                     final.get("rtf"), final.get("load_s"), final.get("peak_rss_mib"), final.get("device"))
+            share = final.get("matched_share")
+            if isinstance(share, (int, float)) and share < MIN_MATCHED_SHARE:
+                log.warning("job=%s: transcript matches only %d%% of the cues; the subtitle probably does not "
+                            "belong to this audio", job, round(100 * share))
+            for t in final.get("loops") or []:
+                log.warning("job=%s: whisper repeated one word more than %d times in a row at %d:%02d; "
+                            "that stretch is not used as an anchor", job, align_global.LOOP_MIN_REPEATS, int(t) // 60, int(t) % 60)
         else:
             log.info("job=%s done: %s cues, rtf %s, load %s s, peak rss %s MiB, device %s, "
                      "%s jump searches (%s confirmed), %s model calls", job,
@@ -478,6 +540,13 @@ class Handler(BaseHTTPRequestHandler):
                 self._line(msg, flags)
                 if flags["gone"]:
                     # The client left (the web service gave up or restarted): nobody wants the rest.
+                    log.warning("job=%s: client went away, stopping the compute process", job)
+                    stop_child(proc)
+                    break
+            elif "progress" in msg:
+                # global route: seconds of audio written out so far; the page shows it as a bar
+                self._line({"progress": msg["progress"], "total": msg.get("total")}, flags)
+                if flags["gone"]:
                     log.warning("job=%s: client went away, stopping the compute process", job)
                     stop_child(proc)
                     break

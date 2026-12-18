@@ -233,6 +233,32 @@ again; it never converts by itself. A search costs seconds on the GPU but minute
 the CPU worker, so the CPU does at most 3 searches per run (the GPU 8), each limited to about 40
 model calls (about 3 minutes, so near ten minutes in the worst case, even at the 10 minute search distance).
 
+**It starts from the original.** The page sends no cues: the server reads the subtitle
+from disk, and takes the original, not what is on screen now. The original is
+`<name>.srt.orig` when it exists (the backup that saving makes), else the srt itself,
+else the embedded track. Unsaved edits are not part of it (the page says so before it
+starts). Before the first track of an MKV is replaced, the original track is kept next
+to the video as `<video>.<lang>[.forced][.sdh].srt.orig`, once; the player's subtitle
+lists ignore `.orig` files.
+
+**Saving embeds.** Saving a loose srt next to an MKV also puts it into the video as a
+track (replacing the track with the same language and flags, otherwise adding one),
+through the same checked, atomic mux as everywhere else; the srt stays. Menu: *Inbedden
+bij opslaan*, or `?embed=0`. AVI and MP4 are not touched (embedding there means
+renaming the video); use the convert button.
+
+**Two methods.** *Per cue* (the default) searches a window around each cue. *Whole
+episode* (`method: "global"`) writes the whole episode out once with faster-whisper
+(`large-v3-turbo` on the GPU, `small.en` on the CPU), refines the word times with
+wav2vec2 forced alignment (torchaudio MMS_FA), and lays the subtitle against that
+transcript with a plain sequence match (`align_global.py`, `difflib`). The answer per
+cue has the same shape as the per-cue route, so the rules, jump and frame-rate
+detection and the page are shared. The transcript stays in the worker's cache (mode
+600, pruned with the audio); only the answers per cue leave the machine. If the match
+covers under 20 % of the cues the worker warns that the subtitle probably does not
+belong to this audio. Choose in the menu (*Uitlijnen*, or `?alignmethod=global`) or
+set the server default with `ALIGN_METHOD`.
+
 ### Two workers, one protocol
 
 `align_worker.py` is the same program in two places and speaks the same HTTP in
@@ -265,7 +291,13 @@ holding the card.
 
 **Install.** The venvs and the model are made by `install-align.sh` (CPU worker:
 `./install-align.sh`; GPU worker: `./install-align.sh --gpu`; nothing is ever run
-as root). Units are in `deploy/*.example`:
+as root). The models are the Cohere weights plus, for the whole-episode route,
+faster-whisper `small.en` (CPU) or `large-v3-turbo` (GPU) and the wav2vec2 MMS_FA
+weights, all pinned by revision and checked against a `SHA256SUMS` when the worker
+starts (a mismatch refuses only the whole-episode route, with an ERROR and a message to
+Home Assistant). CTranslate2 wants CUDA 12 and torch on the GPU machine is CUDA 13, so
+`--gpu` puts the CUDA 12 libraries in `$ALIGN_DIR/cuda12` and the transcription runs in
+a child process of its own that sees only those. Units are in `deploy/*.example`:
 
 ```bash
 # CPU worker, as root (replace the placeholders in the units first):
@@ -321,6 +353,8 @@ a URL parameter wins over the kept value, e.g. `?lead=300&refresh=0`.
 | Search window | `window` | 25 s | 5–60 |
 | Update the player after saving | `refresh` | on | 0/1 |
 | Reload method | `method` | auto | auto, toggle, replay, stop-resume |
+| Embed on save | `embed` | on | 0/1 |
+| Alignment method | `alignmethod` | server default | window, global |
 
 The server checks the ranges and answers `400` for anything else.
 
@@ -383,6 +417,7 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`. `DEBUG` also tells you why a `.srt` next to a video was left out of the list |
 | `SUB_LANG_BUTTONS` | JSON list, which language tiles the page offers first when embedding or replacing a subtitle track. A display preference — it never labels anything by itself. Default `["nld","eng"]` |
 | `HA_WEBHOOK_URL` | Optional. `convert.py run --apply` posts its summary line here when set, and the web service and the workers post one message per fault (refused token, worker switched off); unset means no notification and no error |
+| `ALIGN_METHOD` | `window` (default) or `global`: what the page uses when the menu has no choice |
 | `ALIGN_REMOTE_URL` | Optional. `http://<gpu machine>:8092`; unset means all alignment runs on the CPU worker |
 | `ALIGN_REMOTE_TOKEN_FILE` | Path of the file with the GPU worker's token (mode 600; a file readable by others is refused). Read for every job, so a new token needs no restart |
 | `ALIGN_REMOTE_LABEL`, `ALIGN_LOCAL_LABEL` | Optional names shown on the page and in messages for the GPU machine and for this machine (defaults `GPU machine`, `this machine`). Set `ALIGN_LOCAL_LABEL` in the env file of each machine that sends fault messages |
@@ -420,14 +455,14 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/browse?path=` | GET | Directories, videos and subtitles under a path |
 | `/api/video/info` | GET | Audio codec and stream details of a video |
 | `/api/subtitle?path=` | GET | The cues as `{start, end, text}` in ms |
-| `/api/subtitle/save` | POST | Writes the cues back, returns the backup path |
+| `/api/subtitle/save` | POST | Writes the cues back, returns the backup path. With `video_path` (an MKV) the srt is also embedded: the answer has `embed` = `{job}`, `{skipped}` or `{error}` |
 | `/api/audio/prepare` | POST | Starts the conversion, returns a job key |
 | `/api/audio/progress?key=` | GET | State and percentage of that job |
 | `/api/audio?key=` | GET | The audio stream |
 | `/api/player/seek` | POST | Move the TV player to a position |
 | `/api/player/refresh` | POST | After a save: refresh the item in Jellyfin and make the playing client load the subtitle again (`{session_id, item_id, saved_path, kind: "srt"\|"mkv", track_hint?, method?}`) |
-| `/api/align/where` | GET | Where a job would run now: `{place, label}` |
-| `/api/align/start` | POST | `{path, cues, from_ms, lang, settings?}` (settings include `jump_search_ms`, 0 to 600000) → starts aligning, returns `{job}`; `400` for a non-English subtitle or settings out of range, `409` while another job (a mux too) runs |
+| `/api/align/where` | GET | Where a job would run now and the server's default method: `{place, label, method}` |
+| `/api/align/start` | POST | `{path, sub_path` *or* `track_id, from_ms, lang, scale?, settings?}` (exactly one of `sub_path`/`track_id`; `scale` 0.8–1.25 stretches the original's times, for the frame-rate button; settings include `jump_search_ms` 0 to 600000, `method` window/global, `refine`) → starts aligning from the original on disk, returns `{job, source}`; cues in the request are ignored (logged). `400` for a non-English subtitle, settings out of range or a path outside the media folders, `409` while another job (a mux too) runs |
 | `/api/align/job?id=` | GET | State, place and reason, counts; `rows` (new times and status per cue) when finished or with `rows=1`; `shape` (jumps found and the frame-rate proposal) when finished |
 | `/api/mkv/tracks?path=` | GET | Tracks in a container, with `editable`/`reason` per track and the language tiles to offer |
 | `/api/mkv/extract` | POST | `{path, track_id}` → starts extracting an embedded track, returns `{job}` |

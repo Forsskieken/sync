@@ -1,0 +1,13 @@
+# GPU machine only (install-align.sh --gpu installs this into $ALIGN_DIR/cuda12, NOT into the venv).
+#
+# faster-whisper runs on CTranslate2, and the CTranslate2 wheels are built for CUDA 12 (they load
+# libcublas.so.12 and cuDNN 9 when the first model goes to the GPU). The torch of the GPU venv is
+# the CUDA 13 build from PyPI, so the venv has libcublas.so.13 and nothing for CTranslate2: without
+# these two the global route fails on the GPU with "Library libcublas.so.12 is not found".
+#
+# They live in their own directory, not in the venv: nvidia-cudnn-cu12 and nvidia-cudnn-cu13 both
+# install into site-packages/nvidia/cudnn/, and the second would overwrite the first under torch.
+# align_compute.py runs the transcription in a child process of its own, with this directory in
+# LD_LIBRARY_PATH, and no torch in that process: the two CUDA versions never meet in one process.
+nvidia-cublas-cu12==12.9.3.13
+nvidia-cudnn-cu12==9.19.0.56

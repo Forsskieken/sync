@@ -6,7 +6,9 @@ Started by align_worker.py for one job, never by hand in production:
     align_compute.py --meta job.json --audio audio.flac --models DIR --device cpu|cuda
 
 It loads Cohere Transcribe 2 Nano, aligns the cues of the job, writes one JSON
-line per cue on stdout and then exits. The worker waits for this process to be
+line per cue on stdout and then exits. With `method: global` in the job it does
+something else (run_global): it writes the whole episode out with faster-whisper and
+lays the subtitle against that transcript; see align_transcribe.py. The worker waits for this process to be
 completely gone before it gives the GPU back: a CUDA context keeps memory on the
 card for as long as its process lives, and ga-gate treats a process that is still
 on the card 30 s after the release as a foreign program.
@@ -27,6 +29,8 @@ import time
 from pathlib import Path
 from typing import List, Optional
 
+import align_global
+import align_transcribe
 from align_core import CPU_MAX_JUMP_SEARCHES, CPU_MAX_SEARCH_CALLS, MAX_JUMP_SEARCHES, SR, Result, make_cue, run_alignment, slice_f32
 
 
@@ -162,6 +166,90 @@ def out(obj: dict) -> None:
     print(json.dumps(obj, separators=(",", ":")), flush=True)
 
 
+def cuda12_dir() -> Path:
+    """Where install-align.sh --gpu put the CUDA 12 libraries for CTranslate2 (next to the code
+    directory, or ALIGN_CUDA12_DIR). Only looked at on the GPU."""
+    return Path(os.environ.get("ALIGN_CUDA12_DIR") or Path(__file__).resolve().parent.parent / "cuda12")
+
+
+def run_global(args, meta: dict, pcm, duration: float) -> int:
+    """method == "global": write the whole episode out once and lay the subtitle against it.
+    Output lines: {"progress": s, "total": s} while transcribing, then one line per cue and a
+    final line. The transcript itself stays in the worker's cache (mode 600) and never leaves
+    this machine; only the answers per cue do."""
+    import time as _time
+    device = args.device
+    model = align_transcribe.model_name(device)
+    refine = bool(meta.get("refine", True))
+    models = Path(args.models)
+    audio = Path(args.audio)
+    # the worker names the audio file after its sha256, so the cache key needs no second hash
+    key = align_transcribe.cache_file(audio.parent, audio.stem, model, refine)
+    if not re.fullmatch(r"[0-9a-f]{64}", audio.stem):
+        raise RuntimeError("audio file name is not a sha256; refusing to build a cache name from it")
+    t0 = _time.monotonic()
+    words = align_transcribe.load_words(key)
+    cached = words is not None
+    load_s = 0.0
+    refined = kept = 0
+    if not cached:
+        if device == "cuda":
+            import torch
+            if not torch.cuda.is_available():
+                out({"done": False, "error": "cuda requested but not available", "retryable": True})
+                return 3
+        t1 = _time.monotonic()
+        # Transcribing is nine tenths of the work when refining; the last tenth is the refinement.
+        share = 0.9 if refine else 1.0
+        # In a process of its own (see align_transcribe.run_transcription for why); its words land in a
+        # part file in the worker's cache, which is removed again whatever happens.
+        part = key.with_name(f".{key.name}.{os.getpid()}.whisper")
+        try:
+            words, load_s = align_transcribe.run_transcription(
+                audio, models, model, device, args.threads, part, cuda12_dir(),
+                lambda s: out({"progress": round(s * share, 1), "total": round(duration, 1)}))
+        finally:
+            part.unlink(missing_ok=True)
+        out({"event": "loaded", "load_s": round(load_s, 1), "device": device,
+             "rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)})
+        if refine:
+            t2 = _time.monotonic()
+            refiner = align_transcribe.Refiner(models, device, args.threads)
+            load_s += _time.monotonic() - t2
+
+            def step(done_runs, total_runs):
+                if done_runs % 20 == 0:
+                    out({"progress": round(duration * (share + (1 - share) * done_runs / total_runs), 1),
+                         "total": round(duration, 1)})
+            words, refined, kept = align_transcribe.refine_words(refiner, pcm, words, step)
+        align_transcribe.save_words(key, words, model, refine)
+        run_s = _time.monotonic() - t1
+    else:
+        out({"event": "cached", "words": len(words)})
+        run_s = 0.0
+    out({"progress": round(duration, 1), "total": round(duration, 1)})
+    results, st = align_global.align(meta["cues"], words)
+    todo = set(meta["todo"]) if "todo" in meta else None
+    sent = 0
+    for r in results:
+        if todo is None or r["i"] in todo:
+            out(r)
+            sent += 1
+    vram = None
+    if device == "cuda" and not cached:
+        import torch
+        vram = round(torch.cuda.max_memory_reserved() / 2**20)
+    out({"done": True, "processed": sent, "device": device, "method": "global", "model": model, "refine": refine,
+         "cached": cached, "run_s": round(run_s, 1), "rtf": round(run_s / duration, 4) if duration else None,
+         "load_s": round(load_s, 1), "words": st["words"], "ok": st["ok"], "unsure": st["unsure"],
+         "not_found": st["not_found"], "not_spoken": st["not_spoken"],
+         "matched_share": round(st["matched_share"], 4), "loops": [round(t, 1) for t in st["loops"]],
+         "refined_runs": refined, "kept_runs": kept,
+         "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
+         "torch_reserved_mib": vram, "jump_searches": 0, "jumps_found": 0, "model_calls": 0})
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", required=True)
@@ -182,6 +270,9 @@ def main(argv=None) -> int:
     meta = json.loads(Path(args.meta).read_text())
     pcm = decode_flac(Path(args.audio))
     duration = len(pcm) / SR
+
+    if meta.get("method") == "global":
+        return run_global(args, meta, pcm, duration)
 
     if args.device == "cuda":
         import torch

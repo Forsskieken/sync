@@ -52,6 +52,16 @@ COHERE_REPO="CohereLabs/cohere-transcribe-2.0-nano"
 COHERE_REV="d99838e261282b5198596c33d7a106ca66230ff0"
 WHISPER_REPO="Systran/faster-whisper-small.en"
 WHISPER_REV="d1d751a5f8271d482d14ca55d9e2deeebbae577f"
+# The global route (blueprint 2026-12-18): small.en int8 on the CPU machine, large-v3-turbo on the GPU.
+# faster-whisper itself names this repository for "large-v3-turbo"; the old owner name redirects to the
+# current one, which is why the revision is pinned.
+TURBO_REPO="mobiuslabsgmbh/faster-whisper-large-v3-turbo"
+TURBO_REV="0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf"
+# sha256 of the big files, from the model hubs' own listing (LFS object id) and, for MMS_FA, from the
+# first install. A file that differs after the download is refused here and not only by the worker later.
+SMALL_SHA="62b2a45b05ee59acb4a5341b33ee35e041395d378d418a18acfe4c9e768ee37a"
+TURBO_SHA="e76620f83d5f5b69efd3d87e3dc180c1bd21df9fbebacfd4335e5e1efcc018da"
+MMS_FA_SHA="20ef12963ab4924bef49ac4fc7f58ad5da2ee43b2c11bc8c853c9b90ecdbc680"
 
 echo "== venv: $VENV"
 "$PYTHON" -m venv "$VENV"
@@ -62,6 +72,8 @@ if [ "$GPU" -eq 1 ]; then
     trap 'rm -f "$REQ"' EXIT
     sed 's/+cpu//' "$HERE/requirements-align.txt" > "$REQ"
     nice -n 10 "$VENV/bin/pip" install --quiet -r "$REQ"
+    # CUDA 12 libraries for CTranslate2, in a directory of their own (why: requirements-align-cuda12.txt)
+    nice -n 10 "$VENV/bin/pip" install --quiet --target "$ALIGN_DIR/cuda12" --no-deps -r "$HERE/requirements-align-cuda12.txt"
     echo "== check: torch sees the GPU"
     "$VENV/bin/python" -c "import torch,sys; ok=torch.cuda.is_available(); print('cuda', ok, torch.cuda.get_device_name(0) if ok else ''); sys.exit(0 if ok else 1)" \
         || { echo "install-align.sh: torch cannot see a GPU (driver? run nvidia-smi); the worker would be useless." >&2; exit 1; }
@@ -81,31 +93,51 @@ echo "== models: $MODELS"
 mkdir -p "$MODELS"
 chmod 755 "$MODELS"
 
-if [ "$BENCH" -eq 1 ]; then
-    # torchaudio fetches its wav2vec2 weights through torch.hub; TORCH_HOME makes
-    # them land in our model directory instead of ~/.cache. weights_only: the
-    # checkpoint is a pickle, so load tensors only.
-    TORCH_HOME="$MODELS/torch" "$VENV/bin/python" - <<'PY'
+# torchaudio fetches its wav2vec2 weights through torch.hub; TORCH_HOME makes them land in our
+# model directory instead of ~/.cache. weights_only: the checkpoint is a pickle, so load tensors only.
+# MMS_FA is needed by the global route's refinement; the second model only by the bench tool.
+TORCH_HOME="$MODELS/torch" BENCH="$BENCH" "$VENV/bin/python" - <<'PY'
+import os
 import torchaudio.pipelines as p
-for name in ("MMS_FA", "WAV2VEC2_ASR_LARGE_LV60K_960H"):
+names = ["MMS_FA"] + (["WAV2VEC2_ASR_LARGE_LV60K_960H"] if os.environ["BENCH"] == "1" else [])
+for name in names:
     getattr(p, name).get_model(dl_kwargs={"weights_only": True})
     print("downloaded", name)
 PY
-fi
 
 # Cohere: only what inference needs (no fp8 scales, no sample audio/images).
-"$VENV/bin/python" - "$MODELS" "$COHERE_REPO" "$COHERE_REV" "$WHISPER_REPO" "$WHISPER_REV" "$BENCH" <<'PY'
+"$VENV/bin/python" - "$MODELS" "$COHERE_REPO" "$COHERE_REV" "$WHISPER_REPO" "$WHISPER_REV" "$BENCH" "$GPU" \
+    "$TURBO_REPO" "$TURBO_REV" <<'PY'
 import sys
 from huggingface_hub import snapshot_download
-models, c_repo, c_rev, w_repo, w_rev, bench = sys.argv[1:7]
+models, c_repo, c_rev, w_repo, w_rev, bench, gpu, t_repo, t_rev = sys.argv[1:10]
 snapshot_download(c_repo, revision=c_rev, local_dir=f"{models}/cohere-transcribe-2.0-nano",
                   allow_patterns=["*.json", "*.jinja", "model.safetensors", "alignment_tokenizer/*"],
                   ignore_patterns=["tests/*", "assets/*"])
 print("downloaded cohere-transcribe-2.0-nano")
-if bench == "1":
+# global route: the CPU machine uses small.en, the GPU machine large-v3-turbo
+if gpu == "1":
+    snapshot_download(t_repo, revision=t_rev, local_dir=f"{models}/faster-whisper-large-v3-turbo")
+    print("downloaded faster-whisper-large-v3-turbo")
+if gpu != "1" or bench == "1":
     snapshot_download(w_repo, revision=w_rev, local_dir=f"{models}/faster-whisper-small.en")
     print("downloaded faster-whisper-small.en")
 PY
+
+# The pins above: refuse a file that is not the one we meant, before it is listed in SHA256SUMS.
+check_sha() {
+    local want="$1" file="$2"
+    [ -e "$file" ] || return 0          # this machine does not use that model
+    local got
+    got="$(sha256sum "$file" | cut -d' ' -f1)"
+    if [ "$got" != "$want" ]; then
+        echo "install-align.sh: $file has sha256 $got, expected $want; not listing it. Remove it and run again." >&2
+        exit 1
+    fi
+}
+check_sha "$SMALL_SHA" "$MODELS/faster-whisper-small.en/model.bin"
+check_sha "$TURBO_SHA" "$MODELS/faster-whisper-large-v3-turbo/model.bin"
+check_sha "$MMS_FA_SHA" "$MODELS/torch/hub/checkpoints/model.pt"
 
 # sha256 of the weights: the worker checks this file when it starts and
 # refuses to compute (503) when the model on disk no longer matches.
