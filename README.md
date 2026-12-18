@@ -211,8 +211,8 @@ subtitle site, song lyrics, `[door slams]` — stay exactly where they are. A cu
 model is unsure about follows its neighbours instead: it moves by the shift of the
 good cues around it (a straight line between them, so a frame-rate drift carries on
 through the gap; across a jump, the nearer side). Likewise an "ok" result that
-disagrees with the good cues on both sides (more than 1.5 s for a one- or two-word
-cue, 3 s for a longer one) is not trusted and treated the same way. The list marks
+disagrees with the good cues on both sides (more than 1 s for a one- or two-word
+cue, 1.5 s for a longer one) is not trusted and treated the same way. The list marks
 these cues as *geschat* (estimated). Only when there is no good cue within two
 minutes does an unsure cue stay where it is.
 

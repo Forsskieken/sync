@@ -53,7 +53,7 @@ CASES = {
                         [(850, 2320, "verschoven"), (2400, 3900, "verschoven")]),
     # three in a row, 200 ms apart: the margins do not fit, so every boundary is cut
     # in the middle of the silence ((1800+2000)//2=1900, (2800+3000)//2=2900)
-    "fast_chain": ([cue(0, 1), cue(2, 3), cue(4, 5)],
+    "fast_chain": ([cue(0, 1), cue(1000, 1001), cue(2000, 2001)],
                    {0: ok(1000, 1800), 1: ok(2000, 2800), 2: ok(3000, 3900)},
                    [(850, 1860, "verschoven"), (1940, 2860, "verschoven"), (2940, 4300, "verschoven")]),
     # people talk over each other: the second keeps its spoken start (2000), the first
@@ -217,13 +217,27 @@ class Outliers(unittest.TestCase):
 
     def test_long_cue_gets_more_room_than_a_short_one(self):
         cues, res = line(9, 6000)
-        res[4] = ok(16000 + 2000, 16000 + 3000)               # 4 s off: 3 s limit for 4+ words
+        res[4] = ok(16000 + 2500, 16000 + 3500)               # 3.5 s off: over the 1.5 s limit for 4+ words
         self.assertEqual(rules.apply(cues, res)[4]["state"], "geschat")
-        res[4] = ok(16000 + 4000, 16000 + 5000)               # 2 s off: kept
+        res[4] = ok(16000 + 4000, 16000 + 5000)               # 2 s off: rejected too
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "geschat")
+        res[4] = ok(16000 + 6900, 16000 + 7900)               # 0.9 s off: kept
         self.assertEqual(rules.apply(cues, res)[4]["state"], "verschoven")
-        cues[4]["text"] = "Yes sir."                            # 2 words: 1.5 s limit
-        res[4] = ok(16000 + 4000, 16000 + 5000)
+        cues[4]["text"] = "Yes sir."                            # 2 words: 1.0 s limit
+        res[4] = ok(16000 + 6900, 16000 + 7900)
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "verschoven")
+        res[4] = ok(16000 + 8000, 16000 + 9000)               # 2 s off (the limit grows 5 % of the distance to the neighbours)
         self.assertEqual(rules.apply(cues, res)[4]["state"], "geschat")
+
+    def test_a_cue_a_couple_of_seconds_off_both_neighbours_is_rejected(self):
+        # Measured on a clean S02E01 run (orig, 577 of 588 ok): four cues of 6-10 words lay 2.0-3.1 s
+        # from the level of both sides (neighbours +2.4 s, the cue -0.2 s; the model had stretched their
+        # span over 2-3 times the usual length). They passed the old 3 s limit and stayed wrong.
+        cues, res = line(9, 2400)
+        res[4] = ok(16000 - 200, 16000 + 3500)                # -0.2 s where all around says +2.4 s
+        got = rules.apply(cues, res)
+        self.assertEqual(got[4]["state"], "geschat")
+        self.assertAlmostEqual(got[4]["shift"], 2400, delta=500)
 
     def test_first_cue_of_a_jump_is_not_an_outlier(self):
         cues, res = line(12, 0)

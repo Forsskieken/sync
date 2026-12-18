@@ -43,10 +43,13 @@ _TAGS = re.compile(r"<[^>]*>|\{\\[^}]*\}")
 # result that contradicts both neighbours is not trusted.
 NEIGHBOURS = 3                    # good cues per side that decide (their median, one stray cannot)
 # An "ok" more than this from the offset of BOTH sides is rejected. Good cues of a corrected
-# subtitle lie within 0.3 s of their neighbours; one-word cues are the ones the model
-# places in a wrong sentence, so they get the tighter limit.
-OUTLIER_SHORT_MS = 1500           # cues of one or two words
-OUTLIER_MS = 3000
+# subtitle lie within 0.3 s of their neighbours (the worst of 557 in a clean S02E01 run: 0.7 s);
+# one-word cues are the ones the model places in a wrong sentence, so they get the tighter limit.
+# The limits were 1.5 and 3 s at first; a clean S02E01 run then still had four cues of 6-10 words
+# that lay 2.0-3.1 s from the level of both sides (the model had stretched their span over
+# another cue's speech), and those stayed wrong. Nothing correct lies between 0.7 and 2.0 s.
+OUTLIER_SHORT_MS = 1000           # cues of one or two words
+OUTLIER_MS = 1500
 # A frame-rate error is a slope of at most 4.3 %: neighbours further away may differ that much
 # without anything being wrong. 5 % is the same ceiling align_core uses (MAX_SLOPE).
 DRIFT = 0.05
