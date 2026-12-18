@@ -12,7 +12,9 @@ Order of precedence, heaviest first:
 so margins and reading time give way when two cues meet, and the words never do.
 """
 
+import bisect
 import re
+import statistics
 from typing import Dict, List, Optional
 
 DEFAULTS = {
@@ -32,6 +34,28 @@ MIN_SPOKEN_MS = 300
 
 _TAGS = re.compile(r"<[^>]*>|\{\\[^}]*\}")
 
+# --- neighbours decide about cues the model could not place -------------------------
+# Measured on a real episode (S02E01): a clean run found 577 of 588 cues, but the 11 unsure
+# ones stayed where they were, and speech of their neighbours (moved 6 s) then landed "inside"
+# them: a conflict. A conflicting cue is an untouched cue for its own neighbours, so one unsure
+# cue turned a stretch of 50 good results into 69 cues that did not move at all.
+# Two rules prevent that: a cue without a trustworthy result follows its neighbours, and a
+# result that contradicts both neighbours is not trusted.
+NEIGHBOURS = 3                    # good cues per side that decide (their median, one stray cannot)
+# An "ok" more than this from the offset of BOTH sides is rejected. Good cues of a corrected
+# subtitle lie within 0.3 s of their neighbours; one-word cues are the ones the model
+# places in a wrong sentence, so they get the tighter limit.
+OUTLIER_SHORT_MS = 1500           # cues of one or two words
+OUTLIER_MS = 3000
+# A frame-rate error is a slope of at most 4.3 %: neighbours further away may differ that much
+# without anything being wrong. 5 % is the same ceiling align_core uses (MAX_SLOPE).
+DRIFT = 0.05
+# Further from the nearest good cue than this, a guess is a guess: such a cue stays untouched
+# (a stretch of audio that is really missing, or a subtitle that does not fit).
+ESTIMATE_MAX_GAP_MS = 120_000
+# Below this the estimate is "no shift" and the cue is simply left as it is.
+ESTIMATE_MIN_SHIFT_MS = 100
+
 
 def _chars(text: str) -> int:
     return len(re.sub(r"\s+", " ", _TAGS.sub("", text)).strip())
@@ -43,14 +67,16 @@ def apply(cues: List[dict], results: Dict[int, dict], settings: Optional[dict] =
     cues     [{start, end, text}] as the page has them
     results  {position in cues: {status, spoken_start, spoken_end, reason}}
     returns  one dict per cue: {i, start, end, state, shift, reason} where state is
-             verschoven | ingekort | conflict | niet_gesproken | onzeker | wacht
-             ("wacht": no result for this cue yet, it keeps its times).
+             verschoven | ingekort | geschat | conflict | niet_gesproken | onzeker | wacht
+             ("wacht": no result for this cue yet, it keeps its times; "geschat": no usable
+             result, moved by the offset of its neighbours).
     """
     s = {**DEFAULTS, **(settings or {})}
     n = len(cues)
     out = [{"i": k, "start": c["start"], "end": c["end"], "state": "wacht", "shift": 0, "reason": ""}
            for k, c in enumerate(cues)]
     spoken: Dict[int, tuple] = {}
+    unsure: List[int] = []              # no usable result: follow the neighbours
     obstacles = []                      # [start, end] of cues that stay where they are
     for k in range(n):
         r = results.get(k)
@@ -63,7 +89,7 @@ def apply(cues: List[dict], results: Dict[int, dict], settings: Optional[dict] =
             if b <= a:
                 # A span that runs backwards is a model error, not a cue to move.
                 out[k].update(state="onzeker", reason="bad_span")
-                obstacles.append((cues[k]["start"], cues[k]["end"]))
+                unsure.append(k)
                 continue
             spoken[k] = (a, max(b, a + MIN_SPOKEN_MS))
         elif status == "niet_gesproken":
@@ -71,23 +97,119 @@ def apply(cues: List[dict], results: Dict[int, dict], settings: Optional[dict] =
             obstacles.append((cues[k]["start"], cues[k]["end"]))
         else:
             out[k]["state"] = "onzeker"
+            unsure.append(k)
+
+    for k, why in _outliers(cues, spoken).items():
+        del spoken[k]
+        out[k].update(state="onzeker", reason=why)
+        unsure.append(k)
+    estimated: Dict[int, int] = {}      # cue -> offset guessed from the neighbours
+    good = sorted(spoken)               # a snapshot: a guess is never the basis of another guess
+    for k in unsure:
+        off = _estimate(cues, spoken, good, k)
+        if off is None:
             obstacles.append((cues[k]["start"], cues[k]["end"]))
+        else:
+            estimated[k] = off
+    for k, off in estimated.items():
+        spoken[k] = (cues[k]["start"] + off, max(cues[k]["end"] + off, cues[k]["start"] + off + MIN_SPOKEN_MS))
 
     conflicts: set = set()
     # A conflict turns a cue into an obstacle for its neighbours, so the plan is
     # redone; at most one extra pass per conflict, and conflicts are rare.
+    # A guessed cue never becomes one: its place is a guess anyway, and an obstacle at the
+    # old place is what started the cascade described at the top.
     while True:
         active = sorted((k for k in spoken if k not in conflicts), key=lambda k: (spoken[k][0], k))
         plan, bad = _plan(cues, spoken, active, obstacles + [(cues[k]["start"], cues[k]["end"]) for k in conflicts], s)
         if bad is None:
             break
-        conflicts.add(bad)
+        if bad in estimated:
+            del spoken[bad], estimated[bad]
+            out[bad].update(state="onzeker", reason="estimate does not fit between its neighbours")
+        else:
+            conflicts.add(bad)
     for k in conflicts:
         out[k].update(state="conflict", reason="speech inside an untouched cue")
     for k, (ns, ne, short) in plan.items():
-        out[k].update(start=ns, end=ne, shift=ns - cues[k]["start"],
-                      state="ingekort" if short else "verschoven")
+        if k in estimated:
+            out[k].update(start=ns, end=ne, shift=ns - cues[k]["start"], state="geschat",
+                          reason=f"no usable result: moved {estimated[k] / 1000:+.1f} s like its neighbours"
+                                 + (f" ({out[k]['reason']})" if out[k]["reason"] else ""))
+        else:
+            out[k].update(start=ns, end=ne, shift=ns - cues[k]["start"],
+                          state="ingekort" if short else "verschoven")
     return out
+
+
+def _words(text: str) -> int:
+    return len(re.findall(r"\w+", _TAGS.sub("", text)))
+
+
+def _side(cues, spoken, good: List[int], k: int, left: bool):
+    """(median start, median offset) of the NEIGHBOURS nearest good cues on one side of k,
+    or None. `good` is the sorted list of good cue positions."""
+    pos = bisect.bisect_left(good, k)
+    near = good[max(0, pos - NEIGHBOURS):pos] if left else good[pos + (1 if pos < len(good) and good[pos] == k else 0):][:NEIGHBOURS]
+    if not near:
+        return None
+    return (statistics.median(cues[j]["start"] for j in near),
+            statistics.median(spoken[j][0] - cues[j]["start"] for j in near))
+
+
+def _outliers(cues, spoken) -> Dict[int, str]:
+    """{cue: reason} for "ok" results that disagree with both sides. A cue on the edge of a
+    real jump agrees with the side it belongs to, and is kept. At the start or end of the
+    list there is one side only; then the three neighbours must agree among themselves, or
+    there is nothing to judge by."""
+    good = sorted(spoken)
+    bad: Dict[int, str] = {}
+    for k in good:
+        c = cues[k]
+        off = spoken[k][0] - c["start"]
+        limit = OUTLIER_SHORT_MS if _words(c["text"]) <= 2 else OUTLIER_MS
+        verdicts = []
+        for left in (True, False):
+            side = _side(cues, spoken, good, k, left)
+            if side is None:
+                continue
+            t, o = side
+            tol = limit + DRIFT * abs(c["start"] - t)
+            verdicts.append(abs(off - o) > tol)
+        if verdicts and all(verdicts) and (len(verdicts) == 2 or _calm(cues, spoken, good, k)):
+            bad[k] = "result contradicts both neighbours"
+    return bad
+
+
+def _calm(cues, spoken, good, k) -> bool:
+    """The (single side of) neighbours agree among themselves within 1.5 s."""
+    pos = bisect.bisect_left(good, k)
+    near = good[max(0, pos - NEIGHBOURS):pos] or good[pos + 1:pos + 1 + NEIGHBOURS]
+    offs = [spoken[j][0] - cues[j]["start"] for j in near]
+    return len(offs) >= 2 and max(offs) - min(offs) <= OUTLIER_SHORT_MS
+
+
+def _estimate(cues, spoken, good: List[int], k: int) -> Optional[int]:
+    """Offset (ms) for a cue without a usable result, from the good cues around it, or None.
+    Both sides agree: a straight line between them in time (a frame-rate drift continues
+    through the gap). They disagree: a jump lies between them, and the nearer side wins."""
+    sides = []
+    for left in (True, False):
+        side = _side(cues, spoken, good, k, left)
+        if side is not None and abs(cues[k]["start"] - side[0]) <= ESTIMATE_MAX_GAP_MS:
+            sides.append(side)
+    if not sides:
+        return None
+    if len(sides) == 2:
+        (t1, o1), (t2, o2) = sides
+        if abs(o1 - o2) <= OUTLIER_SHORT_MS + DRIFT * (t2 - t1) and t2 > t1:
+            off = o1 + (o2 - o1) * (cues[k]["start"] - t1) / (t2 - t1)
+        else:
+            off = min(sides, key=lambda x: abs(cues[k]["start"] - x[0]))[1]
+    else:
+        off = sides[0][1]
+    off = int(round(off))
+    return off if abs(off) >= ESTIMATE_MIN_SHIFT_MS else None
 
 
 def _plan(cues, spoken, active, obstacles, s):

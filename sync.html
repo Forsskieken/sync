@@ -240,7 +240,7 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 .arow .x{font:400 12px/1.4 var(--sans);color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .arow .st{grid-column:2;font:600 10px/1.4 var(--sans);letter-spacing:.04em;color:var(--dim)}
 .arow.verschoven .st{color:var(--green)}
-.arow.ingekort .st,.arow.conflict .st{color:var(--yellow)}
+.arow.ingekort .st,.arow.conflict .st,.arow.geschat .st{color:var(--yellow)}
 .arow.onzeker .st,.arow.niet_gesproken .st{color:var(--dim)}
 .hide{display:none!important}
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -1662,7 +1662,8 @@ $('#bMenuDefault').onclick = () => {
 // volgen, voor/na tonen en op verzoek overnemen. Overnemen is één stap in S.ops,
 // dus met Ongedaan in één keer terug; opslaan blijft de bestaande knop.
 const STATE_TXT = {verschoven:'verschoven', ingekort:'ingekort · spraak overlapt', conflict:'conflict · spraak in een ongewijzigde cue',
-  niet_gesproken:'ongewijzigd · niet gesproken', onzeker:'ongewijzigd · te onzeker', wacht:'nog niet berekend'};
+  geschat:'verschoven · geschat naar de buurcues', niet_gesproken:'ongewijzigd · niet gesproken', onzeker:'ongewijzigd · te onzeker',
+  wacht:'nog niet berekend'};
 const isEnglish = code => /^(eng|en)$/i.test(code || '');
 
 // Welke taal heeft de ondertitel die nu bewerkt wordt? null = onbekend.
@@ -1756,14 +1757,15 @@ function alignCounts(rows){
   rows.forEach(r => c[r.state] = (c[r.state] || 0) + 1);
   return c;
 }
-const takeable = r => r.state === 'verschoven' || r.state === 'ingekort';
+const takeable = r => r.state === 'verschoven' || r.state === 'ingekort' || r.state === 'geschat';
 
 function renderAlignResult(A){
   const rows = A.rows;
   const c = alignCounts(rows);
   const parts = [];
-  const moved = (c.verschoven || 0) + (c.ingekort || 0);
+  const moved = (c.verschoven || 0) + (c.ingekort || 0) + (c.geschat || 0);
   parts.push(`${moved} verschoven`);
+  if(c.geschat) parts.push(`${c.geschat} daarvan geschat`);
   if(c.niet_gesproken) parts.push(`${c.niet_gesproken} niet gesproken`);
   if(c.onzeker) parts.push(`${c.onzeker} te onzeker`);
   if(c.conflict) parts.push(`${c.conflict} conflict`);
@@ -1835,15 +1837,15 @@ function renderAlignShape(A){
 function fpsAndAlign(){
   const A = S.align, pair = A && A.fpsPair;
   if(!pair) return;
-  // Check first that aligning is allowed: otherwise the conversion is already done and the
-  // proposal stays, and a second tap would convert the times a second time.
+  // Eerst nakijken of uitlijnen mag: anders is de omzetting al gedaan en blijft het voorstel
+  // staan, en een tweede tik zou de tijden een tweede keer omzetten.
   const why = alignBlock();
   if(why){ toast(why, 'err'); return; }
   $('#fpsFrom').value = pair[0];
   $('#fpsTo').value = pair[1];
   const f = fpsFactor();
   scale(f);
-  // Applied: the proposal goes, even before the new result is in.
+  // Toegepast: het voorstel verdwijnt, ook als het nieuwe resultaat er nog niet is.
   A.fpsPair = null;
   $('#alignFps').classList.add('hide');
   doAlign();

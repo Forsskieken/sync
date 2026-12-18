@@ -60,9 +60,10 @@ CASES = {
     # is cut at 2000-80 = 1920, shorter than its speech (ends 2500)
     "overlap": ([cue(0, 1), cue(2, 3)], {0: ok(1000, 2500), 1: ok(2000, 3000)},
                 [(850, 1920, "ingekort"), (2000, 3400, "verschoven")]),
-    # an untouched cue (4200-5000) follows: the tail stops 80 before it: 4200-80
+    # a cue without a result follows its (only) neighbour: +3000, so 4200-5000 becomes 7200-8000;
+    # lead 150 in front, tail 400 behind
     "unsure_neighbour": ([cue(0, 1), cue(4200, 5000)], {0: ok(3000, 4000), 1: UNSURE},
-                         [(2850, 4120, "verschoven"), (4200, 5000, "onzeker")]),
+                         [(2850, 4400, "verschoven"), (7050, 8400, "geschat")]),
     # the speech itself lands inside an untouched cue: not moved, flagged conflict
     "conflict": ([cue(1000, 2000), cue(4000, 5000)], {0: ok(3000, 4500), 1: NOT},
                  [(1000, 2000, "conflict"), (4000, 5000, "niet_gesproken")]),
@@ -113,6 +114,138 @@ class RuleTable(unittest.TestCase):
         cues = [cue(0, 1)]
         rules.apply(cues, {0: ok(10000, 11000)})
         self.assertEqual(cues, [cue(0, 1)])
+
+
+def line(n, shift, step=4000, text="Some words in a line."):
+    """n cues every `step` ms, with an "ok" result `shift` later (1 s of speech)."""
+    cues = [cue(i * step, i * step + 2000, text) for i in range(n)]
+    res = {i: ok(i * step + shift, i * step + shift + 1000) for i in range(n)}
+    return cues, res
+
+
+class Neighbours(unittest.TestCase):
+    """Measured on S02E01: 11 unsure cues in a clean run made 69 cues stay where they were."""
+
+    def test_unsure_cue_follows_its_neighbours(self):
+        cues, res = line(9, 6000)
+        res[4] = UNSURE
+        got = rules.apply(cues, res)
+        self.assertEqual(got[4]["state"], "geschat")
+        self.assertAlmostEqual(got[4]["shift"], 6000 - 150, delta=500)
+        self.assertEqual(sum(1 for g in got if g["state"] == "conflict"), 0)
+
+    def test_unsure_cue_is_not_an_obstacle_at_its_old_place(self):
+        # The speech of cue 3 (nominal 12000, +6000 = 18000...) lands on the OLD place of the unsure
+        # cue 4 (16000-18000). Before the fix that was a conflict, and the conflicting cue was an
+        # untouched cue for cue 2 and 5, and so on down the line.
+        cues, res = line(9, 2500)
+        res[4] = UNSURE
+        got = rules.apply(cues, res)
+        self.assertEqual([g["state"] for g in got].count("conflict"), 0, [g["state"] for g in got])
+        self.assertTrue(all(g["state"] in ("verschoven", "geschat", "ingekort") for g in got))
+
+    def test_a_run_of_unsure_cues_all_follow(self):
+        cues, res = line(12, 6000)
+        for k in (4, 5, 6):
+            res[k] = {"status": "niet_gevonden"}
+        got = rules.apply(cues, res)
+        self.assertEqual([g["state"] for g in got[4:7]], ["geschat"] * 3)
+        for g in got[4:7]:
+            self.assertAlmostEqual(g["shift"], 6000, delta=500)
+
+    def test_estimate_follows_a_drift_between_the_neighbours(self):
+        # offset grows from 1000 to 3000 over 40 s (5 %): the guess in the middle is 2000
+        cues = [cue(i * 4000, i * 4000 + 2000) for i in range(11)]
+        res = {i: ok(i * 4000 + 1000 + i * 200, i * 4000 + 2000 + i * 200) for i in range(11)}
+        res[5] = UNSURE
+        got = rules.apply(cues, res)
+        self.assertEqual(got[5]["state"], "geschat")
+        self.assertAlmostEqual(got[5]["start"] - 20000, 2000 - 150, delta=250)
+
+    def test_across_a_jump_the_nearer_side_wins(self):
+        cues, res = line(12, 0)
+        for i in range(7, 12):
+            res[i] = ok(i * 4000 + 90000, i * 4000 + 91000)     # the jump lies between cue 5 and 7
+        cues[6] = cue(26000, 27500, "Some words in a line.")      # 6 s from the +90 s side, 10 s from the 0 s side
+        res[6] = UNSURE
+        got = rules.apply(cues, res)
+        self.assertEqual(got[6]["state"], "geschat")
+        self.assertAlmostEqual(got[6]["shift"], 90000, delta=500)
+
+    def test_far_from_any_good_cue_it_stays_where_it_is(self):
+        cues = [cue(0, 2000), cue(300_000, 302_000)]
+        got = rules.apply(cues, {0: ok(6000, 7000), 1: UNSURE})
+        self.assertEqual((got[1]["state"], got[1]["start"]), ("onzeker", 300_000))
+
+    def test_nothing_good_anywhere_stays_unsure(self):
+        got = rules.apply([cue(0, 1), cue(5, 6)], {0: UNSURE, 1: UNSURE})
+        self.assertEqual([g["state"] for g in got], ["onzeker", "onzeker"])
+
+    def test_no_shift_to_follow_leaves_the_cue_alone(self):
+        cues, res = line(9, 0)
+        res[4] = UNSURE
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "onzeker")
+
+    def test_not_spoken_stays_put(self):
+        cues, res = line(9, 6000)
+        res[4] = NOT
+        got = rules.apply(cues, res)
+        self.assertEqual((got[4]["state"], got[4]["start"]), ("niet_gesproken", 16000))
+
+    def test_waiting_cue_is_not_guessed(self):
+        # a job that is still running: cues without a result keep "wacht"
+        cues, res = line(9, 6000)
+        del res[4]
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "wacht")
+
+
+class Outliers(unittest.TestCase):
+    def test_one_word_cue_far_from_both_neighbours_is_rejected(self):
+        cues, res = line(9, 6000)
+        cues[4]["text"] = "No."
+        res[4] = ok(16000 + 1600, 16000 + 2000)               # +1.6 s where all around says +6 s
+        got = rules.apply(cues, res)
+        self.assertEqual(got[4]["state"], "geschat")
+        self.assertAlmostEqual(got[4]["shift"], 6000, delta=500)
+
+    def test_wild_result_on_a_short_cue_is_rejected(self):
+        cues, res = line(9, 6000)
+        cues[4]["text"] = "Yeah."
+        res[4] = ok(16000 + 329_700, 16000 + 330_000)
+        got = rules.apply(cues, res)
+        self.assertAlmostEqual(got[4]["shift"], 6000, delta=500)
+
+    def test_long_cue_gets_more_room_than_a_short_one(self):
+        cues, res = line(9, 6000)
+        res[4] = ok(16000 + 2000, 16000 + 3000)               # 4 s off: 3 s limit for 4+ words
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "geschat")
+        res[4] = ok(16000 + 4000, 16000 + 5000)               # 2 s off: kept
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "verschoven")
+        cues[4]["text"] = "Yes sir."                            # 2 words: 1.5 s limit
+        res[4] = ok(16000 + 4000, 16000 + 5000)
+        self.assertEqual(rules.apply(cues, res)[4]["state"], "geschat")
+
+    def test_first_cue_of_a_jump_is_not_an_outlier(self):
+        cues, res = line(12, 0)
+        for i in range(6, 12):
+            res[i] = ok(i * 4000 + 90000, i * 4000 + 91000)
+        got = rules.apply(cues, res)
+        self.assertTrue(all(g["state"] == "verschoven" for g in got), [g["state"] for g in got])
+        self.assertAlmostEqual(got[6]["shift"], 90000, delta=500)
+
+    def test_a_steady_drift_is_not_flagged(self):
+        # 4.3 % (25 to 23.976 fps): neighbours a minute apart differ by 2.6 s
+        cues = [cue(i * 30000, i * 30000 + 2000, "One more line again.") for i in range(10)]
+        res = {i: ok(i * 30000 + int(i * 30000 * 0.043), i * 30000 + 1000 + int(i * 30000 * 0.043)) for i in range(10)}
+        got = rules.apply(cues, res)
+        self.assertTrue(all(g["state"] == "verschoven" for g in got), [g["state"] for g in got])
+
+    def test_edge_cue_is_judged_by_calm_neighbours_only(self):
+        cues, res = line(6, 6000)
+        res[0] = ok(0 + 60000, 61000)                          # the first cue, 54 s off its three neighbours
+        self.assertEqual(rules.apply(cues, res)[0]["state"], "geschat")
+        res[1] = ok(4000 + 20000, 4000 + 21000)                 # neighbours disagree: nothing to judge by
+        self.assertEqual(rules.apply(cues, res)[0]["state"], "verschoven")
 
 
 class CoreDriver(unittest.TestCase):

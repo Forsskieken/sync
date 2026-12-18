@@ -283,13 +283,16 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     applied = align_rules.apply(cues, job["results"], settings)
     moved = sum(1 for a in applied if a["state"] in ("verschoven", "ingekort"))
     notspoken = sum(1 for a in applied if a["state"] == "niet_gesproken")
-    unsure = sum(1 for a in applied if a["state"] in ("onzeker", "conflict"))
+    estimated = sum(1 for a in applied if a["state"] == "geschat")
+    # A guessed cue has no result of its own: for "does this subtitle belong to the audio" it counts as unsure.
+    unsure = sum(1 for a in applied if a["state"] in ("onzeker", "conflict", "geschat"))
     searches = sum(f.get("jump_searches") or 0 for f in finals.values())
     jumps = sum(f.get("jumps_found") or 0 for f in finals.values())
     shifts = [a["shift"] for a in applied if a["state"] in ("verschoven", "ingekort")]
     median = statistics.median(shifts) / 1000 if shifts else 0.0
-    log.info("aligned: %d moved, %d not spoken, %d unsure, median shift %+.1f s, %.0f s, device %s",
-             moved, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL)
+    log.info("aligned: %d moved (%d of them estimated from neighbours), %d not spoken, %d unsure, "
+             "median shift %+.1f s, %.0f s, device %s",
+             moved + estimated, estimated, notspoken, unsure, median, time.monotonic() - t0, job["place"] or LOCAL)
     _describe_shape(job, cues)
     if len(cues) and unsure > 0.3 * len(cues):
         log.warning("align: more than 30%% of the cues (%d of %d) are unsure; the subtitle may not belong "

@@ -207,8 +207,14 @@ word (150 ms), ends a little after the last (400 ms), stays up long enough to re
 and keeps 80 ms between cues. Where two speakers follow each other within 700 ms
 the second cue gets a wider lead (250 ms) and the first stays up until just
 before it, so nothing flickers. Cues that are not speech — an advert for the
-subtitle site, song lyrics, `[door slams]` — stay exactly where they are, and so
-do cues the model is unsure about; the list says which.
+subtitle site, song lyrics, `[door slams]` — stay exactly where they are. A cue the
+model is unsure about follows its neighbours instead: it moves by the shift of the
+good cues around it (a straight line between them, so a frame-rate drift carries on
+through the gap; across a jump, the nearer side). Likewise an "ok" result that
+disagrees with the good cues on both sides (more than 1.5 s for a one- or two-word
+cue, 3 s for a longer one) is not trusted and treated the same way. The list marks
+these cues as *geschat* (estimated). Only when there is no good cue within two
+minutes does an unsure cue stay where it is.
 
 You decide at every step. The result is a before/after list (old time, new time,
 shift, status; tap a row to hear that stretch). **Overnemen** puts the new times
