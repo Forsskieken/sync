@@ -1322,6 +1322,20 @@ def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
     return dest
 
 
+SYNC_TAG = "sync"
+
+
+def sync_name(name: str) -> str:
+    """Track name for a track this app wrote: " sync" is appended so that in
+    Jellyfin's subtitle list the corrected track is told apart from a loose
+    .srt of the same language (2026-12-19). Idempotent, so saving twice
+    does not give "English sync sync"."""
+    name = (name or "").strip()
+    if name.lower().endswith(" " + SYNC_TAG) or name.lower() == SYNC_TAG:
+        return name
+    return f"{name} {SYNC_TAG}".strip()
+
+
 def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Path,
                      language: Optional[str] = None, job: Optional[dict] = None) -> dict:
     """Vervangt tekstspoor track_id in path door cues (kind "replace-sub").
@@ -1355,7 +1369,7 @@ def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Pat
 
     label = {
         "language": lang_code,
-        "track_name": track["name"],
+        "track_name": sync_name(track["name"] or lang.display(lang_code)),
         "default": track["default"],
         "forced": track["forced"],
         "hearing_impaired": track["hearing_impaired"],
@@ -1563,7 +1577,7 @@ def _resolve_ingest(video: Path, srt: Path, language: Optional[str], force: bool
         "language": lang_code,
         # display() en niet de bestandsnaam (blueprint, Veiligheid: "de
         # spoornaam wordt evenmin uit de bestandsnaam overgenomen").
-        "track_name": lang.display(lang_code),
+        "track_name": sync_name(lang.display(lang_code)),
         "default": default_flag,
         "forced": forced,
         "hearing_impaired": hearing_impaired,
