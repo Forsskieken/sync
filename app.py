@@ -199,7 +199,9 @@ async def jf_post(path: str, params: Optional[dict] = None, body: Optional[dict]
 
 @app.get("/")
 def index():
-    return FileResponse(HERE / "sync.html")
+    # no-cache: without it browsers reuse an old page after an update by
+    # heuristic caching, and an old page talks an outdated API to the server.
+    return FileResponse(HERE / "sync.html", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/session")
