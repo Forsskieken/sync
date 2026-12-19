@@ -692,6 +692,10 @@ def _mux_to_chunk(source: Path, chunk: Path, drop_track_ids: List[int],
         finally:
             verify_dest.unlink(missing_ok=True)
 
+        # mkvmerge drops cues without text (a srt can hold an empty entry, e.g. a removed
+        # line); they show nothing anyway, so they do not count on either side.
+        expected_cues = [c for c in expected_cues if c["text"].strip()]
+        got_cues = [c for c in got_cues if c["text"].strip()]
         if len(got_cues) != len(expected_cues):
             raise MkvError(
                 f"controle op {chunk.name} faalde: {len(got_cues)} cues teruggelezen, "
