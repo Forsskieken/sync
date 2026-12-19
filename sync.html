@@ -2321,7 +2321,7 @@ $('#bSave').onclick = async ()=>{
       const video = CFG.embed ? S.videoPath : null;
       const d = await api('/api/subtitle/save',{method:'POST',
         headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({path:S.subPath, video_path: video || null, cues:S.cues.map(c=>({
+        body:JSON.stringify({path:S.subPath, video_path: video || null, embed: CFG.embed, cues:S.cues.map(c=>({
           start:Math.round(c.start), end:Math.round(c.end), text:c.text}))})});
       // Wat op schijf staat is nu de nieuwe basis.
       S.base = S.cues.map(c=>({...c, start:Math.round(c.start), end:Math.round(c.end)}));
@@ -2331,7 +2331,7 @@ $('#bSave').onclick = async ()=>{
       if(d.embed && d.embed.job){
         // Het spoor in de MKV wordt vervangen: de speler wordt pas herladen als dat klaar is, want
         // tot dan wordt het bestand nog herschreven.
-        followEmbed(d.embed.job, video, S.subPath);
+        followEmbed(d.embed.job, video || d.video, S.subPath);
       } else {
         if(d.embed && d.embed.error) toast(d.embed.error, 'err', 7000);
         refreshPlayer('srt', S.subPath, null);

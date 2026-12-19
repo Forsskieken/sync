@@ -267,6 +267,18 @@ class SaveBody(BaseModel):
     # The video this srt belongs to: when given (and it is an MKV) the saved srt is also
     # embedded as a track (requirement: every subtitle is embedded when saved).
     video_path: Optional[str] = None
+    # Embed even without video_path: the server then looks for the video next to the srt. The
+    # page only knows the video in TV mode; a srt opened by browsing (the phone) has none.
+    embed: bool = False
+
+
+def _sibling_video(srt: Path) -> Optional[Path]:
+    """The one video in the srt's folder whose name the srt starts with ("Show - S01E19.mkv" for
+    "Show - S01E19.- 1x19 - Title.en.srt"); None when there is none or more than one."""
+    hits = [v for v in srt.parent.iterdir()
+            if v.is_file() and not v.is_symlink() and v.suffix.lower() in mkv.VIDEO_EXTENSIONS
+            and srt.name.startswith(v.stem + ".")]
+    return hits[0] if len(hits) == 1 else None
 
 
 @app.post("/api/subtitle/save")
@@ -275,11 +287,17 @@ def subtitle_save(body: SaveBody):
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {body.path}")
     video = _video_path(body.video_path) if body.video_path else None
+    if video is None and body.embed:
+        found = _sibling_video(f)
+        video = _video_path(str(found)) if found is not None else None
     cues = sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"])
     backup = write_srt(f, cues)
     out = {"saved": str(f), "backup": str(backup), "cues": len(cues)}
     if video is not None:
+        out["video"] = str(video)
         out["embed"] = _embed_after_save(video, f)
+    elif body.embed:
+        out["embed"] = {"skipped": "geen video naast de srt gevonden om in te bedden"}
     return out
 
 
