@@ -314,12 +314,12 @@ class GlobalJobs(unittest.TestCase):
         self.assertEqual(len(job["results"]), 6)
         self.assertTrue(job["place_label"].startswith("this machine ("))
 
-    def test_when_the_gpu_machine_is_not_there_at_all_the_local_worker_does_the_global_route(self):
+    def test_when_the_gpu_machine_is_not_there_at_all_the_local_worker_does_the_window_route(self):
         c = self.serve("c", "ok")
         dead = aj.Place(aj.REMOTE, "http://127.0.0.1:1", TOKEN)
         job = self.run_job(dead, c.place(aj.LOCAL))
-        self.assertEqual(job["finals"][aj.LOCAL]["method"], "global")
-        self.assertEqual(job["method_used"], "global")
+        self.assertNotEqual(job["finals"][aj.LOCAL].get("method"), "global")
+        self.assertEqual(job["method_used"], "window")
 
     def test_the_window_route_sends_no_method_field(self):
         sent = {}

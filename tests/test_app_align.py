@@ -101,7 +101,8 @@ class Endpoints(unittest.TestCase):
                 self.assertEqual(self.start(settings=bad).status_code, 400)
 
     def test_method_defaults_to_the_servers_choice_and_the_page_may_choose(self):
-        self.assertEqual(appmod._align_settings(None)["method"], "window")
+        with mock.patch.object(appmod, "ALIGN_METHOD", "window"):
+            self.assertEqual(appmod._align_settings(None)["method"], "window")
         self.assertEqual(appmod._align_settings({"method": "global", "refine": False})["method"], "global")
         with mock.patch.object(appmod, "ALIGN_METHOD", "global"):
             self.assertEqual(appmod._align_settings(None)["method"], "global")

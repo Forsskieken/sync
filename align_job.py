@@ -285,10 +285,10 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
             reason = _fallback_reason(e)
             log.warning("align: %s did not finish (%s); %s takes over %d of %d cues. reason=%s",
                         REMOTE, e, local_label(), len(cues) - len(job["results"]), len(cues), reason)
-            if meta.get("method") == "global" and e.kind in ("failed", "dropped"):
-                # The GPU had started and did not get to the end (time limit, lost claim, crash):
-                # a global transcript is all or nothing, so the CPU does not start the same
-                # slow transcription but takes the per-cue route that is known to be finished.
+            if meta.get("method") == "global":
+                # Any GPU failure (busy, unreachable, token, time limit, crash): a global
+                # transcript on the CPU takes far too long, so the CPU takes the per-cue
+                # window route instead (decided 2026-12-19: global default, window fallback).
                 log.warning("align: global route did not finish on gpu; local cpu takes over with the window method")
                 meta = {k: v for k, v in meta.items() if k not in ("method", "refine")}
                 job["global_progress"] = False
@@ -298,6 +298,10 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     else:
         log.info("align start: %s, %d cues, place %s (%s)", src.name, len(cues), LOCAL,
                  remote_problem or "no remote worker configured")
+        if meta.get("method") == "global":
+            # No GPU at all: same fallback as above, the window route on the CPU.
+            meta = {k: v for k, v in meta.items() if k not in ("method", "refine")}
+            job["method_used"] = "window"
 
     # A cue the GPU answered with status "fout" (a compute error on that one cue,
     # not "not found in the audio") is not done: the CPU gets it again. Other

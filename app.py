@@ -770,7 +770,7 @@ ALIGN_METHODS = ("window", "global")
 
 
 def _load_align_method() -> str:
-    raw = os.environ.get("ALIGN_METHOD", "window").strip() or "window"
+    raw = os.environ.get("ALIGN_METHOD", "global").strip() or "global"
     if raw not in ALIGN_METHODS:
         log.warning("ALIGN_METHOD %r is not one of %s, using window", raw[:30], list(ALIGN_METHODS))
         return "window"
@@ -891,15 +891,16 @@ def _local_place():
 def align_where():
     """Waar zou nu gerekend worden? Dezelfde controle als bij het starten (1 s)."""
     remote, problem = _remote_place()
-    # `method`: what the server uses when the page does not choose (ALIGN_METHOD).
+    # `method`: what the server uses when the page does not choose (ALIGN_METHOD). On the CPU
+    # that is always the window route: the global route there falls back to it (align_job.execute).
     if remote is None:
         local = align_job.local_label()
-        return {"place": align_job.LOCAL, "label": f"{local} ({problem})" if problem else local, "method": ALIGN_METHOD}
+        return {"place": align_job.LOCAL, "label": f"{local} ({problem})" if problem else local, "method": "window"}
     try:
         align_job.health(remote)
     except align_job.PlaceFailed as e:
         return {"place": align_job.LOCAL, "label": f"{align_job.local_label()} ({align_job._fallback_reason(e)})",
-                "method": ALIGN_METHOD}
+                "method": "window"}
     return {"place": align_job.REMOTE, "label": align_job.remote_label(), "method": ALIGN_METHOD}
 
 
