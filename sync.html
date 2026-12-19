@@ -1799,7 +1799,9 @@ function alignTick(A, j){
   const total = j.total || 0, done = j.done || 0;
   let txt = j.place_label || j.phase || 'uitlijnen';
   // De hele-aflevering-route levert pas aan het eind cues; dan telt alleen de voortgang in de audio.
-  if(j.global_progress) txt = `${j.place_label ? j.place_label + ' · ' : ''}${j.phase || 'hele aflevering wordt uitgeschreven'}`;
+  // While the audio is being prepared the percentage follows the audio, not the cues.
+  if(j.phase === 'audio voorbereiden') txt = 'audio voorbereiden';
+  else if(j.global_progress) txt = `${j.place_label ? j.place_label + ' · ' : ''}${j.phase || 'hele aflevering wordt uitgeschreven'}`;
   else if(total) txt += ` · ${done} van ${total} cues`;
   if(!j.global_progress && done > 3){
     const el = (performance.now() - A.startedAt) / 1000;

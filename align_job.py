@@ -19,6 +19,7 @@ import logging
 import os
 import statistics
 import subprocess
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,7 +82,8 @@ def _client(place: Place, timeout: httpx.Timeout) -> httpx.Client:
 
 # ------------------------------------------------------------------ audio
 
-def prepare_flac(src: Path, dest: Path) -> str:
+def prepare_flac(src: Path, dest: Path,
+                 on_progress: Optional[Callable[[float], None]] = None) -> str:
     """16 kHz mono FLAC of the first audio track at `dest`; returns its sha256.
 
     With 5.1 the dialogue is almost always in the centre channel, and music and
@@ -91,7 +93,7 @@ def prepare_flac(src: Path, dest: Path) -> str:
     """
     if not dest.is_file():
         probe = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0",
-                                "-show_entries", "stream=channels", "-of", "json", str(src)],
+                                "-show_entries", "stream=channels:format=duration", "-of", "json", str(src)],
                                capture_output=True, text=True, timeout=60)
         if probe.returncode != 0:
             raise RuntimeError(f"ffprobe failed on {src.name}: {probe.stderr.strip()[-200:]}")
@@ -99,15 +101,35 @@ def prepare_flac(src: Path, dest: Path) -> str:
         if not streams:
             raise RuntimeError(f"no audio track in {src.name}")
         channels = int(streams[0].get("channels") or 2)
+        try:
+            duration_s = float((json.loads(probe.stdout).get("format") or {}).get("duration") or 0)
+        except ValueError:
+            duration_s = 0.0
         mix = ["-af", "pan=mono|c0=FC"] if channels >= 6 else ["-ac", "1"]
         dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_name(dest.name + ".part")
-        cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-i", str(src), "-vn", "-sn", "-dn",
+        # -progress pipe:1 gives "out_time_us=..." lines on stdout, so the page can show how far
+        # the audio is (reading a whole episode over SMB takes a minute or more). stderr goes to a
+        # temp file instead of a pipe: two pipes read one after the other can deadlock.
+        cmd = ["ffmpeg", "-y", "-nostdin", "-v", "error", "-nostats", "-progress", "pipe:1",
+               "-i", str(src), "-vn", "-sn", "-dn",
                "-map", "0:a:0", *mix, "-ar", "16000", "-c:a", "flac", "-f", "flac", str(tmp)]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0 or not tmp.is_file():
+        with tempfile.TemporaryFile(mode="w+") as err:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if on_progress and duration_s > 0 and line.startswith("out_time_us="):
+                    try:
+                        done_s = int(line.split("=", 1)[1]) / 1e6
+                    except ValueError:  # ffmpeg writes "N/A" before the first packet
+                        continue
+                    on_progress(max(0.0, min(1.0, done_s / duration_s)))
+            rc = proc.wait()
+            err.seek(0)
+            err_text = err.read()
+        if rc != 0 or not tmp.is_file():
             tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"ffmpeg could not make the alignment audio: {r.stderr.strip()[-300:]}")
+            raise RuntimeError(f"ffmpeg could not make the alignment audio: {err_text.strip()[-300:]}")
         tmp.replace(dest)
     h = hashlib.sha256()
     with dest.open("rb") as f:
@@ -218,7 +240,11 @@ def execute(job: dict, *, src: Path, cues: List[dict], from_ms: int, window_ms: 
     t0 = time.monotonic()
     job.update(phase="audio voorbereiden", total=len(cues), results={}, percent=0, place=None,
                place_label="", reason=None)
-    sha = prepare_flac(src, flac)
+    def audio_progress(frac: float) -> None:
+        job["percent"] = int(99 * frac)
+
+    sha = prepare_flac(src, flac, audio_progress)
+    job["percent"] = 0
     meta = {"job_id": job["id"][:32], "audio_sha256": sha, "from_ms": from_ms, "window_ms": window_ms,
             "jump_search_ms": int(settings.get("jump_search_ms", DEFAULT_JUMP_SEARCH_MS)),
             "cues": [{"i": n, "start": c["start"], "end": c["end"], "text": c["text"][:MAX_TEXT]} for n, c in enumerate(cues)]}
