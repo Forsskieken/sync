@@ -360,7 +360,14 @@ The server checks the ranges and answers `400` for anything else.
 
 ### Live reload
 
-After a save the page can have the player load the subtitle again, without you
+After every save, with or without a player, the page has Jellyfin re-read the item
+and checks that `/Videos/{id}/{source}/Subtitles/{index}/Stream.srt` serves the saved
+cue times (within 50 ms; ffmpeg's extraction from an MKV shifts a cue by a few ms). A replaced file is
+otherwise noticed by Jellyfin only when its file watcher fires, measured at 60 s later, so the
+refresh is repeated every 5 s for up to 75 s. If the old times are still served the page says
+so and leaves the player alone, since reloading it would fetch the old times again.
+
+After a save the page can also have the player load the subtitle again, without you
 stopping anything. What a Jellyfin client does with a command from the server is
 not documented and differs per client, so the server climbs a ladder and checks
 `GET /Sessions` after each step (same item, the new subtitle index, position
@@ -460,6 +467,7 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/audio/progress?key=` | GET | State and percentage of that job |
 | `/api/audio?key=` | GET | The audio stream |
 | `/api/player/seek` | POST | Move the TV player to a position |
+| `/api/item/refresh` | POST | After a save: refresh the item in Jellyfin (found by `item_id` or by `video_path`) and wait until the subtitle URL serves the saved times (`{item_id?, video_path, saved_path, kind, track_hint?, expect: [[start_ms, end_ms], ...]}`) |
 | `/api/player/refresh` | POST | After a save: refresh the item in Jellyfin and make the playing client load the subtitle again (`{session_id, item_id, saved_path, kind: "srt"\|"mkv", track_hint?, method?}`) |
 | `/api/align/where` | GET | Where a job would run now and the server's default method: `{place, label, method}` |
 | `/api/align/start` | POST | `{path, sub_path` *or* `track_id, from_ms, lang, scale?, settings?}` (exactly one of `sub_path`/`track_id`; `scale` 0.8–1.25 stretches the original's times, for the frame-rate button; settings include `jump_search_ms` 0 to 600000, `method` window/global, `refine`) → starts aligning from the original on disk, returns `{job, source}`; cues in the request are ignored (logged). `400` for a non-English subtitle, settings out of range or a path outside the media folders, `409` while another job (a mux too) runs |

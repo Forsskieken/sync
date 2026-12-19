@@ -14,6 +14,9 @@ import player  # noqa: E402
 ITEM, SESSION = "aaaa1111-2222-3333-4444-555566667777", "5e55100000000001"
 SRT_JF = "/mnt/jellyfin/Serie/ep.en.srt"
 SRT = "/mnt/Serie/ep.en.srt"
+OLD_SRT = "1\n00:00:01,000 --> 00:00:03,000\nold\n\n2\n00:00:10,000 --> 00:00:12,000\nold\n"
+NEW_SRT = "1\n00:00:01,500 --> 00:00:03,500\nnew\n\n2\n00:00:10,500 --> 00:00:12,500\nnew\n"
+EXPECT = [(1500, 3500), (10500, 12500)]
 
 
 class FakeJF:
@@ -29,6 +32,7 @@ class FakeJF:
         self.obeys = {"toggle": True, "replay": True, "stop": True, "resume": True}
         self.fail = []                        # status codes to answer once, in order
         self.stopped = False
+        self.stale_for = 0
 
     def now_playing(self):
         return None if self.stopped or not self.playing_item else {"Id": self.playing_item}
@@ -40,10 +44,22 @@ class FakeJF:
         if self.fail:
             return httpx.Response(self.fail.pop(0))
         if request.method == "GET" and path == f"/Items/{ITEM}":
+            # Jellyfin 10.11 answers an API key without a user with 400 here (measured).
+            return httpx.Response(400)
+        if request.method == "GET" and path == "/Items" and q.get("ids") == [ITEM]:
             if self.polls_until_stream > 0:
                 self.polls_until_stream -= 1
-                return httpx.Response(200, json={"MediaStreams": []})
-            return httpx.Response(200, json={"MediaStreams": self.streams})
+                return httpx.Response(200, json={"Items": [{"Id": ITEM, "MediaSources": [{"Id": "ms1", "MediaStreams": []}]}]})
+            return httpx.Response(200, json={"Items": [{"Id": ITEM, "MediaSources": [{"Id": "ms1", "MediaStreams": self.streams}]}]})
+        if request.method == "GET" and path == "/Items" and q.get("recursive"):
+            return httpx.Response(200, json={"Items": [{"Id": ITEM, "Path": SRT_JF.replace("ep.en.srt", "ep.mkv")},
+                                                      {"Id": "x", "Path": "/mnt/jellyfin/Serie/other.mkv"}]})
+        if request.method == "GET" and path.endswith("/Subtitles/3/Stream.srt"):
+            # the stale subtitle is served for the first `stale_for` reads, then the new one
+            if self.stale_for > 0:
+                self.stale_for -= 1
+                return httpx.Response(200, text=OLD_SRT)
+            return httpx.Response(200, text=NEW_SRT)
         if request.method == "GET" and path == "/Sessions":
             return httpx.Response(200, json=[{
                 "Id": SESSION, "Client": self.client, "SupportedCommands": self.commands,
@@ -272,3 +288,65 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ItemRefresh(unittest.IsolatedAsyncioTestCase):
+    """The page's "Jellyfin shows the saved times" step, with no player involved."""
+
+    def setUp(self):
+        player._ids, player._ids_at = {}, 0.0
+
+    async def test_times_served_at_once_is_verified_after_one_refresh(self):
+        f = FakeJF()
+        res = await player.refresh_item(f.jf(), req(), cfg(), EXPECT)
+        self.assertEqual((res["ok"], res["verified"], res["index"]), (True, True, 3))
+        self.assertEqual(len([c for c in f.calls if c[1].endswith("/Refresh")]), 1)
+
+    async def test_stale_subtitle_is_refreshed_again_until_the_new_times_come(self):
+        f = FakeJF()
+        f.stale_for = 7                       # Jellyfin keeps the old file for a while
+        res = await player.refresh_item(f.jf(), req(), cfg(item_retry_s=3), EXPECT)
+        self.assertTrue(res["ok"])
+        self.assertGreater(len([c for c in f.calls if c[1].endswith("/Refresh")]), 1)
+
+    async def test_stale_forever_is_reported_with_the_wait(self):
+        f = FakeJF()
+        f.stale_for = 10_000
+        with self.assertLogs("sync", "WARNING") as cm:
+            res = await player.refresh_item(f.jf(), req(), cfg(item_retry_s=3, item_timeout_s=9), EXPECT)
+        self.assertEqual((res["ok"], res["reason"]), (False, "stale"))
+        self.assertIn("oude tijden", res["message"])
+        self.assertIn("did not serve the saved times", cm.output[0])
+
+    async def test_subtitle_never_listed_is_not_seen(self):
+        f = FakeJF()
+        f.polls_until_stream = 10_000
+        res = await player.refresh_item(f.jf(), req(), cfg(item_retry_s=3, item_timeout_s=6), EXPECT)
+        self.assertEqual((res["ok"], res["reason"]), (False, "not_seen"))
+
+    async def test_a_cue_that_differs_is_not_good_enough(self):
+        f = FakeJF()
+        res = await player.refresh_item(f.jf(), req(), cfg(item_retry_s=2, item_timeout_s=2), [(1500, 3500), (10600, 12500)])
+        self.assertFalse(res["ok"])
+
+    async def test_mkv_extraction_offset_within_tolerance_counts(self):
+        # measured: ffmpeg's extraction moved a cue by 23 ms
+        self.assertTrue(player.serves_times([(1000, 3000)], [(1023, 3023)], 50))
+        self.assertFalse(player.serves_times([(1000, 3000)], [(1100, 3100)], 50))
+        self.assertFalse(player.serves_times([], [(1, 2)], 50))
+
+    async def test_item_found_by_path_and_cached(self):
+        f = FakeJF()
+        c = cfg()
+        self.assertEqual(await player.item_id_for_video(f.jf(), "/mnt/Serie/ep.mkv", c), ITEM)
+        n = len(f.calls)
+        self.assertEqual(await player.item_id_for_video(f.jf(), "/mnt/Serie/ep.mkv", c), ITEM)
+        self.assertEqual(len(f.calls), n)
+        self.assertIsNone(await player.item_id_for_video(f.jf(), "/mnt/Serie/nieuw.mkv", c))
+        self.assertEqual(len(f.calls), n + 1)     # one re-read on a miss, then give up
+
+    async def test_bad_item_id_is_refused(self):
+        f = FakeJF()
+        r = player.Request(SESSION, "../x", SRT, "srt")
+        with self.assertRaises(player.PlayerError):
+            await player.refresh_item(f.jf(), r, cfg(), EXPECT)

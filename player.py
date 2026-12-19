@@ -21,8 +21,10 @@ replay) and goes on down the ladder. The saved file is never touched here.
 """
 
 import asyncio
+import bisect
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Awaitable, Callable, Dict, List, Optional
 
@@ -54,7 +56,8 @@ class Jellyfin:
                  sleep: Callable[[float], Awaitable[None]] = asyncio.sleep):
         self.base_url, self.api_key, self.transport, self.sleep = base_url.rstrip("/"), api_key, transport, sleep
 
-    async def call(self, method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None):
+    async def call(self, method: str, path: str, params: Optional[dict] = None, body: Optional[dict] = None,
+                   text: bool = False):
         """One request; a 5xx or network error is tried twice more after 1 s and 3 s.
         401/403 is not retried: the key lacks the right and waiting does not give it."""
         if not self.api_key:
@@ -80,6 +83,8 @@ class Jellyfin:
                 continue
             if r.status_code >= 400:
                 raise PlayerError("jellyfin", f"Jellyfin gaf HTTP {r.status_code} op {method} {path.split('?')[0]}")
+            if text:
+                return r.text
             if r.content and "json" in r.headers.get("content-type", ""):
                 return r.json()
             return None
@@ -104,6 +109,9 @@ class Config:
     stream_wait_s: float = 15.0     # how long the server gets to see the subtitle
     position_tolerance_ms: int = 10_000
     stop_wait_s: float = 10.0
+    item_timeout_s: float = 75.0    # longer than the 60 s of Jellyfin's file watcher, see refresh_item
+    item_retry_s: float = 5.0       # a new Refresh this often until the times are right
+    time_tol_ms: int = 50
 
 
 def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]) -> Optional[int]:
@@ -131,6 +139,19 @@ def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]
     return None
 
 
+async def _item(jf: Jellyfin, item_id: str) -> dict:
+    """The item with its media sources. GET /Items/{id} answers 400 to an API key without a user
+    (Jellyfin 10.11, measured), so the item is asked for through the list endpoint."""
+    d = await jf.call("GET", "/Items", params={"ids": item_id, "fields": "MediaSources"}) or {}
+    items = d.get("Items") or []
+    return items[0] if items else {}
+
+
+def _streams_of(item: dict) -> List[dict]:
+    sources = item.get("MediaSources") or []
+    return item.get("MediaStreams") or (sources[0].get("MediaStreams") if sources else []) or []
+
+
 async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int]:
     """Refresh the item, then wait (at most stream_wait_s) until its subtitle is listed."""
     await jf.call("POST", f"/Items/{req.item_id}/Refresh",
@@ -138,16 +159,115 @@ async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int
                           "replaceAllMetadata": "false", "replaceAllImages": "false"})
     waited = 0.0
     while True:
-        item = await jf.call("GET", f"/Items/{req.item_id}", params={"fields": "MediaStreams"}) or {}
-        sources = item.get("MediaSources") or []
-        streams = item.get("MediaStreams") or (sources[0].get("MediaStreams") if sources else []) or []
-        idx = find_index(streams, req, cfg.map_path)
+        idx = find_index(_streams_of(await _item(jf, req.item_id)), req, cfg.map_path)
         if idx is not None:
             return idx
         if waited >= cfg.stream_wait_s:
             return None
         await jf.sleep(1)
         waited += 1
+
+
+# ---- the item itself: does Jellyfin serve the new times? (no player needed)
+
+CUE_TIME_RE = re.compile(r"(\d+):(\d\d):(\d\d)[,.](\d{1,3})\s*-->\s*(\d+):(\d\d):(\d\d)[,.](\d{1,3})")
+
+
+def cue_times(srt: str) -> List[tuple]:
+    """(start_ms, end_ms) per cue of an srt text; only the times, since that is what goes stale."""
+    out = []
+    for m in CUE_TIME_RE.finditer(srt):
+        g = m.groups()
+        t = lambda h, mi, s, ms: ((int(h) * 60 + int(mi)) * 60 + int(s)) * 1000 + int(ms.ljust(3, "0"))
+        out.append((t(*g[:4]), t(*g[4:])))
+    return out
+
+
+def serves_times(expect: List[tuple], got: List[tuple], tol_ms: int) -> bool:
+    """Every expected cue is in what Jellyfin serves, within tol_ms on both start and end.
+    Jellyfin may serve extra or merged lines, so the count is not compared; a stale subtitle
+    differs in the cues themselves. tol_ms: ffmpeg's extraction from an mkv moved a cue by 23 ms
+    in a measurement, so an exact match would call a correct subtitle stale."""
+    if not expect:
+        return False
+    pool = sorted(got)
+    for s, e in expect:
+        i = bisect.bisect_left(pool, (s - tol_ms, -1))
+        ok = False
+        while i < len(pool) and pool[i][0] <= s + tol_ms:
+            if abs(pool[i][1] - e) <= tol_ms:
+                ok = True
+                break
+            i += 1
+        if not ok:
+            return False
+    return True
+
+
+async def refresh_item(jf: Jellyfin, req: Request, cfg: Config, expect: List[tuple]) -> dict:
+    """After a save, without any player: make Jellyfin re-read the item and see that
+    /Videos/{id}/{source}/Subtitles/{index}/Stream.srt serves the saved times.
+
+    Why the loop: Jellyfin reads a replaced file only when it is told to or when its file
+    watcher fires, which was measured at 60 s after the change (a Refresh in the first second
+    sometimes missed the new file). So: refresh, look, and refresh again every few seconds until
+    the times are right, for longer than that watcher delay. Returns {"ok": True, "verified": True,
+    "waited_s": n}; or ok False with a reason the page shows as it is."""
+    if not ID_RE.match(req.item_id):
+        raise PlayerError("jellyfin", "ongeldig item-id")
+    waited, attempt, seen_stream, last = 0.0, 0, False, "nog niets gezien"
+    while True:
+        attempt += 1
+        await jf.call("POST", f"/Items/{req.item_id}/Refresh",
+                      params={"metadataRefreshMode": "Default", "imageRefreshMode": "None",
+                              "replaceAllMetadata": "false", "replaceAllImages": "false"})
+        for _ in range(int(cfg.item_retry_s)):
+            await jf.sleep(1)
+            waited += 1
+            item = await _item(jf, req.item_id)
+            idx = find_index(_streams_of(item), req, cfg.map_path)
+            sources = item.get("MediaSources") or []
+            if idx is None or not sources:
+                last = "Jellyfin lijst de ondertitel niet"
+                continue
+            seen_stream = True
+            srt = await jf.call("GET", f"/Videos/{req.item_id}/{sources[0]['Id']}/Subtitles/{idx}/Stream.srt", text=True)
+            if serves_times(expect, cue_times(srt or ""), cfg.time_tol_ms):
+                log.info("item refresh: item=%s serves the saved times after %d s (%d refreshes)",
+                         req.item_id[:8], int(waited), attempt)
+                return {"ok": True, "verified": True, "waited_s": int(waited), "index": idx}
+            last = "Jellyfin geeft nog de oude tijden"
+            if waited >= cfg.item_timeout_s:
+                break
+        if waited >= cfg.item_timeout_s:
+            break
+    log.warning("item refresh: item=%s did not serve the saved times within %d s (%s); the file is saved",
+                req.item_id[:8], int(waited), last)
+    return {"ok": False, "reason": "not_seen" if not seen_stream else "stale", "waited_s": int(waited),
+            "message": f"{last} na {int(waited)} s"}
+
+
+_ids: Dict[str, str] = {}
+_ids_at = 0.0
+
+
+async def item_id_for_video(jf: Jellyfin, video: str, cfg: Config, now: Callable[[], float] = None) -> Optional[str]:
+    """The Jellyfin item whose file is `video` (our path, symlinks resolved), for the case that
+    nobody is playing. Jellyfin's /Items ignores a path filter (measured: it returns everything),
+    so the list of ids per path is read once and kept for ten minutes; a miss re-reads it
+    once, since the file may be new."""
+    global _ids, _ids_at
+    clock = now or time.monotonic
+    for fresh in (False, True):
+        if fresh or not _ids or clock() - _ids_at > 600:
+            d = await jf.call("GET", "/Items", params={
+                "recursive": "true", "includeItemTypes": "Episode,Movie,Video", "fields": "Path",
+                "enableImages": "false", "enableUserData": "false", "enableTotalRecordCount": "false"}) or {}
+            _ids = {cfg.map_path(i["Path"]): i["Id"] for i in d.get("Items") or [] if i.get("Path") and i.get("Id")}
+            _ids_at = clock()
+        if video in _ids:
+            return _ids[video]
+    return None
 
 
 async def _session(jf: Jellyfin, session_id: str) -> Optional[dict]:

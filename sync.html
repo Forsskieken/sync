@@ -371,9 +371,6 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 <section class="panel" id="alignBar">
   <button class="act" id="bAlign" style="width:100%" disabled>Uitlijnen op spraak</button>
   <div class="alignHint" id="alignHint"></div>
-  <!-- De server leest de ondertitel zelf van schijf (blueprint 2026-12-18): wat hier nog niet
-       is opgeslagen gaat niet mee, en een eerder opgeslagen correctie wordt niet opnieuw bewerkt. -->
-  <div class="alignHint" id="alignOrigNote"></div>
   <div class="prog hide" id="alignProg" style="margin-top:8px;padding:0;border-bottom:0">
     <div class="lbl"><span id="alignTxt">uitlijnen</span><b id="alignPct">0%</b></div>
     <div class="bar"><div class="fill" id="alignFill"></div></div>
@@ -1743,20 +1740,6 @@ function alignLang(){
 function alignVideo(){ return S.subOrigin === 'embedded' ? S.mkvPath : S.videoPath; }
 // Welke ondertitel de server van schijf moet lezen: het spoor in de MKV of de losse srt.
 function alignSub(){ return S.subOrigin === 'embedded' ? {track_id: S.trackId} : {sub_path: S.subPath}; }
-// Vóór de start weten we niet welke bron de server kiest (.orig, de srt zelf of het
-// spoor): dan blijft de tekst neutraal. Na de start staat de echte bron in S.align.source.
-function alignOrigNote(){
-  const src = S.align && S.align.source;
-  const name = S.subPath ? S.subPath.split('/').pop() : '';
-  let n;
-  if(src === 'orig') n = S.subOrigin === 'embedded' ? 'het bewaarde origineel van het spoor, naast de video' : `${name}.orig`;
-  else if(src === 'srt') n = `${name}, er is geen .orig`;
-  else if(src === 'mkv') n = 'het spoor in de MKV';
-  else n = S.subOrigin === 'embedded' ? 'het bewaarde origineel naast de video, anders het spoor in de MKV'
-                                      : (name ? `${name}.orig als dat er is, anders ${name}` : 'de ondertitel');
-  $('#alignOrigNote').textContent = `Uitlijnen vertrekt van het origineel op schijf (${n}); niet-opgeslagen wijzigingen gaan niet mee.`;
-}
-
 // Waarom de knop grijs is, in gewone woorden; '' als hij mag.
 function alignBlock(){
   if(S.align && S.align.state === 'running') return 'er loopt al een uitlijning';
@@ -1773,7 +1756,6 @@ function updateAlignButton(){
   $('#bAlign').disabled = !!why;
   $('#bAlign').textContent = busy ? 'Uitlijnen…' : 'Uitlijnen op spraak';
   if(!busy && !S.align) $('#alignHint').textContent = why;
-  alignOrigNote();
 }
 
 async function doAlign(scale){
@@ -1790,8 +1772,7 @@ async function doAlign(scale){
         settings:alignSettings(), ...(typeof scale === 'number' ? {scale} : {})})});
     if(S.align !== A) return;          // intussen van bestand gewisseld
     A.source = d.source;
-    alignOrigNote();
-    A.cancel = pollJob('/api/align/job?id=' + encodeURIComponent(d.job), {
+      A.cancel = pollJob('/api/align/job?id=' + encodeURIComponent(d.job), {
       interval:1000,
       onTick: j => { if(S.align === A) alignTick(A, j); },
       onDone: j => { if(S.align === A) alignFinish(A, j); },
@@ -2006,10 +1987,41 @@ function refreshMessage(r, device){
   return {msg:`Ondertitel ververst${who} (${how}${r.method_used === 'toggle' ? '' : ' ' + hms(r.position_ms)})`, kind:'ok'};
 }
 
+// Eerst het item bij Jellyfin: dat gebeurt na ELKE opslag, ook zonder speler of met "speler bijwerken"
+// uit. Een vervangen bestand zag Jellyfin anders pas na ongeveer 60 s (zie player.refresh_item); de
+// server ververst en controleert via de ondertitel-URL dat de opgeslagen tijden er echt staan.
+async function refreshItem(kind, savedPath, hint){
+  const sess = S.session;
+  const video = kind === 'mkv' ? savedPath : S.videoPath;
+  const expect = S.base.map(c => [Math.round(c.start), Math.round(c.end)]);
+  if(!video || !expect.length){
+    toast('Opgeslagen, maar Jellyfin is niet ververst: geen video bij deze ondertitel', 'err', 6000);
+    return false;
+  }
+  toast('Jellyfin verversen…', '', 80000);
+  try{
+    const r = await api('/api/item/refresh', {method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({item_id: S.mode === 'tv' && sess ? sess.item_id : null, video_path:video,
+        saved_path:savedPath, kind, track_hint: kind === 'mkv' ? (hint || null) : null, expect})});
+    if(!r.ok){
+      toast(`Opgeslagen, maar Jellyfin toont de nieuwe tijden nog niet (${r.message}) \u2014 ververs het item in Jellyfin of speel opnieuw af`, 'err', 12000);
+      return false;
+    }
+    toast(`Jellyfin toont de nieuwe tijden${r.waited_s > 2 ? ` (na ${r.waited_s} s)` : ''}`, 'ok', 3000);
+    return true;
+  }catch(e){
+    toast('Opgeslagen, maar Jellyfin verversen lukte niet: ' + e.message, 'err', 8000);
+    return false;
+  }
+}
+
 async function refreshPlayer(kind, savedPath, hint){
+  const itemOk = await refreshItem(kind, savedPath, hint);
   if(!CFG.refresh) return;
   const sess = S.session;
   if(S.mode !== 'tv' || !sess || !sess.item_id){ return; }
+  // Jellyfin toont de oude tijden nog: de speler nu herladen zou die oude tijden terughalen.
+  if(!itemOk) return;
   toast('Speler bijwerken…', '', 15000);
   try{
     const r = await api('/api/player/refresh', {method:'POST', headers:{'Content-Type':'application/json'},

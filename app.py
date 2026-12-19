@@ -677,6 +677,41 @@ def _resolved_map(jf_path: str) -> str:
         return map_path(jf_path)
 
 
+class ItemRefreshBody(BaseModel):
+    item_id: Optional[str] = None       # known when a session is playing it; else found by video_path
+    video_path: str
+    saved_path: str                     # the saved srt or the mkv
+    kind: Literal["srt", "mkv"]
+    track_hint: Optional[dict] = None
+    expect: List[List[int]]             # [start_ms, end_ms] of every saved cue
+
+
+@app.post("/api/item/refresh")
+async def item_refresh(body: ItemRefreshBody):
+    """Na elke geslaagde save, ook zonder speler: Jellyfin het item laten herlezen en
+    wachten tot de ondertitel-URL de opgeslagen tijden geeft. Jellyfin zag een vervangen
+    bestand anders pas na ongeveer 60 s (zie player.refresh_item)."""
+    if body.item_id is not None and not player.ID_RE.match(body.item_id):
+        raise HTTPException(400, "Ongeldig item-id")
+    if not body.expect or len(body.expect) > _MAX_CUES or any(
+            len(c) != 2 or not (0 <= c[0] <= _MAX_MS and 0 <= c[1] <= _MAX_MS) for c in body.expect):
+        raise HTTPException(400, "Ongeldige cuelijst")
+    saved, video = safe_path(body.saved_path), safe_path(body.video_path)
+    if not saved.is_file() or not video.is_file():
+        raise HTTPException(404, f"Niet gevonden: {body.saved_path if not saved.is_file() else body.video_path}")
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    cfg = player.Config(reload_by_client=PLAYER_RELOAD, map_path=_resolved_map)
+    try:
+        item_id = body.item_id or await player.item_id_for_video(jf, str(video), cfg)
+        if not item_id:
+            log.warning("item refresh: Jellyfin has no item for %s; the file is saved", video.name)
+            return {"ok": False, "reason": "no_item", "message": "Jellyfin kent dit bestand niet (zit het in een bibliotheek?)"}
+        req = player.Request("", item_id, str(saved), body.kind, body.track_hint)
+        return await player.refresh_item(jf, req, cfg, [(c[0], c[1]) for c in body.expect])
+    except player.PlayerError as e:
+        raise HTTPException(502, str(e))
+
+
 @app.post("/api/player/refresh")
 async def player_refresh(body: RefreshBody):
     """Na een geslaagde save: Jellyfin laten zien dat het bestand veranderd is en

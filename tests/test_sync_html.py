@@ -95,6 +95,8 @@ def _handler(session):
                 if self.server.embed:
                     answer["embed"] = self.server.embed
                 self._send(answer)
+            elif p == "/api/item/refresh":
+                self._send(self.server.item_answer)
             elif p == "/api/player/refresh":
                 self._send(self.server.refresh_answer)
             else:
@@ -139,7 +141,7 @@ document.body.appendChild(p)},@@WAIT@@);
 
 @unittest.skipUnless(CHROMIUM, "chromium niet gevonden")
 class SyncHtml(unittest.TestCase):
-    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None):
+    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None, item_answer=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(SESSION))
@@ -147,6 +149,7 @@ class SyncHtml(unittest.TestCase):
         srv.posts = []
         srv.align_job = align_job or ALIGN_JOB
         srv.embed = embed
+        srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
                                                 "position_ms": 2000, "verified": True}
         self.posts = srv.posts
@@ -246,22 +249,24 @@ class SyncHtml(unittest.TestCase):
         self.assertNotIn("cues", start)
         self.assertNotIn("track_id", start)
 
-    def test_melding_dat_uitlijnen_van_het_origineel_op_schijf_vertrekt(self):
-        r = self.run_page("", wait=3000, extra="({note:document.querySelector('#alignOrigNote').textContent,"
-                          "vis:document.querySelector('#alignOrigNote').offsetParent!==null})")
-        self.assertEqual(r["errs"], [])
-        self.assertIn("vertrekt van het origineel op schijf", r["extra"]["note"])
-        # before the start the server's choice is unknown: neutral, and it must not claim a .orig
-        self.assertIn(Path(SRT).name + ".orig als dat er is", r["extra"]["note"])
-        self.assertIn("niet-opgeslagen wijzigingen gaan niet mee", r["extra"]["note"])
-        self.assertTrue(r["extra"]["vis"])
-
-    def test_melding_na_de_start_noemt_de_echte_bron_van_de_server(self):
-        # the mock server answers source "srt": there is no .orig, the note must not say there is
+    def test_geen_uitlegnotitie_onder_de_uitlijnknop(self):
+        # Die tekst is niet nodig: er wordt altijd uitgelijnd op de gekozen ondertitel erboven.
         r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),2200);", wait=4500,
-                          extra="({note:document.querySelector('#alignOrigNote').textContent})")
+                          extra="({n:document.querySelectorAll('#alignOrigNote').length,"
+                                "txt:document.querySelector('#alignBar').textContent})")
         self.assertEqual(r["errs"], [])
-        self.assertIn("er is geen .orig", r["extra"]["note"])
+        self.assertEqual(r["extra"]["n"], 0)
+        self.assertNotIn("origineel op schijf", r["extra"]["txt"])
+
+    def test_knoppen_en_cuelijst_staan_direct_onder_de_framerate_balk(self):
+        # Volgorde in de pagina: framerate, dan Ongedaan/Herstel/Herladen/Opslaan, dan de cuelijst.
+        r = self.run_page("", wait=2500, extra="(()=>{const o=[...document.body.querySelectorAll("
+                          "'#fpsBox,#bUndo,#bReset,#bReload,#bSave,#cueList')].map(e=>e.id);"
+                          "const nxt=document.querySelector('#fpsBox').nextElementSibling;"
+                          "return {o, between:[...document.querySelectorAll('body > *')].map(e=>e.id||e.className||e.tagName)"
+                          ".join('|')}})()")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["o"], ["fpsBox", "bUndo", "bReset", "bReload", "bSave", "cueList"])
 
     def test_ingebed_spoor_wordt_bij_nummer_aan_de_server_genoemd(self):
         r = self.run_page(
@@ -450,11 +455,32 @@ class SyncHtml(unittest.TestCase):
         refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
         self.assertEqual([b["kind"] for b in refresh], ["srt"])
 
-    def test_speler_bijwerken_uit_laat_de_speler_met_rust(self):
+    def test_speler_bijwerken_uit_laat_de_speler_met_rust_maar_jellyfin_wordt_wel_ververst(self):
         self.run_page(
             "setTimeout(()=>{document.querySelector('button[data-d=\"1000\"]').click();"
             "document.querySelector('#bSave').click()},2500);", wait=6000, query="?refresh=0")
         self.assertIn("/api/subtitle/save", [p for p, _ in self.posts])
+        self.assertNotIn("/api/player/refresh", [p for p, _ in self.posts])
+        self.assertIn("/api/item/refresh", [p for p, _ in self.posts])
+
+    def test_opslaan_ververst_eerst_het_item_met_de_opgeslagen_tijden(self):
+        self.run_page(self.SAVE, wait=6000)
+        paths = [p for p, _ in self.posts]
+        self.assertLess(paths.index("/api/item/refresh"), paths.index("/api/player/refresh"))
+        body = [b for p, b in self.posts if p == "/api/item/refresh"][0]
+        self.assertEqual((body["kind"], body["saved_path"], body["video_path"]), ("srt", SRT, VIDEO))
+        # de tijden van wat op schijf staat: de cues na de +1 s-verschuiving
+        self.assertEqual(len(body["expect"]), len(CUES))
+        self.assertEqual(body["expect"][0][0], round(CUES[0]["start"]) + 1000)
+
+    def test_jellyfin_toont_de_oude_tijden_dan_zegt_de_pagina_het_en_blijft_de_speler_met_rust(self):
+        r = self.run_page(self.SAVE, wait=6000,
+                          item_answer={"ok": False, "reason": "stale", "waited_s": 75,
+                                       "message": "Jellyfin geeft nog de oude tijden na 75 s"},
+                          extra="({toast:document.querySelector('#toast').textContent,cls:document.querySelector('#toast').className})")
+        self.assertIn("nog niet", r["extra"]["toast"])
+        self.assertIn("oude tijden", r["extra"]["toast"])
+        self.assertIn("err", r["extra"]["cls"])
         self.assertNotIn("/api/player/refresh", [p for p, _ in self.posts])
 
     def test_gestopt_toont_hervatten_en_niet_gezien_wordt_rood(self):
