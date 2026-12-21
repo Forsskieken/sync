@@ -403,7 +403,7 @@ def _mmss(ms: int) -> str:
 
 def _final_reason(final: dict) -> str:
     err = str(final.get("error", "onbekende fout"))
-    return {"gpu time limit": "GPU-tijdslimiet (8 min) bereikt",
+    return {"gpu time limit": "GPU-tijdslimiet (10 min) bereikt",
             "gpu claim lost": "GPU-claim kwijtgeraakt"}.get(err, err[:200])
 
 

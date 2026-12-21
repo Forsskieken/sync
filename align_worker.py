@@ -71,9 +71,10 @@ SHA_RE = re.compile(r"^[0-9a-f]{64}$")
 JOB_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 HOLDER = "subtitle-sync"            # fixed in ga-gate's holder list
 CACHE_MAX_BYTES = 2 * 1024 ** 3
-# ga-gate ends a claim after 10 minutes whatever we say. Stop at 8 so that we
-# are the ones who end the job, with a clear reason, and not ga-gate.
-GPU_MAX_S = 8 * 60
+# ga-gate ends a claim after 12 minutes whatever we say. Stop at 10 (room for a whole
+# film written out by whisper) so that we are the ones who end the job, with a clear
+# reason, and not ga-gate.
+GPU_MAX_S = 10 * 60
 CPU_MAX_S = 3 * 3600
 RENEW_EVERY_S = 10                  # the lease lasts 30 s: three tries fit in it
 CLAIM_TIMEOUT_S = 60                # ga-gate has to stop ga-llm first, which takes a while

@@ -97,6 +97,16 @@ for _t, _iso1, _b, _name, _names in _TABLE:
         if _t != "und":
             _TAG_ALIAS[_key] = _t
 
+# T-code -> ISO 639-1, for naming a srt that is taken over from a Subs folder.
+_ISO1: Dict[str, str] = {t: i for t, i, _b, _n, _ns in _TABLE if i}
+
+
+def iso1(code: Optional[str]) -> Optional[str]:
+    """Two-letter code for a known language, else None."""
+    t = normalize(code)
+    return _ISO1.get(t) if t else None
+
+
 # Kenmerken in een bestandsnaam. Ze worden vóór de taaltabel opgezocht, zodat
 # een kenmerk nooit als taal kan eindigen. Dat is precies waarom ".hi" hier
 # hearing impaired betekent en geen Hindi: in deze collectie is een

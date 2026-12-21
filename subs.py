@@ -12,7 +12,7 @@ import logging
 import re
 import shutil
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import lang
 
@@ -183,7 +183,58 @@ def write_srt(path: Path, cues: List[dict]) -> Path:
 
 # ---------------------------------------------------------------- srt's zoeken
 
-def find_srts(video: Path) -> List[dict]:
+# Release groups (RARBG and others) put subtitles in a sub folder: "Subs/2_English.srt" for a
+# film, "Subs/<episode stem>/2_English.srt" for a series. Neither the tool nor Jellyfin found
+# those (found 2026-12-21). They are listed as "found in Subs" and only adopted (copied
+# next to the video under a proper name) when saved; the original is never touched.
+# Same list as mkv.VIDEO_EXTENSIONS; mkv imports this module, so it cannot be imported here.
+VIDEO_SUFFIXES = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".webm")
+SUB_DIRS = ("Subs", "Subtitles", "subs", "subtitles")
+_LEADING_NUMBER = re.compile(r"^\d+[_ .-]+")
+
+
+def _sub_dir_srts(video: Path) -> List[Path]:
+    out = []
+    videos_here = [v for v in video.parent.iterdir() if v.is_file() and v.suffix.lower() in VIDEO_SUFFIXES]
+    for name in SUB_DIRS:
+        d = video.parent / name
+        if not d.is_dir() or d.is_symlink():
+            continue
+        per_video = d / video.stem
+        if per_video.is_dir() and not per_video.is_symlink():
+            out += sorted(f for f in per_video.iterdir() if f.suffix.lower() == ".srt" and f.is_file() and not f.is_symlink())
+        elif len(videos_here) == 1:
+            # A flat Subs folder only belongs to a video when it is the only one in the folder.
+            out += sorted(f for f in d.iterdir() if f.suffix.lower() == ".srt" and f.is_file() and not f.is_symlink())
+    return out
+
+
+def adopt_target(srt: Path) -> Optional[Path]:
+    """For a srt inside a Subs folder: the path next to the video it is saved to
+    ("<video stem>.<lang>.srt"), else None. Only a language the name makes clear."""
+    parent = srt.parent
+    base = parent.parent if parent.name in SUB_DIRS else parent.parent.parent if parent.parent.name in SUB_DIRS else None
+    if base is None:
+        return None
+    if parent.name in SUB_DIRS:
+        vids = [v for v in base.iterdir() if v.is_file() and v.suffix.lower() in VIDEO_SUFFIXES]
+        if len(vids) != 1:
+            return None
+        video = vids[0]
+    else:
+        vids = [v for v in base.iterdir() if v.is_file() and v.stem == parent.name and v.suffix.lower() in VIDEO_SUFFIXES]
+        if len(vids) != 1:
+            return None
+        video = vids[0]
+    d = lang.detect_srt(video.stem, f"{video.stem}.{_LEADING_NUMBER.sub('', srt.name)}")
+    code = lang.iso1(d["language"]) if d["match"] else None
+    if not code:
+        return None
+    extra = (".forced" if d["forced"] else "") + (".sdh" if d["hearing_impaired"] else "")
+    return base / f"{video.stem}.{code}{extra}.srt"
+
+
+def find_srts(video: Path, include_sub_dirs: bool = False) -> List[dict]:
     """De losse .srt-bestanden die bij deze video horen, met hun taaloordeel.
 
     Staat hier en niet in app.py omdat convert.py precies dezelfde lijst nodig
@@ -215,4 +266,18 @@ def find_srts(video: Path) -> List[dict]:
             "hearing_impaired": d["hearing_impaired"],
             "tag": d["tag"],
         })
+    if include_sub_dirs:
+        # Only for the page: convert.py must never ingest (and maybe drop) these originals.
+        for f in _sub_dir_srts(video):
+            target = adopt_target(f)
+            if target is None:
+                continue
+            d = lang.detect_srt(video.stem, target.name)
+            out.append({
+                "path": str(f), "name": f"{f.parent.name}/{f.name}", "language": d["language"],
+                "lang_source": d["source"], "lang_origin": "map " + f.parent.name,
+                "display": d["display"], "forced": d["forced"],
+                "hearing_impaired": d["hearing_impaired"], "tag": d["tag"],
+                "adopt_to": str(target),
+            })
     return out

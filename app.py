@@ -10,6 +10,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import re
 import subprocess
 import threading
@@ -27,7 +28,7 @@ import lang
 import mkv
 import player
 from paths import allowed_roots, resolve_in_roots
-from subs import find_srts, parse_srt, read_text, write_srt
+from subs import adopt_target, find_srts, parse_srt, read_text, write_srt
 
 # ---------------------------------------------------------------- logging
 
@@ -225,7 +226,7 @@ async def session():
 
     subs = []
     try:
-        subs = find_srts(safe_path(local))
+        subs = find_srts(safe_path(local), include_sub_dirs=True)
     except HTTPException:
         pass
 
@@ -286,6 +287,16 @@ def subtitle_save(body: SaveBody):
     f = safe_path(body.path)
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {body.path}")
+    adopted = None
+    target = adopt_target(f)
+    if target is not None:
+        # A srt from a Subs folder: saved next to the video under a proper name, so the tool
+        # and Jellyfin find it; the original in Subs stays as it was (it is the backup).
+        target = safe_path(str(target))
+        if target.exists():
+            raise HTTPException(409, f"{target.name} bestaat al naast de video; open die in plaats van {f.parent.name}/{f.name}")
+        shutil.copyfile(f, target)
+        adopted, f = str(f), target
     video = _video_path(body.video_path) if body.video_path else None
     if video is None and body.embed:
         found = _sibling_video(f)
@@ -293,6 +304,8 @@ def subtitle_save(body: SaveBody):
     cues = sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"])
     backup = write_srt(f, cues)
     out = {"saved": str(f), "backup": str(backup), "cues": len(cues)}
+    if adopted:
+        out["adopted_from"] = adopted
     if video is not None:
         out["video"] = str(video)
         out["embed"] = _embed_after_save(video, f)
@@ -334,7 +347,7 @@ def browse(path: str):
         if f.is_dir():
             dirs.append({"name": f.name, "path": str(f)})
         elif f.suffix.lower() in mkv.VIDEO_EXTENSIONS:
-            vids.append({"name": f.name, "path": str(f), "subtitles": find_srts(f)})
+            vids.append({"name": f.name, "path": str(f), "subtitles": find_srts(f, include_sub_dirs=True)})
     return {"path": str(d), "parent": str(d.parent), "dirs": dirs, "videos": vids}
 
 # ---------------------------------------------------------------- mkv

@@ -2323,6 +2323,8 @@ $('#bSave').onclick = async ()=>{
         headers:{'Content-Type':'application/json'},
         body:JSON.stringify({path:S.subPath, video_path: video || null, embed: CFG.embed, cues:S.cues.map(c=>({
           start:Math.round(c.start), end:Math.round(c.end), text:c.text}))})});
+      // A srt from a Subs folder was saved next to the video: edit that copy from now on.
+      if(d.adopted_from) S.subPath = d.saved;
       // Wat op schijf staat is nu de nieuwe basis.
       S.base = S.cues.map(c=>({...c, start:Math.round(c.start), end:Math.round(c.end)}));
       S.ops = []; applyOps();

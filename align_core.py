@@ -262,7 +262,7 @@ def order_indices(cues: List[Cue], from_ms: int) -> List[int]:
 # blueprint measures it.
 JUMP_AFTER = 3
 # Per run and per place. A subtitle that does not belong to the audio at all
-# would otherwise search for ever and eat the 8 minutes the GPU is lent for.
+# would otherwise search for ever and eat the 10 minutes the GPU is lent for.
 MAX_JUMP_SEARCHES = 8
 # On the CPU of the web machine one model call takes about 4.6 s (measured: 207 calls in
 # 960 s for 15 minutes of audio) and one search 10-50 calls, so a search costs 1-4 minutes
