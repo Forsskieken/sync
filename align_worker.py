@@ -55,7 +55,10 @@ import notify
 log = logging.getLogger("subtitle-align")
 
 VERSION = "1"
-MAX_BODY = 100 * 1024 * 1024        # audio of 42 min is ~30 MB as FLAC; 100 MB is generous
+# Audio of 42 min is ~30 MB as FLAC, a film of 2 h over 100 MB (2026-12-21). 320 MB covers
+# MAX_MS (6 h) with room. The body is read into memory (about 3x its size while parsing),
+# which fits the 5 GB memory limit of the CPU unit.
+MAX_BODY = 320 * 1024 * 1024
 MAX_MS = 6 * 3600 * 1000            # nothing we align is longer than 6 hours
 MAX_CUES = 5000
 MAX_TEXT = 500
