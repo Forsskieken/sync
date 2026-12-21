@@ -159,6 +159,18 @@ in the env file. Everything else is read-only, so a mismatch shows up as
 Then open `http://127.0.0.1:8099/`. It listens on the loopback only, so reach it
 over an SSH tunnel: `ssh -L 8099:127.0.0.1:8099 jan@<host>`.
 
+### Behind a reverse proxy (https)
+
+To reach it by name over https, put nginx in front and keep the app on the
+loopback. Start uvicorn with `--proxy-headers --forwarded-allow-ips 127.0.0.1`
+so client addresses in the log are the real ones, not the proxy's. The page
+sends only small JSON (a few MB at most; audio for the GPU worker goes straight
+to the worker, not through the proxy), so a `client_max_body_size` of 8m will do.
+Raise `proxy_read_timeout` well above the 60 s default and turn
+`proxy_buffering` off, because audio is streamed in byte ranges. No websocket
+headers are needed. A wildcard certificate (DNS-01) keeps the host name out of
+public certificate logs.
+
 The user needs read and write access to everything under `ALLOWED_ROOTS`.
 
 ## Embedded subtitles
