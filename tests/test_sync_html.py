@@ -253,6 +253,15 @@ class SyncHtml(unittest.TestCase):
         # HTML-tags horen uit de getoonde tekst.
         self.assertEqual(r["first"], "Eerste")
 
+    def test_verschuiving_staat_rechts_naast_de_tijdcode(self):
+        box = ("(()=>{const q=s=>document.querySelector(s).getBoundingClientRect(),t=q('#tc'),o=q('#offVal');"
+               "return {text:document.querySelector('#offVal').textContent,right:o.left>t.right,"
+               "row:o.top<t.bottom&&o.bottom>t.top,list:q('#subSel').right<=q('#subBar').right}})()")
+        r = self.run_page(extra=box)
+        self.assertEqual((r["errs"], r["extra"]["text"]), ([], ""))         # nothing shifted: nothing there
+        r = self.run_page("setTimeout(()=>document.querySelector('button[data-d=\"-100\"]').click(),2500);", extra=box)
+        self.assertEqual(r["extra"], {"text": "\u22120,100", "right": True, "row": True, "list": True})
+
     def test_ingebed_spoor_kiezen_toont_cues(self):
         # Na 2 s zijn srt en sporenlijst binnen; dan kiest de gebruiker het
         # ingebedde spoor.
