@@ -347,22 +347,47 @@ def _records(video: Path) -> dict:
     return got if isinstance(got, dict) else {}
 
 
+def _note(video: Path, name: str, value) -> None:
+    """Sets one note of this video; None removes it. Raises OSError."""
+    with _records_lock:
+        data = _records(video)
+        if value is None:
+            if name not in data:
+                return
+            del data[name]
+        else:
+            data[name] = value
+        path = _records_path(video)
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        tmp = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
+        tmp.write_text(json.dumps(data), encoding="utf-8")
+        os.replace(tmp, path)
+
+
 def note_release(video: Path, name: str) -> None:
     """`name` (a file next to the video, or "added:<key>") belongs to the video as it is now.
     Never fails: without a note nothing is claimed about that file."""
+    # When the release cannot be told the old note goes too: the file was just written, so a
+    # note from before would call it stale and the queue would refuse good work.
     identity = release_id(video)
-    if identity is None:
-        return
     try:
-        with _records_lock:
-            path = _records_path(video)
-            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            data = {**_records(video), name: identity}
-            tmp = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
-            tmp.write_text(json.dumps(data), encoding="utf-8")
-            os.replace(tmp, path)
+        _note(video, name, identity)
     except OSError as e:
         log.error("cannot note which release %s belongs to (%s)", name, e)
+
+
+def note_unsure(video: Path, name: str, unsure: bool) -> None:
+    """Whether the SYNC file `name` was made from a copy that is not certainly the original.
+    Noted when it is made: what lies next to the video later does not tell. Never fails."""
+    try:
+        _note(video, "unsure:" + name, unsure)
+    except OSError as e:
+        log.error("cannot note what %s was made from (%s)", name, e)
+
+
+def unsure_note(video: Path, name: str) -> Optional[bool]:
+    """None when it was never noted."""
+    return _records(video).get("unsure:" + name)
 
 
 def release_state(video: Path, name: str) -> str:

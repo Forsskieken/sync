@@ -171,7 +171,12 @@ carried `sync`: a track that it replaced looks like an untouched original,
 although its times are yours. Give it an own name, then the kept
 `.mkvtrack.orig` next to it counts as the original again. As the service
 account, with the path of that video and the name the track has now (`Engels`
-and `eng` here):
+and `eng` here).
+
+Do it while the service is stopped, before the first Save of that episode, and
+while nobody is playing the video. `mkvpropedit` writes straight into the MKV,
+past the service's check for playback. And whoever saves first gets the old,
+already shifted track kept as the "original".
 
 ```bash
 f='/path/to/Show S02E01.mkv'
@@ -596,8 +601,8 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/browse?path=` | GET | Directories, videos and subtitles under a path |
 | `/api/video/info` | GET | Audio codec and stream details of a video |
 | `/api/subtitle?path=` | GET | The cues as `{start, end, text}` in ms |
-| `/api/sync/begin` | POST | `{video_path, source: {srt_path} or {track_id}, language?}` → makes `SYNC` if it is not there yet: `{sync, created, key, from, synced_name}`. `422 {"code": "language_unknown"}`, `409` when the track is not extracted yet |
-| `/api/sync/save` | POST | `{video_path, source, language?, cues, embed, confirm?}` → writes `SYNCED`: `{saved, sync, role, key, synced_name, embed}`, with `embed` = `{pending, state, device, replaces}`, `{skipped: "not_mkv"\|"off"\|"two_tracks"}` or `{error}`. `409 {"code": "ass_confirm"}` without `confirm: "ass_loss"` when ASS/SSA styling would be lost; nothing is written then |
+| `/api/sync/begin` | POST | `{video_path, source: {srt_path} or {track_id}, language?}` → makes `SYNC` if it is not there yet: `{sync, created, key, from, synced_name, unsure}`, with `unsure` true when `SYNC` was made from a copy that is not certainly the original. `422 {"code": "language_unknown"}`, `409` when the track is not extracted yet |
+| `/api/sync/save` | POST | `{video_path, source, language?, cues, embed, confirm?, stale_ok?}` → writes `SYNCED`: `{saved, sync, role, key, synced_name, embed}`, with `embed` = `{pending, state, device, replaces}`, `{skipped: "not_mkv"\|"off"\|"two_tracks"}` or `{error}`. `409 {"code": "ass_confirm"}` without `confirm: "ass_loss"` when ASS/SSA styling would be lost. `409 {"code": "stale_confirm"}` without `stale_ok: true` when the opened subtitle file belongs to an earlier version of the video. Nothing is written in either case |
 | `/api/pending` | GET | The embedding queue: open items and those of the last day |
 | `/api/pending/cancel` | POST | `{id}` → cancels an item that is waiting |
 | `/api/subtitle/save` | POST | `410 Gone`: an old page; reload it |

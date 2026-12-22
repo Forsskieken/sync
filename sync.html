@@ -1427,7 +1427,10 @@ async function doSave(confirmAss){
   try{
     const d = await api('/api/sync/save', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify(body)});
-    if(entry) dropSent(entry, sentOps, done, d, sent);
+    const stillOpen = token === S._fileToken && selected === S._selToken;
+    if(entry) dropSent(entry, sentOps, done, d, sent, stillOpen ? openingId() : '');
+    // Confirmed for this one save only: the video may be replaced again later.
+    if(stillOpen) S.staleOk = false;
     loadQueue();
     // When the answer arrives the queue has not looked yet whether something plays: without this
     // second request the strip says "waiting for the MKV" for up to 30 s instead of which device.
@@ -1465,8 +1468,10 @@ async function doSave(confirmAss){
     }
   }catch(e){
     if(e.detail && e.detail.code === 'stale_confirm'){
-      // the list did not say so yet
-      askStale();
+      // The list did not say so yet. Not for a file that was left meanwhile: the next tap
+      // would then confirm for another file.
+      if(token === S._fileToken && selected === S._selToken) askStale();
+      else toast(`Niet opgeslagen: het vorige bestand ${STALE_TXT}`, 'err', 8000);
     } else if(e.detail && e.detail.code === 'ass_confirm'){
       // The page did not know (track list not in yet): the sequence starts here.
       S.assForced = true; armAss(1);
@@ -1605,14 +1610,15 @@ function dropUnsaved(entry){
   writeUnsaved(S.unsaved.filter(u => !sameOpened(u, entry)));
 }
 // Only what was sent is saved. Steps made after it, for a file that was left meanwhile, stay
-// as unsaved work on top of the SYNCED that was just written.
-function dropSent(entry, sentOps, done, d, sent){
+// as unsaved work on top of the SYNCED that was just written. load is the current opening when
+// the file is still open (else ''), so that these steps do not count as work of an earlier visit.
+function dropSent(entry, sentOps, done, d, sent, load){
   const old = unsavedFor(entry);
   if(!old || JSON.stringify(old.ops.slice(0, done)) !== sentOps) return;   // other work: keep
   dropUnsaved(entry);
   if(old.ops.length === done) return;
   writeUnsaved([...S.unsaved, {...old, opened:{kind:'srt', path:d.saved}, ops:old.ops.slice(done),
-    fingerprint:[sent.length, sent[0].start, sent[sent.length-1].start].join(':'), offset:'', load:''}]);
+    fingerprint:[sent.length, sent[0].start, sent[sent.length-1].start].join(':'), offset:'', load}]);
 }
 function rememberUnsaved(){
   const entry = openedEntry();
@@ -2675,10 +2681,10 @@ $('#browsePath').onkeydown = e => { if(e.key==='Enter') browse(e.target.value); 
 
 $('#bSave').onclick = async ()=>{
   if(S.saving || $('#bSave').disabled) return;
-  if(staleOpen() && !S.staleOk){
-    if(!S.staleStage){ askStale(); return; }
-    S.staleOk = true; S.staleStage = 0;
-  }
+  // staleStage first: after a refusal only the server knows that the file is old, the list
+  // on the page does not.
+  if(S.staleStage){ S.staleOk = true; S.staleStage = 0; }
+  else if(staleOpen() && !S.staleOk){ askStale(); return; }
   const ass = needsAss();
   if(ass && S.assStage < 2){ armAss(S.assStage + 1); return; }
   // Counter back at once: a slow double tap starts no second save (S.saving).

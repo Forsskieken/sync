@@ -134,6 +134,13 @@ def _handler(session):
             elif p == "/api/sync/begin":
                 self._send({"sync": SYNC, "created": True, "key": "eng|0|0", "synced_name": Path(SYNCED).name})
             elif p == "/api/sync/save":
+                if self.server.stale_refusals and not self.server.posts[-1][1].get("stale_ok"):
+                    self.server.stale_refusals -= 1
+                    b = json.dumps({"detail": {"code": "stale_confirm"}}).encode()
+                    self.send_response(409)
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
                 if self.server.ass_refusals and not self.server.posts[-1][1].get("confirm"):
                     self.server.ass_refusals -= 1
                     b = json.dumps({"detail": {"code": "ass_confirm", "track": 2}}).encode()
@@ -207,7 +214,7 @@ class SyncHtml(unittest.TestCase):
             raise RuntimeError("SYNC_REQUIRE_BROWSER=1 and no chromium found: sync.html cannot be tested")
 
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None, item_answer=None,
-                 subs=None, tracks=None, pending=None, ass_refusals=0, idle=None):
+                 subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(SESSION))
@@ -216,6 +223,7 @@ class SyncHtml(unittest.TestCase):
         srv.align_job = align_job or ALIGN_JOB
         srv.embed = embed
         srv.saved, srv.subs, srv.tracks, srv.ass_refusals = False, subs, tracks or TRACKS, ass_refusals
+        srv.stale_refusals = stale_refusals
         srv.pending = list(pending or [[]])
         srv.idle = idle
         srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
@@ -894,6 +902,51 @@ class SyncHtml(unittest.TestCase):
             wait=7000, subs=subs, extra="__b")
         self.assertIn("vorige versie", r["extra"])
         self.assertEqual([b.get("stale_ok") for b in self.bodies("/api/sync/save")], [True])
+
+    # ---- the server knows the file is old, the list does not say so (yet)
+    BUTTON = "window.__t.push(document.querySelector('#bSave').textContent);"
+
+    def test_a_refusal_for_an_old_file_is_confirmed_by_the_next_tap(self):
+        tap = "document.querySelector('#bSave').click();"
+        r = self.run_page(
+            "window.__t=[];setTimeout(()=>{%s%s},2500);setTimeout(()=>{%s%s},3500);"
+            "setTimeout(()=>{%s%s},4500);" % (self.NUDGE, tap, self.BUTTON, tap, self.NUDGE, tap),
+            wait=7000, stale_refusals=1, extra="__t")
+        self.assertEqual(r["errs"], [])
+        self.assertIn("vorige versie", r["extra"][0])
+        # refused, confirmed, and the confirmation is not carried into the save after that
+        self.assertEqual([b.get("stale_ok") for b in self.bodies("/api/sync/save")], [None, True, None])
+
+    def test_the_confirmation_does_not_follow_to_another_file(self):
+        tap = "document.querySelector('#bSave').click();"
+        r = self.run_page(
+            "setTimeout(()=>{%s%s},2500);setTimeout(()=>%s,3500);setTimeout(()=>{%s%s},4500);"
+            % (self.NUDGE, tap, self.PICK % json.dumps(SYNC), self.NUDGE, tap),
+            wait=7000, stale_refusals=1, subs=[entry(SRT, "original"), entry(SYNC, "sync")])
+        self.assertEqual(r["errs"], [])
+        self.assertEqual([b.get("stale_ok") for b in self.bodies("/api/sync/save")], [None, None])
+
+    def test_a_refusal_that_arrives_after_leaving_the_file_asks_nothing_of_the_next(self):
+        tap = "document.querySelector('#bSave').click();"
+        r = self.run_page(
+            "window.__t=[];setTimeout(()=>{%s%s%s},2500);setTimeout(()=>{%s%s},4500);"
+            % (self.NUDGE, tap, self.PICK % json.dumps(SYNC), self.NUDGE, self.BUTTON + tap),
+            wait=7000, stale_refusals=1, subs=[entry(SRT, "original"), entry(SYNC, "sync")], extra="__t")
+        self.assertEqual(r["errs"], [])
+        self.assertNotIn("vorige versie", r["extra"][0])
+        self.assertEqual([b.get("stale_ok") for b in self.bodies("/api/sync/save")], [None, None])
+
+    def test_a_step_during_saving_is_not_work_of_an_earlier_visit(self):
+        # Save, and 0,1 s more before the answer is in; the same file stays open.
+        r = self.run_page(
+            "window.__said=[];const real=toast;toast=(m,...a)=>{__said.push(m);real(m,...a)};"
+            "setTimeout(()=>{%sdocument.querySelector('#bSave').click();"
+            "document.querySelector('button[data-d=\\\"100\\\"]').click()},2500);" % self.NUDGE,
+            wait=7000, extra="({said:__said,kept:%s.map(u=>[u.opened.path,u.ops.length]),ops:S.ops.length})" % self.STORED)
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual([m for m in x["said"] if "is vervangen" in m], [])
+        self.assertEqual((x["kept"], x["ops"]), ([[SYNCED, 1]], 1))
 
 
 if __name__ == "__main__":

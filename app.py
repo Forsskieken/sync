@@ -352,6 +352,15 @@ def _key_from_str(key: str) -> "syncfiles.Key":
     return syncfiles.Key(code, forced == "1", sdh == "1")
 
 
+def _sync_unsure(video: Path, name: str, key: "syncfiles.Key") -> bool:
+    noted = syncfiles.unsure_note(video, name)
+    if noted is None:
+        # A SYNC from before this was noted: an unsure copy next to the video may be its source,
+        # so rather warn once too often.
+        return mkv.is_unsure_copy(mkv.orig_path(video, key.lang3, key.forced, key.sdh))
+    return noted
+
+
 def _with_sync_info(video: Path, items: List[dict]) -> List[dict]:
     for item in items:
         if not item["key"]:
@@ -361,7 +370,7 @@ def _with_sync_info(video: Path, items: List[dict]) -> List[dict]:
         if item["role"] in (syncfiles.SYNC, syncfiles.SYNCED):
             item["stale"] = syncfiles.release_state(video, item["name"]) == "stale"
         if item["role"] == syncfiles.SYNC:
-            item["unsure"] = mkv.is_unsure_copy(mkv.orig_path(video, key.lang3, key.forced, key.sdh))
+            item["unsure"] = _sync_unsure(video, item["name"], key)
         if item["role"] == syncfiles.SYNCED:
             item["embed_status"], item["embed_error"] = _embed_status(video, item["key"], Path(item["path"]))
     return items
@@ -684,6 +693,8 @@ def _begin(opened: Opened) -> dict:
         out["from"] = origin
         if out["created"]:
             syncfiles.note_release(opened.video, sync.name)
+            # "embedded track N" is no file and so never an unsure copy
+            syncfiles.note_unsure(opened.video, sync.name, mkv.is_unsure_copy(opened.video.with_name(origin)))
             log.info("begin: %s created from %s (%d cues)", sync.name, origin, len(cues))
     return out
 
@@ -692,8 +703,7 @@ def _begin(opened: Opened) -> dict:
 def sync_begin(body: SyncBeginBody):
     opened = _opened(body)
     out = _begin(opened)
-    key = opened.key
-    out["unsure"] = mkv.is_unsure_copy(mkv.orig_path(opened.video, key.lang3, key.forced, key.sdh))
+    out["unsure"] = _sync_unsure(opened.video, Path(out["sync"]).name, opened.key)
     return {**out, "synced_name": _synced_name(opened.video, opened.key)}
 
 

@@ -91,6 +91,42 @@ class OwnName(Base):
         self.assertTrue(track["unsure"])
 
 
+class UnsureSync(Base):
+    """"Not certain" says what SYNC was made from, not what else lies next to the video."""
+
+    def setUp(self):
+        super().setUp()
+        self.make_video(("eng", "English sync", CUES))
+        self.replace(moved(700))
+        self.assertEqual(self.originals(), ["ep.eng.unsure.mkvtrack.orig"])
+        self.sync = self.media / "ep.SYNC.en.srt"
+
+    def said(self):
+        return self.listed()[self.sync.name]["unsure"]
+
+    def test_sync_from_the_unsure_copy_stays_marked(self):
+        tid = next(t["id"] for t in mkv.identify(self.video)["tracks"] if t["type"] == "subtitles")
+        r = self.begin({"track_id": tid})
+        self.assertEqual((r.status_code, r.json()["from"], r.json()["unsure"]),
+                         (200, "ep.eng.unsure.mkvtrack.orig", True), r.text)
+        # a plain kept original that turns up later changes nothing about what SYNC came from
+        write_srt_file(self.media / "ep.eng.mkvtrack.orig")
+        self.assertTrue(self.said())
+        self.assertTrue(self.begin({"track_id": tid}).json()["unsure"])
+
+    def test_sync_from_a_loose_original_is_not_marked(self):
+        loose = write_srt_file(self.media / "ep.en.srt")
+        r = self.begin({"srt_path": str(loose)})
+        self.assertEqual((r.status_code, r.json()["from"], r.json()["unsure"]), (200, "ep.en.srt", False), r.text)
+        self.assertFalse(self.said())
+
+    def test_a_sync_from_before_the_note_is_judged_as_before(self):
+        write_srt_file(self.sync)
+        self.assertTrue(self.said())
+        r = self.begin({"srt_path": str(self.sync)})
+        self.assertEqual((r.status_code, r.json()["created"], r.json()["unsure"]), (200, False, True), r.text)
+
+
 class Releases(Base):
     def saved(self):
         self.make_video(("eng", "English", CUES))
@@ -138,6 +174,15 @@ class Releases(Base):
         r = self.save(source, moved(800), embed=False, stale_ok=True)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertFalse(self.listed()["ep.SYNCED.en.srt"]["stale"])
+
+    def test_a_release_that_cannot_be_told_withdraws_the_old_note(self):
+        self.saved()
+        self.new_release()
+        # SYNCED is written for the new release, but its identity cannot be told at that moment
+        with mock.patch.object(syncfiles, "release_id", lambda video: None):
+            syncfiles.note_release(self.video, "ep.SYNCED.en.srt")
+        self.assertEqual(syncfiles.release_state(self.video, "ep.SYNCED.en.srt"), "unknown")
+        self.assertEqual(syncfiles.release_state(self.video, "ep.SYNC.en.srt"), "stale")   # the others stay
 
     def test_in_the_mkv_is_only_said_when_it_is_noted(self):
         self.make_video(("eng", "English", CUES))
