@@ -18,11 +18,11 @@ buttons go down to a tenth of a second.
   locally and scrub through it.
 - **Nudge.** ±1 s, ±½ s, ±0.1 s, from the current cue onward or over the whole
   file. Arrow keys work: ←/→ 0.1 s, ↑/↓ 1 s.
-- **Undo**, then **Save** — the result goes to its own file, `X.SYNCED.<lang>.srt`; the
+- **Save** — the result goes to its own file, `X.SYNCED.<lang>.srt`; the
   original is never written. See *SYNC and SYNCED* below.
 - **The player picks up the saved subtitle by itself** (*Speler bijwerken*): the
   server is told the file changed and the player that is playing it is made to
-  load it again. See *Live reload* below. The **Herladen** button does the same
+  load it again. See *Live reload* below. The **TV Sync** button does the same
   on demand.
 - **Framerate conversion.** A 25 fps subtitle against a 23.976 fps film drifts
   further apart the longer it runs; converting rescales the whole file at once.
@@ -331,7 +331,7 @@ that language exist, in which case the page says so).
 
 ## Aligning on the speech
 
-**Aligning on the speech** (*Uitlijnen op spraak*) finds, per cue, when the words
+**Aligning on the speech** (*Spraak sync*) finds, per cue, when the words
 are actually said and moves the cue there: it starts a little before the first
 word (150 ms), ends a little after the last (400 ms), stays up long enough to read
 (17 characters a second, at least 1 s, at most 7 s unless the speech is longer)
@@ -349,7 +349,7 @@ minutes does an unsure cue stay where it is.
 
 You decide at every step. The result is a before/after list (old time, new time,
 shift, status; tap a row to hear that stretch). **Overnemen** puts the new times
-in the page as one step that **Ongedaan** reverses; nothing is written until you
+in the page as one step (**Herstel** takes back everything not yet saved); nothing is written until you
 press **Opslaan**, which saves like always. English only, and it works on the
 episode that is open, never on a folder. The subtitle may be off by up to 25 s
 (the search window, adjustable); a larger offset is nudged by hand first.

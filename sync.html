@@ -230,7 +230,8 @@ button.tile:active{background:#2A2A3C;border-color:var(--cyan)}
 button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 
 /* ---- uitlijnen ---- */
-.alignHint{font:400 12px/1.4 var(--sans);color:var(--dim);margin-top:6px}
+.alignHint{font:400 11px/1.4 var(--sans);color:var(--dim);text-align:center;margin-bottom:8px}
+.alignHint:empty{display:none}
 .alignSum{font:600 13px/1.4 var(--sans);color:var(--cyan);margin:10px 0 8px}
 .alignJump{font:600 12px/1.4 var(--sans);color:var(--yellow);margin:0 0 6px}
 .alignFps{display:flex;align-items:center;gap:10px;flex-wrap:wrap;border:1px solid var(--cyan);border-radius:8px;padding:8px 10px;margin:0 0 8px;
@@ -282,7 +283,7 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
      Hub is tikken het enige dat er is. Bewaard in localStorage; een URL-parameter
      (?lead=150&tail=400) gaat vóór de bewaarde waarde. -->
 <section class="panel hide" id="menuBar">
-  <div class="eyebrow" style="margin-bottom:4px">Uitlijnen op spraak</div>
+  <div class="eyebrow" style="margin-bottom:4px">Spraak sync</div>
   <div id="menuRows"></div>
   <div class="eyebrow" style="margin:12px 0 4px">Na opslaan</div>
   <div id="menuRows2"></div>
@@ -353,9 +354,17 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   </div>
 </section>
 
-<!-- MKV: taal van het ingebouwde spoor, alleen zichtbaar bij een ingebed
-     spoor. Los van #subBar omdat de taalkeuze bij de OPSLAG-handeling hoort,
-     niet bij de keuzelijst - blueprint §3b, "De voorkant". -->
+<!-- The four main buttons. Taking back a single step is left to Ctrl+Z on a keyboard; on the
+     phone a wrong tap is put right with the opposite one, or everything with Herstel. -->
+<div class="grid four" style="margin-bottom:10px">
+  <button class="act" id="bAlign" disabled>Spraak sync</button>
+  <button class="act" id="bReset" disabled>Herstel</button>
+  <button class="act" id="bReload">TV Sync</button>
+  <button class="act primary" id="bSave" disabled>Opslaan</button>
+</div>
+
+<!-- Language, only when the subtitle that is open has none: Save needs it for the file name
+     and Spraak sync to know that it is English. -->
 <section class="panel hide" id="mkvBar">
   <div class="eyebrow" style="margin-bottom:8px">Taal</div>
   <div class="langLine" id="langLine">Taal: Onbekend</div>
@@ -365,26 +374,16 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   </div>
 </section>
 
-<!-- klok + cue -->
-<section class="panel">
-  <div class="clock">
-    <span class="tc" id="tc">00:00:00<span class="frac">,000</span></span>
-    <span class="off" id="offVal" aria-label="Verschuiving"></span>
-  </div>
-  <div class="tele" id="tele"><p class="gap">geen tekst</p></div>
-</section>
-
 <!-- Uitlijnen op de spraak: een Engelse ondertitel met één tik op de gesproken woorden
      leggen. Rekent op de GPU-machine of, als die er niet is, op deze machine; de pagina zegt
      waar en waarom. Er wordt niets geschreven vóór Overnemen én Opslaan. -->
-<section class="panel" id="alignBar">
-  <button class="act" id="bAlign" style="width:100%" disabled>Uitlijnen op spraak</button>
+<section id="alignBar">
   <div class="alignHint" id="alignHint"></div>
-  <div class="prog hide" id="alignProg" style="margin-top:8px;padding:0;border-bottom:0">
+  <div class="prog hide" id="alignProg" style="margin-bottom:10px;padding:0;border-bottom:0">
     <div class="lbl"><span id="alignTxt">uitlijnen</span><b id="alignPct">0%</b></div>
     <div class="bar"><div class="fill" id="alignFill"></div></div>
   </div>
-  <div class="hide" id="alignRes">
+  <div class="panel hide" id="alignRes">
     <div class="alignSum" id="alignSum"></div>
     <div id="alignJumps"></div>
     <div class="alignFps hide" id="alignFps">
@@ -398,6 +397,15 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
     </div>
     <div class="alignRows" id="alignRows"></div>
   </div>
+</section>
+
+<!-- klok + cue -->
+<section class="panel">
+  <div class="clock">
+    <span class="tc" id="tc">00:00:00<span class="frac">,000</span></span>
+    <span class="off" id="offVal" aria-label="Verschuiving"></span>
+  </div>
+  <div class="tele" id="tele"><p class="gap">geen tekst</p></div>
 </section>
 
 <div class="scope">
@@ -433,12 +441,6 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   <button class="act" id="bUnsavedDrop">Weggooien</button>
 </div>
 
-<div class="grid four" style="margin-bottom:10px">
-  <button class="act" id="bUndo" disabled>Ongedaan</button>
-  <button class="act" id="bReset" disabled>Herstel</button>
-  <button class="act" id="bReload">Herladen</button>
-  <button class="act primary" id="bSave" disabled>Opslaan</button>
-</div>
 <div class="saveLine hide" id="saveLine"></div>
 <div id="queue"></div>
 
@@ -619,13 +621,13 @@ function applyOps(){
         S.cues[i].start *= op.factor; S.cues[i].end *= op.factor;
       }
     } else if(op.type === 'align'){
-      // Uitlijnen op de spraak: nieuwe begin- en eindtijd per cue, één stap voor Ongedaan.
+      // Uitlijnen op de spraak: nieuwe begin- en eindtijd per cue, één stap in S.ops.
       for(const ch of op.changes){
         S.cues[ch.i].start = ch.start; S.cues[ch.i].end = ch.end;
       }
     } else if(op.type === 'replace'){
       // Uitlijnen vertrekt van het origineel op schijf, niet van wat hier getoond werd: Overnemen
-      // vervangt de hele lijst door dat origineel met de nieuwe tijden. Eén stap voor Ongedaan.
+      // vervangt de hele lijst door dat origineel met de nieuwe tijden. Eén stap in S.ops.
       S.cues = op.cues.map(c => ({...c}));
     }
   }
@@ -770,7 +772,6 @@ function render(){
   const off = ai >= 0 ? totalOffsetAt(ai) : 0;
   $('#offVal').textContent = off ? signed(off) : '';
 
-  $('#bUndo').disabled = !S.ops.length;
   $('#bReset').disabled = !S.ops.length;
   updateSaveButton();
   updateUnsavedBar();
@@ -1234,7 +1235,11 @@ function langLineText(){
   const origin = S.subLangChoice ? 'gewijzigd' : 'van het bestaande spoor';
   return `Taal: ${display} · ${origin}`;
 }
-const needsTiles = () => S.subOrigin === 'embedded' || (S.subOrigin === 'file' && !!S.subPath && !!S.subMeta && !S.subMeta.key);
+// Not when the label is known. Stays after a choice, so that a wrong tap can be corrected.
+const needsTiles = () => {
+  const meta = S.subOrigin === 'embedded' ? S.trackInfo : S.subPath ? S.subMeta : null;
+  return !!meta && !meta.key;
+};
 
 // "Onbekend" gives no file name, so it is no choice for Save (the convert button keeps it).
 const named = t => t.code !== 'und';
@@ -2085,7 +2090,7 @@ $('#bMenuDefault').onclick = () => {
 // ---------------------------------------------------------------- uitlijnen op spraak
 // De taak draait op de server (GPU-machine of lokaal); hier alleen starten,
 // volgen, voor/na tonen en op verzoek overnemen. Overnemen is één stap in S.ops,
-// dus met Ongedaan in één keer terug; opslaan blijft de bestaande knop.
+// dus met Ctrl+Z in één keer terug; opslaan blijft de bestaande knop.
 const STATE_TXT = {verschoven:'verschoven', ingekort:'ingekort · spraak overlapt', conflict:'conflict · spraak in een ongewijzigde cue',
   geschat:'verschoven · geschat naar de buurcues', niet_gesproken:'ongewijzigd · niet gesproken', onzeker:'ongewijzigd · te onzeker',
   wacht:'nog niet berekend'};
@@ -2114,7 +2119,7 @@ function updateAlignButton(){
   const why = alignBlock();
   const busy = S.align && S.align.state === 'running';
   $('#bAlign').disabled = !!why;
-  $('#bAlign').textContent = busy ? 'Uitlijnen…' : 'Uitlijnen op spraak';
+  $('#bAlign').textContent = busy ? 'Bezig…' : 'Spraak sync';
   if(!busy && !S.align) $('#alignHint').textContent = why;
 }
 
@@ -2308,7 +2313,7 @@ function takeAlign(){
   if(!A || !A.rows || !A.cues.length) return;
   // De rijen horen bij de cues van schijf (A.cues), niet bij wat hier nu staat: Overnemen
   // vervangt de lijst door die cues met de nieuwe tijden. Wat hier niet opgeslagen was,
-  // is daarmee weg; Ongedaan brengt het terug.
+  // is daarmee weg; Herstel of Ctrl+Z brengt het terug.
   const changes = A.rows.filter(takeable);
   if(!changes.length) return;
   const cues = A.cues.map(c => ({...c}));
@@ -2679,7 +2684,6 @@ $('#bFps').onclick = ()=> scale(fpsFactor());
 document.querySelectorAll('button.nudge').forEach(b=>{
   b.onclick = ()=> shift(parseInt(b.dataset.d,10));
 });
-$('#bUndo').onclick = undo;
 $('#bReset').onclick = reset;
 $('#subSel').onchange = e => loadSub(e.target.value);
 $('#browseGo').onclick = ()=> browse($('#browsePath').value);

@@ -308,7 +308,7 @@ class SyncHtml(unittest.TestCase):
             "window.__lab=document.querySelector('#alignTxt').textContent;"
             "window.__rows=document.querySelectorAll('#alignRows .arow').length;"
             "document.querySelector('#bTake').click();window.__after=JSON.stringify(S.cues);"
-            "window.__ops=S.ops.length;document.querySelector('#bUndo').click();},5200);",
+            "window.__ops=S.ops.length;undo();},5200);",
             wait=8000,
             extra="({before:__before,after:__after,restored:JSON.stringify(S.cues),sum:__sum,lab:__lab,"
                   "rows:__rows,ops:__ops,dirty:S.dirty,res:document.querySelector('#alignRes').className})")
@@ -344,15 +344,15 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["extra"]["n"], 0)
         self.assertNotIn("origineel op schijf", r["extra"]["txt"])
 
-    def test_knoppen_en_cuelijst_staan_direct_onder_de_framerate_balk(self):
-        # Volgorde in de pagina: framerate, dan Ongedaan/Herstel/Herladen/Opslaan, dan de cuelijst.
+    def test_hoofdknoppen_onder_de_ondertitelkeuze(self):
+        # The four main buttons under the subtitle list, the cue list right after the framerate bar.
         r = self.run_page("", wait=2500, extra="(()=>{const o=[...document.body.querySelectorAll("
-                          "'#fpsBox,#bUndo,#bReset,#bReload,#bSave,#cueList')].map(e=>e.id);"
+                          "'#subBar,#bAlign,#bReset,#bReload,#bSave,#tc,#fpsBox,#cueList')].map(e=>e.id);"
                           "const nxt=document.querySelector('#fpsBox').nextElementSibling;"
                           "return {o, between:[...document.querySelectorAll('body > *')].map(e=>e.id||e.className||e.tagName)"
                           ".join('|')}})()")
         self.assertEqual(r["errs"], [])
-        self.assertEqual(r["extra"]["o"], ["fpsBox", "bUndo", "bReset", "bReload", "bSave", "cueList"])
+        self.assertEqual(r["extra"]["o"], ["subBar", "bAlign", "bReset", "bReload", "bSave", "tc", "fpsBox", "cueList"])
 
     def test_ingebed_spoor_wordt_bij_nummer_aan_de_server_genoemd(self):
         r = self.run_page(
@@ -372,7 +372,7 @@ class SyncHtml(unittest.TestCase):
             "setTimeout(()=>document.querySelector('button[data-d=\"1000\"]').click(),1800);"
             "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
             "setTimeout(()=>{document.querySelector('#bTake').click();window.__after=JSON.stringify(S.cues)},5200);"
-            "setTimeout(()=>document.querySelector('#bUndo').click(),5600);",
+            "setTimeout(()=>undo(),5600);",
             wait=7500, extra="({after:JSON.parse(__after),ops:S.ops.map(o=>o.type),first:S.cues[0].start,"
                              "second:S.cues[1].start})")
         self.assertEqual(r["errs"], [])
@@ -616,7 +616,7 @@ class SyncHtml(unittest.TestCase):
 
     def test_bij_een_losse_srt_maakt_alleen_de_eerste_wijziging_sync(self):
         r = self.run_page(
-            "setTimeout(()=>{%s},2500);setTimeout(()=>{%s document.querySelector('#bUndo').click();"
+            "setTimeout(()=>{%s},2500);setTimeout(()=>{%s undo();"
             "document.querySelector('#bReset').click();document.querySelector('#bFps').click();},3500);"
             % (self.NUDGE, self.NUDGE), wait=5000)
         self.assertEqual(r["errs"], [])
@@ -844,7 +844,7 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["extra"], {"status": "failed", "grey": False})
 
     def test_ongedaan_tijdens_het_opslaan_verliest_geen_stap(self):
-        undo = "document.querySelector('#bUndo').click();"
+        undo = "undo();"
         r = self.run_page("setTimeout(()=>{%sdocument.querySelector('#bSave').click();%s%s},2500);"
                           % (self.NUDGE, undo, self.NUDGE), wait=6000,
                           extra="({ops:S.ops.length,first:S.cues[0].start})")
@@ -877,6 +877,15 @@ class SyncHtml(unittest.TestCase):
                           "[].concat(v).forEach(u=>u.at-=8*86400e3);localStorage.setItem('sync.unsaved',JSON.stringify(v));"
                           "loadUnsaved();window.__said=document.querySelector('#toast').textContent;", extra="__said")
         self.assertIn("is gewist: S01E01", r["extra"])
+
+    def test_taalkeuze_alleen_als_de_taal_onbekend_is(self):
+        pick = "setTimeout(()=>{%s},2500);" % (self.PICK % json.dumps("emb:2"))
+        bar = "document.querySelector('#mkvBar').classList.contains('hide')"
+        self.assertTrue(self.run_page("", extra=bar)["extra"])                       # loose srt with a language
+        self.assertTrue(self.run_page(pick, wait=6000, extra=bar)["extra"])          # track with a language
+        bare = {**TRACKS, "tracks": [{**TRACKS["tracks"][0], "language": None, "language_display": "Onbekend",
+                                      "key": None, "synced_name": None}]}
+        self.assertFalse(self.run_page(pick, wait=6000, tracks=bare, extra=bar)["extra"])
 
     def test_onbekend_is_geen_taal_voor_opslaan(self):
         r = self.run_page("setTimeout(()=>{S.langMore=[{code:'fra',display:'Frans'},{code:'und',display:'Onbekend'}];"
