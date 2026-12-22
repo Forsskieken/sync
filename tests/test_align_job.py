@@ -151,12 +151,12 @@ class Job(unittest.TestCase):
 
     def test_gpu_busy_names_the_holder(self):
         gate = FakeGate(str(self.t / "gate.sock"))
-        gate.answers["/claim"] = (409, {"holder": "notubiz", "since": "14:02"})
+        gate.answers["/claim"] = (409, {"holder": "transcriber", "since": "14:02"})
         with mock.patch.dict(os.environ, {"GA_GATE_SOCKET": str(self.t / "gate.sock")}):
             k = self.serve("k", "ok", tcp=True, gpu=True)
             c = self.serve("c", "ok")
             job = self.run_job(k.place(aj.REMOTE, TOKEN), c.place(aj.LOCAL))
-        self.assertEqual(job["place_label"], "this machine (GPU bezet: notubiz)")
+        self.assertEqual(job["place_label"], "this machine (GPU bezet: transcriber)")
         self.assertEqual(len(job["results"]), 6)
 
     def test_gpu_machine_dropping_out_halfway_hands_the_rest_to_local(self):

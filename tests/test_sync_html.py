@@ -12,13 +12,17 @@ weggegooid. Lijst leeg, geen foutmelding. De data hieronder is kunstmatig maar
 bevat de lastige kenmerken uit het echte geval: cues niet op volgorde en
 overlappend, HTML in de tekst, een ingebed spoor naast de losse srt.
 """
+import atexit
 import http.server
 import json
+import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import unittest
+import urllib.parse
 from pathlib import Path
 
 HTML = Path(__file__).resolve().parent.parent / "sync.html"
@@ -26,6 +30,8 @@ CHROMIUM = shutil.which("chromium") or shutil.which("chromium-browser") or shuti
 
 VIDEO = "/media/demo/Serie S01E01.mkv"
 SRT = "/media/demo/Serie S01E01.- 1x01 - Pilot.en.srt"
+SYNC = "/media/demo/Serie S01E01.SYNC.en.srt"
+SYNCED = "/media/demo/Serie S01E01.SYNCED.en.srt"
 CUES = [
     {"start": 1000, "end": 3000, "text": "<font color=\"#ffff00\" size=14>Eerste</font>"},
     {"start": 9161, "end": 11360, "text": "Tweede"},
@@ -39,13 +45,33 @@ SESSION = {
     "subtitle_index": 0, "video_path": VIDEO,
     "subtitles": [{"path": SRT, "name": Path(SRT).name, "language": "eng",
                    "lang_source": "name", "lang_origin": "uit .en", "display": "Engels",
-                   "forced": False, "hearing_impaired": False, "tag": ".en"}],
+                   "forced": False, "hearing_impaired": False, "tag": ".en", "role": "original",
+                   "key": "eng|0|0", "synced_name": Path(SYNCED).name}],
 }
+
+
+def entry(path, role, **extra):
+    """one item of the subtitle list, as the server gives it"""
+    return {**SESSION["subtitles"][0], "path": path, "name": Path(path).name, "role": role, **extra}
+
+
+def track(tid, **extra):
+    return {"id": tid, "type": "subtitles", "codec": "SubRip/SRT", "language": "eng", "language_display": "Engels",
+            "editable": True, "default": False, "forced": False, "hearing_impaired": False, "name": "English",
+            "own": False, "key": "eng|0|0", "ass": False, "synced_name": Path(SYNCED).name, **extra}
+
+
+def queued(state="waiting", **extra):
+    return {"id": "a" * 16, "video": VIDEO, "key": "eng|0|0", "name": "Serie S01E01", "state": state,
+            "error": None, "track_name": "English SYNCED", "replaced": 2, "verified": True, "finished": 1800000000,
+            "waiting_for": "TV", "waiting_reason": "playing", "job": None, "created": 1, "eta_s": None,
+            "percent": None, **extra}
 TRACKS = {
     "path": VIDEO, "size": 1000, "lang_buttons": [], "lang_more": [],
     "tracks": [{"id": 2, "type": "subtitles", "codec": "SubRip/SRT", "language": "rum",
                 "language_display": "Roemeens", "editable": True, "default": True,
-                "forced": False, "hearing_impaired": False, "name": None}],
+                "forced": False, "hearing_impaired": False, "name": None, "own": False,
+                "key": "ron|0|0", "ass": False, "synced_name": "Serie S01E01.SYNCED.ro.srt"}],
 }
 EMB_CUES = [{"start": 500, "end": 1500, "text": "Ingebed"}]
 
@@ -61,14 +87,29 @@ def _handler(session):
 
         def do_GET(self):
             p = self.path.split("?")[0]
-            if p in ("/", "/sync.html"):
+            after = self.server.saved and self.server.idle        # the TV stopped after the save
+            if after and p == "/api/session":
+                self._send({"playing": False})
+            elif after and p == "/api/browse":
+                self._send({"path": "/media/demo", "parent": "/media", "dirs": [], "videos": [
+                    {"name": Path(VIDEO).name, "path": VIDEO, "subtitles": session["subtitles"]
+                     + [entry(SYNCED, "synced", embed_status=self.server.idle)]}]})
+            elif p in ("/", "/sync.html"):
                 self._send(self.server.page, "text/html; charset=utf-8")
             elif p == "/api/session":
-                self._send(session)
+                saved = [entry(SYNCED, "synced", embed_status="waiting")] if self.server.saved else []
+                self._send({**session, "subtitles": (self.server.subs or session["subtitles"]) + saved})
+            elif p == "/api/pending":
+                answers = self.server.pending
+                self._send({"items": answers.pop(0) if len(answers) > 1 else answers[0]})
+            elif p == "/api/browse":
+                self._send({"path": "/media/demo", "parent": "/media", "dirs": [], "videos": [
+                    {"name": Path(VIDEO).name, "path": VIDEO, "subtitles": self.server.subs or session["subtitles"]}]})
             elif p == "/api/subtitle":
-                self._send({"path": SRT, "name": Path(SRT).name, "cues": CUES})
+                path = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)["path"][0]
+                self._send({"path": path, "name": Path(path).name, "cues": CUES})
             elif p == "/api/mkv/tracks":
-                self._send(TRACKS)
+                self._send(self.server.tracks)
             elif p == "/api/video/info":
                 self._send({"fps": 23.976})
             elif p == "/api/align/job":
@@ -90,11 +131,22 @@ def _handler(session):
                                     "cues": EMB_CUES}})
             elif p == "/api/align/start":
                 self._send({"job": "a1", "source": "srt"})
-            elif p == "/api/subtitle/save":
-                answer = {"saved": SRT, "backup": SRT + ".orig", "cues": len(CUES)}
-                if self.server.embed:
-                    answer["embed"] = self.server.embed
-                self._send(answer)
+            elif p == "/api/sync/begin":
+                self._send({"sync": SYNC, "created": True, "key": "eng|0|0", "synced_name": Path(SYNCED).name})
+            elif p == "/api/sync/save":
+                if self.server.ass_refusals and not self.server.posts[-1][1].get("confirm"):
+                    self.server.ass_refusals -= 1
+                    b = json.dumps({"detail": {"code": "ass_confirm", "track": 2}}).encode()
+                    self.send_response(409)
+                    self.end_headers()
+                    self.wfile.write(b)
+                    return
+                self.server.saved = True
+                self._send({"saved": SYNCED, "sync": SYNC, "role": "synced", "key": "eng|0|0",
+                            "synced_name": Path(SYNCED).name, "embed": self.server.embed or
+                            {"pending": "a" * 16, "state": "playing", "device": "TV", "replaces": None}})
+            elif p == "/api/pending/cancel":
+                self._send({"ok": True})
             elif p == "/api/item/refresh":
                 self._send(self.server.item_answer)
             elif p == "/api/player/refresh":
@@ -139,9 +191,23 @@ document.body.appendChild(p)},@@WAIT@@);
 </script>"""
 
 
-@unittest.skipUnless(CHROMIUM, "chromium niet gevonden")
+# Without a browser the tests of the page are skipped, and a run that ends in "OK" then says
+# nothing about the page. So say it on the last line; SYNC_REQUIRE_BROWSER=1 makes it an error.
+REQUIRE_BROWSER = os.environ.get("SYNC_REQUIRE_BROWSER", "") == "1"
+if not CHROMIUM and not REQUIRE_BROWSER:
+    atexit.register(lambda: print("NOT TESTED: sync.html (no chromium found); the browser tests were skipped. "
+                                  "Set SYNC_REQUIRE_BROWSER=1 to make this a failure.", file=sys.stderr))
+
+
+@unittest.skipUnless(CHROMIUM or REQUIRE_BROWSER, "chromium not found: sync.html is not tested")
 class SyncHtml(unittest.TestCase):
-    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None, item_answer=None):
+    @classmethod
+    def setUpClass(cls):
+        if not CHROMIUM:
+            raise RuntimeError("SYNC_REQUIRE_BROWSER=1 and no chromium found: sync.html cannot be tested")
+
+    def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, embed=None, item_answer=None,
+                 subs=None, tracks=None, pending=None, ass_refusals=0, idle=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(SESSION))
@@ -149,6 +215,9 @@ class SyncHtml(unittest.TestCase):
         srv.posts = []
         srv.align_job = align_job or ALIGN_JOB
         srv.embed = embed
+        srv.saved, srv.subs, srv.tracks, srv.ass_refusals = False, subs, tracks or TRACKS, ass_refusals
+        srv.pending = list(pending or [[]])
+        srv.idle = idle
         srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
                                                 "position_ms": 2000, "verified": True}
@@ -239,7 +308,7 @@ class SyncHtml(unittest.TestCase):
         self.assertFalse(x["dirty"])
         # niets weggeschreven, en de server kreeg de instellingen en de taal mee
         paths = [p for p, _ in self.posts]
-        self.assertNotIn("/api/subtitle/save", paths)
+        self.assertNotIn("/api/sync/save", paths)
         start = [b for p, b in self.posts if p == "/api/align/start"][0]
         self.assertEqual((start["lang"], start["path"]), ("eng", VIDEO))
         self.assertEqual(start["settings"]["window_ms"], 25000)
@@ -250,7 +319,7 @@ class SyncHtml(unittest.TestCase):
         self.assertNotIn("track_id", start)
 
     def test_geen_uitlegnotitie_onder_de_uitlijnknop(self):
-        # Die tekst is niet nodig: er wordt altijd uitgelijnd op de gekozen ondertitel erboven.
+        # Die tekst hoort er niet: er wordt altijd uitgelijnd op de gekozen ondertitel erboven.
         r = self.run_page("setTimeout(()=>document.querySelector('#bAlign').click(),2200);", wait=4500,
                           extra="({n:document.querySelectorAll('#alignOrigNote').length,"
                                 "txt:document.querySelector('#alignBar').textContent})")
@@ -356,9 +425,10 @@ class SyncHtml(unittest.TestCase):
     def test_omzetten_gebeurt_niet_als_uitlijnen_niet_mag(self):
         r = self.run_page(
             "setTimeout(()=>document.querySelector('#bAlign').click(),2200);"
-            "setTimeout(()=>{S.videoPath='';document.querySelector('#bFpsAlign').click()},5200);",
+            "setTimeout(()=>{S.file='';document.querySelector('#bFpsAlign').click()},5200);",
             wait=7000, align_job=self.SHAPE_JOB, extra="({ops:S.ops.map(o=>o.type)})")
         self.assertEqual(r["extra"]["ops"], [])                    # niets omgezet
+        self.assertEqual([p for p, _ in self.posts].count("/api/align/start"), 1)   # and no new run
 
     def test_sprong_zoeken_menu_keuze_gaat_mee_naar_de_server(self):
         r = self.run_page(
@@ -425,41 +495,56 @@ class SyncHtml(unittest.TestCase):
         refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
         self.assertEqual(len(refresh), 1)
         self.assertEqual((refresh[0]["kind"], refresh[0]["saved_path"], refresh[0]["method"], refresh[0]["item_id"]),
-                         ("srt", SRT, "auto", "item-1"))
-        self.assertIn("Ondertitel ververst", r["extra"]["toast"])
-        self.assertIn("opnieuw gestart op", r["extra"]["toast"])
+                         ("srt", SYNCED, "auto", "item-1"))
+        self.assertIn("SYNCED opgeslagen · tv herladen", r["extra"]["toast"])
 
     SAVE = ("setTimeout(()=>{document.querySelector('button[data-d=\"1000\"]').click();"
             "document.querySelector('#bSave').click()},2500);")
 
-    def test_opslaan_vraagt_inbedden_en_herlaadt_pas_als_dat_klaar_is(self):
-        r = self.run_page(self.SAVE, wait=8000, embed={"job": "e1"},
-                          extra="({toast:document.querySelector('#toast').textContent,"
-                                "mux:document.querySelector('#muxTxt').textContent})")
+    TOAST = "({toast:document.querySelector('#toast').textContent,cls:document.querySelector('#toast').className})"
+
+    def bodies(self, route):
+        return [b for p, b in self.posts if p == route]
+
+    def test_opslaan_schrijft_synced_herlaadt_een_keer_en_zegt_wanneer_de_mkv_volgt(self):
+        r = self.run_page(self.SAVE, wait=8000,
+                          extra="({toast:document.querySelector('#toast').textContent,sub:S.subPath,"
+                                "sel:document.querySelector('#subSel').value,ops:S.ops.length,"
+                                "btn:document.querySelector('#bSave').textContent,"
+                                "dis:document.querySelector('#bSave').disabled})")
         self.assertEqual(r["errs"], [])
-        save = [b for p, b in self.posts if p == "/api/subtitle/save"][0]
-        self.assertEqual(save["video_path"], VIDEO)
-        refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
-        self.assertEqual(len(refresh), 1)                   # een keer, na het inbedden
-        self.assertEqual((refresh[0]["kind"], refresh[0]["saved_path"]), ("mkv", VIDEO))
-        self.assertEqual(r["extra"]["mux"], "ingebed")
+        paths = [p for p, _ in self.posts]
+        self.assertEqual(paths.count("/api/sync/save"), 1)
+        self.assertNotIn("/api/mkv/save", paths)
+        self.assertNotIn("/api/subtitle/save", paths)
+        save = self.bodies("/api/sync/save")[0]
+        self.assertEqual((save["video_path"], save["source"], save["embed"]), (VIDEO, {"srt_path": SRT}, True))
+        self.assertNotIn("confirm", save)
+        self.assertNotIn("language", save)
+        refresh = self.bodies("/api/player/refresh")
+        self.assertEqual([(b["kind"], b["saved_path"]) for b in refresh], [("srt", SYNCED)])
+        x = r["extra"]
+        self.assertEqual((x["sub"], x["sel"], x["ops"], x["btn"], x["dis"]), (SYNCED, SYNCED, 0, "Opslaan", True))
+        self.assertEqual(x["toast"], "SYNCED opgeslagen · tv herladen · in de MKV na het kijken")
 
-    def test_inbedden_uit_in_het_menu_stuurt_geen_video_mee(self):
-        self.run_page(self.SAVE, wait=6000, query="?embed=0")
-        save = [b for p, b in self.posts if p == "/api/subtitle/save"][0]
-        self.assertIsNone(save["video_path"])
+    def test_inbedden_uit_in_het_menu_gaat_mee_als_embed_false(self):
+        r = self.run_page(self.SAVE, wait=6000, query="?embed=0", embed={"skipped": "off"}, extra=self.TOAST)
+        self.assertFalse(self.bodies("/api/sync/save")[0]["embed"])
+        self.assertIn("inbedden staat uit", r["extra"]["toast"])
 
-    def test_inbedden_geweigerd_toont_de_reden_en_herlaadt_de_srt(self):
-        r = self.run_page(self.SAVE, wait=6000, embed={"error": "Opgeslagen als srt, maar niet ingebed: er loopt al een taak"},
-                          extra="({toast:document.querySelector('#toast').textContent})")
-        refresh = [b for p, b in self.posts if p == "/api/player/refresh"]
-        self.assertEqual([b["kind"] for b in refresh], ["srt"])
+    def test_twee_sporen_en_een_wachtrijfout_worden_gezegd(self):
+        r = self.run_page(self.SAVE, wait=6000, embed={"skipped": "two_tracks", "tracks": [3, 5]}, extra=self.TOAST)
+        self.assertIn("twee Engels sporen (3, 5)", r["extra"]["toast"])
+        r = self.run_page(self.SAVE, wait=6000, embed={"error": "de wachtrij kon niet geschreven worden"},
+                          extra=self.TOAST)
+        self.assertIn("niet in de MKV: de wachtrij", r["extra"]["toast"])
+        self.assertIn("err", r["extra"]["cls"])
 
     def test_speler_bijwerken_uit_laat_de_speler_met_rust_maar_jellyfin_wordt_wel_ververst(self):
         self.run_page(
             "setTimeout(()=>{document.querySelector('button[data-d=\"1000\"]').click();"
             "document.querySelector('#bSave').click()},2500);", wait=6000, query="?refresh=0")
-        self.assertIn("/api/subtitle/save", [p for p, _ in self.posts])
+        self.assertIn("/api/sync/save", [p for p, _ in self.posts])
         self.assertNotIn("/api/player/refresh", [p for p, _ in self.posts])
         self.assertIn("/api/item/refresh", [p for p, _ in self.posts])
 
@@ -468,7 +553,7 @@ class SyncHtml(unittest.TestCase):
         paths = [p for p, _ in self.posts]
         self.assertLess(paths.index("/api/item/refresh"), paths.index("/api/player/refresh"))
         body = [b for p, b in self.posts if p == "/api/item/refresh"][0]
-        self.assertEqual((body["kind"], body["saved_path"], body["video_path"]), ("srt", SRT, VIDEO))
+        self.assertEqual((body["kind"], body["saved_path"], body["video_path"]), ("srt", SYNCED, VIDEO))
         # de tijden van wat op schijf staat: de cues na de +1 s-verschuiving
         self.assertEqual(len(body["expect"]), len(CUES))
         self.assertEqual(body["expect"][0][0], round(CUES[0]["start"]) + 1000)
@@ -506,6 +591,309 @@ class SyncHtml(unittest.TestCase):
             extra="({dis:document.querySelector('#bAlign').disabled,hint:document.querySelector('#alignHint').textContent})")
         self.assertTrue(r["extra"]["dis"])
         self.assertEqual(r["extra"]["hint"], "uitlijnen: alleen Engels")
+
+    # ---- SYNC
+
+    NUDGE = "document.querySelector('button[data-d=\"1000\"]').click();"
+    PICK = ("{const s=document.querySelector('#subSel');s.value=%s;s.dispatchEvent(new Event('change'));}")
+
+    def test_bij_een_losse_srt_maakt_alleen_de_eerste_wijziging_sync(self):
+        r = self.run_page(
+            "setTimeout(()=>{%s},2500);setTimeout(()=>{%s document.querySelector('#bUndo').click();"
+            "document.querySelector('#bReset').click();document.querySelector('#bFps').click();},3500);"
+            % (self.NUDGE, self.NUDGE), wait=5000)
+        self.assertEqual(r["errs"], [])
+        self.assertEqual([p for p, _ in self.posts], ["/api/sync/begin"])
+        self.assertEqual(self.bodies("/api/sync/begin")[0], {"video_path": VIDEO, "source": {"srt_path": SRT}})
+
+    def test_alleen_laden_maakt_niets(self):
+        self.run_page("", wait=4000)
+        self.assertEqual(self.posts, [])
+
+    def test_na_het_uithalen_precies_een_begin(self):
+        self.run_page("setTimeout(()=>%s,2500);setTimeout(()=>{%s%s},4000);"
+                      % (self.PICK % "'emb:2'", self.NUDGE, self.NUDGE), wait=6000)
+        self.assertEqual(self.bodies("/api/sync/begin"), [{"video_path": VIDEO, "source": {"track_id": 2}}])
+
+    # ---- the line under Save, and the button
+
+    LINE = "({line:document.querySelector('#saveLine').textContent,btn:document.querySelector('#bSave').textContent})"
+
+    def test_de_regel_zegt_vooraf_wat_opslaan_doet(self):
+        def line(tracks, query="", script=""):
+            r = self.run_page(script or "setTimeout(()=>{%s},2500);" % self.NUDGE, wait=4500, query=query,
+                              tracks={**TRACKS, "tracks": tracks}, extra=self.LINE)
+            return r["extra"]
+        x = line([track(3)])
+        self.assertEqual(x["line"], "Opslaan schrijft: Serie S01E01.SYNCED.en.srt · daarna in de MKV, "
+                                    "vervangt spoor 3 'English'")
+        self.assertEqual(x["btn"], "Opslaan · +1,0 s")
+        self.assertIn("als nieuw spoor", line([])["line"])
+        self.assertIn("niet in de MKV: twee Engels sporen (3, 5)", line([track(3), track(5)])["line"])
+        self.assertIn("inbedden staat uit", line([track(3)], query="?embed=0")["line"])
+
+    def test_een_srt_zonder_taal_vraagt_eerst_een_taal(self):
+        bare = "/media/demo/Serie S01E01.srt"
+        r = self.run_page(
+            "setTimeout(()=>{%s},2500);setTimeout(()=>{window.__a=[document.querySelector('#bSave').textContent,"
+            "document.querySelector('#bSave').disabled,document.querySelector('#mkvBar').className];"
+            "document.querySelector('#langLine').click();document.querySelector('#langTilesMain button').click();},3500);"
+            % self.NUDGE, wait=6000,
+            subs=[entry(bare, "original", key=None, synced_name=None, language=None, display="Onbekend")],
+            tracks={**TRACKS, "lang_buttons": [{"code": "eng", "display": "Engels"}]},
+            extra="({before:__a,after:document.querySelector('#bSave').textContent})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["before"][:2], ["kies eerst een taal", True])
+        self.assertNotIn("hide", r["extra"]["before"][2])
+        self.assertEqual(r["extra"]["after"], "Opslaan · +1,0 s")
+        # begin only once the language is known, and with that language
+        self.assertEqual(self.bodies("/api/sync/begin"),
+                         [{"video_path": VIDEO, "source": {"srt_path": bare}, "language": "eng"}])
+
+    # ---- ASS/SSA
+
+    ASS = {**TRACKS, "tracks": [track(3, codec="SubStationAlpha", ass=True, editable="convert")]}
+    TAP = "document.querySelector('#bSave').click();window.__t.push(document.querySelector('#bSave').textContent);"
+
+    def test_ass_vraagt_drie_tikken(self):
+        r = self.run_page(
+            "window.__t=[];setTimeout(()=>{%s %s},2500);setTimeout(()=>{window.__n=0;%s},3000);"
+            "setTimeout(()=>{%s},3500);" % (self.NUDGE, self.TAP, self.TAP, self.TAP),
+            wait=6000, tracks=self.ASS, extra="__t")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"][:2], ["ASS-opmaak gaat verloren in de MKV — tik nog eens", "Zeker? tik nog eens"])
+        self.assertEqual([b.get("confirm") for b in self.bodies("/api/sync/save")], ["ass_loss"])
+
+    def test_twee_tikken_bij_ass_slaan_niets_op_en_vallen_na_tien_seconden_terug(self):
+        r = self.run_page(
+            "window.__t=[];setTimeout(()=>{%s %s %s},2500);" % (self.NUDGE, self.TAP, self.TAP),
+            wait=15000, tracks=self.ASS, extra="({t:__t,now:document.querySelector('#bSave').textContent})")
+        self.assertEqual(self.bodies("/api/sync/save"), [])
+        self.assertEqual(r["extra"]["now"], "Opslaan · +1,0 s")
+
+    def test_weigert_de_server_om_ass_dan_begint_de_reeks_opnieuw(self):
+        # the page does not know (the track list says nothing about ASS), the server does
+        r = self.run_page(
+            "window.__t=[];setTimeout(()=>{%s document.querySelector('#bSave').click()},2500);"
+            "setTimeout(()=>{window.__t.push(document.querySelector('#bSave').textContent);%s %s},3500);"
+            % (self.NUDGE, self.TAP, self.TAP), wait=6000, ass_refusals=1, extra="__t")
+        self.assertEqual(r["extra"][0], "ASS-opmaak gaat verloren in de MKV — tik nog eens")
+        self.assertEqual([b.get("confirm") for b in self.bodies("/api/sync/save")], [None, "ass_loss"])
+
+    # ---- the list
+
+    def test_de_lijst_noemt_rol_en_status_en_kiest_synced(self):
+        subs = [entry(SYNC, "sync"), entry(SRT, "original"), entry(SYNCED, "synced", embed_status="in_mkv")]
+        r = self.run_page("", subs=subs, tracks={**TRACKS, "tracks": [track(7, own=True)]},
+                          extra="({sel:S.subPath,opts:[...document.querySelectorAll('#subSel option')]"
+                                ".map(o=>o.textContent),dis:document.querySelector('#bSave').disabled})")
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual(x["sel"], SYNCED)
+        self.assertEqual(x["opts"], ["-", "Engels · origineel", "Engels · SYNC — kopie van het origineel",
+                                     "Engels · SYNCED — in de MKV", "[7] Engels · SYNCED · SubRip/SRT (ingebed)"])
+        self.assertTrue(x["dis"])                              # already in the MKV
+
+    def test_sync_wordt_nooit_vanzelf_gekozen(self):
+        r = self.run_page("", subs=[entry(SYNC, "sync")], extra="S.subPath")
+        self.assertIsNone(r["extra"])
+
+    def test_een_mislukt_inbedden_kan_opnieuw_zonder_wijziging(self):
+        subs = [entry(SYNCED, "synced", embed_status="failed", embed_error="geen ruimte")]
+        r = self.run_page("setTimeout(()=>document.querySelector('#bSave').click(),2500);", wait=5000, subs=subs,
+                          extra="document.querySelector('#subSel').options[1].textContent")
+        self.assertIn("niet in de MKV (geen ruimte)", r["extra"])
+        self.assertEqual(len(self.bodies("/api/sync/save")), 1)
+
+    # ---- the queue strip
+
+    QUEUE = "[...document.querySelectorAll('#queue .qrow')].map(e=>[e.className,e.textContent])"
+
+    def test_de_strook_toont_wachten_en_annuleren_vraagt_twee_tikken(self):
+        b = "document.querySelector('#queue button').click();"
+        r = self.run_page(
+            "setTimeout(()=>{window.__a=%s;%s window.__b=document.querySelector('#queue button').textContent;},2000);"
+            % (self.QUEUE, b), wait=4000, pending=[[queued()]], extra="({a:__a,b:__b})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["a"], [["qrow waiting",
+                         "S01E01 — SYNCED opgeslagen · wacht tot TV stoptNiet inbedden"]])
+        self.assertEqual(r["extra"]["b"], "Zeker niet?")
+        self.assertEqual(self.bodies("/api/pending/cancel"), [])
+        self.run_page("setTimeout(()=>{%s %s},2000);" % (b, b), wait=4000, pending=[[queued()]])
+        self.assertEqual(self.bodies("/api/pending/cancel"), [{"id": "a" * 16}])
+
+    def test_kort_na_opslaan_zegt_de_strook_op_wie_gewacht_wordt(self):
+        r = self.run_page(self.SAVE, wait=8000, pending=[[], [queued(waiting_reason=None)], [queued()]],
+                          extra=self.QUEUE)
+        self.assertIn("wacht tot TV stopt", r["extra"][0][1])
+
+    def test_klaar_is_groen_met_melding_en_ok_blijft_onthouden(self):
+        done = [queued("done")]
+        r = self.run_page(
+            "setTimeout(()=>{window.__a=%s;window.__toast=document.querySelector('#toast').textContent;"
+            "document.querySelector('#queue button').click();window.__n=document.querySelectorAll('#queue .qrow').length;"
+            "window.__seen=localStorage.getItem('sync.seenDone')},9000);" % self.QUEUE,
+            wait=11000, pending=[[queued("running", percent=42)], done],
+            extra="({a:__a,toast:__toast,n:__n,seen:__seen})")
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual(x["a"][0][0], "qrow done")
+        self.assertRegex(x["a"][0][1], r"^S01E01 — Klaar \d\d:\d\d · SYNCED zit in de MKV als 'English SYNCED'OK$")
+        self.assertEqual(x["toast"], "S01E01: SYNCED zit nu in de MKV")
+        self.assertEqual((x["n"], json.loads(x["seen"])), (0, ["a" * 16 + ":1800000000"]))
+
+    def test_de_andere_teksten_van_de_strook(self):
+        items = [queued(waiting_reason=None, eta_s=45), queued("failed", id="b" * 16, error="geen ruimte"),
+                 queued("done", id="c" * 16, verified=False), queued("cancelled", id="d" * 16),
+                 queued("running", id="e" * 16, percent=42)]
+        r = self.run_page("", pending=[items], extra=self.QUEUE)
+        texts = [t for _, t in r["extra"]]
+        self.assertEqual(len(texts), 4)
+        self.assertIn("in de MKV over 1 min", texts[0])
+        self.assertIn("Niet in de MKV gezet: geen ruimte", texts[1])
+        self.assertIn("in de MKV, Jellyfin nog niet bijgewerkt", texts[2])
+        self.assertIn("In de MKV zetten… 42 %", texts[3])
+
+    # ---- unsaved work
+
+    BAR = ("({bar:document.querySelector('#unsavedBar').className,txt:document.querySelector('#unsavedTxt').textContent,"
+           "ops:S.ops.length,sub:S.subPath,mode:S.mode,toast:document.querySelector('#toast').textContent,"
+           "first:S.cues.length?S.cues[0].start:null,stored:localStorage.getItem('sync.unsaved')})")
+
+    def test_wisselen_van_bestand_toont_de_balk_en_terug_zet_de_wijzigingen_terug(self):
+        subs = [entry(SRT, "original"), entry(SYNC, "sync")]
+        r = self.run_page(
+            "setTimeout(()=>%s,2200);setTimeout(()=>{%s},3000);"
+            "setTimeout(()=>{window.__own=document.querySelector('#unsavedBar').className;%s},3500);"
+            "setTimeout(()=>{window.__away=[document.querySelector('#unsavedTxt').textContent,S.ops.length];"
+            "document.querySelector('#bUnsavedBack').click()},4500);"
+            % (self.PICK % json.dumps(SRT), self.NUDGE, self.PICK % json.dumps(SYNC)),
+            wait=7000, subs=subs, extra="({...%s,own:__own,away:__away})" % self.BAR)
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertIn("hide", x["own"])                       # the opened file itself: no bar
+        self.assertEqual(x["away"], ["Niet opgeslagen: S01E01 · +1,0 s", 0])
+        self.assertEqual((x["sub"], x["ops"], x["first"]), (SRT, 1, CUES[0]["start"] + 1000))
+        self.assertIn("hide", x["bar"])
+        self.assertEqual([p for p, _ in self.posts].count("/api/sync/save"), 0)
+
+    def unsaved(self, **extra):
+        v = {"name": "S01E01", "video": VIDEO, "opened": {"kind": "srt", "path": SRT}, "key": "eng|0|0",
+             "lang": None, "fingerprint": "%d:%d:%d" % (len(CUES), CUES[0]["start"], CUES[-1]["start"]),
+             "ops": [{"type": "shift", "from": 0, "delta": 500}], "offset": "+0,5 s", **extra}
+        return "localStorage.setItem('sync.unsaved',JSON.stringify({...%s,at:Date.now()}));loadUnsaved();" % json.dumps(v)
+
+    def test_na_herladen_opent_terug_het_bestand_ook_vanaf_de_tv_in_lokale_modus(self):
+        other = "/media/demo/Ander.mkv"
+        r = self.run_page(
+            self.unsaved() + "setTimeout(()=>{S.file=%s;document.querySelector('#bUnsavedBack').click()},2500);"
+            % json.dumps(other), wait=6000, extra=self.BAR)
+        self.assertEqual(r["errs"], [])
+        x = r["extra"]
+        self.assertEqual((x["mode"], x["sub"], x["ops"], x["first"]), ("local", SRT, 1, CUES[0]["start"] + 500))
+
+    def test_een_veranderd_bestand_krijgt_de_wijzigingen_niet(self):
+        r = self.run_page(self.unsaved(fingerprint="9:9:9") +
+                          "setTimeout(()=>document.querySelector('#bUnsavedBack').click(),2500);",
+                          wait=5000, extra=self.BAR)
+        self.assertEqual(r["extra"]["ops"], 0)
+        self.assertIn("intussen veranderd", r["extra"]["toast"])
+        self.assertIsNotNone(r["extra"]["stored"])
+
+    def test_weggooien_en_verlopen_werk(self):
+        r = self.run_page(self.unsaved() + "setTimeout(()=>document.querySelector('#bUnsavedDrop').click(),2500);",
+                          extra=self.BAR)
+        self.assertEqual((r["extra"]["stored"], "hide" in r["extra"]["bar"]), (None, True))
+        r = self.run_page(self.unsaved() + "const v=JSON.parse(localStorage.getItem('sync.unsaved'));"
+                          "[].concat(v).forEach(u=>u.at-=8*86400e3);localStorage.setItem('sync.unsaved',JSON.stringify(v));loadUnsaved();",
+                          extra=self.BAR)
+        self.assertEqual((r["extra"]["stored"], "hide" in r["extra"]["bar"]), (None, True))
+
+    # ---- keuring 1
+    def test_voor_nul_wordt_geklemd_en_gezegd(self):
+        back = "document.querySelector('button[data-d=\"-1000\"]').click();"
+        r = self.run_page("setTimeout(()=>{%s%s},2500);" % (back, back),
+                          extra="({c:S.cues.map(c=>[c.start,c.end]),toast:document.querySelector('#toast').textContent})")
+        self.assertEqual(r["extra"]["c"][0], [0, 1000])              # 1000-3000 shifted by -2000
+        self.assertIn("vóór 0:00", r["extra"]["toast"])
+        r = self.run_page("setTimeout(()=>{S.ops.push({type:'shift',from:0,delta:-6000});applyOps();"
+                          "S.ops.push({type:'shift',from:0,delta:6000});applyOps();},2500);",
+                          extra="S.cues.map(c=>[c.start,c.end])")
+        self.assertEqual(r["extra"][0], [1000, 3000])                # shifting back gives the old times
+
+    def test_na_een_mislukte_mux_zonder_tv_sessie_kan_opslaan_opnieuw(self):
+        r = self.run_page(self.SAVE, wait=7000, idle="failed",
+                          extra="({status:S.subMeta.embed_status,grey:document.querySelector('#bSave').disabled})")
+        self.assertEqual(r["extra"], {"status": "failed", "grey": False})
+
+    def test_ongedaan_tijdens_het_opslaan_verliest_geen_stap(self):
+        undo = "document.querySelector('#bUndo').click();"
+        r = self.run_page("setTimeout(()=>{%sdocument.querySelector('#bSave').click();%s%s},2500);"
+                          % (self.NUDGE, undo, self.NUDGE), wait=6000,
+                          extra="({ops:S.ops.length,first:S.cues[0].start})")
+        self.assertEqual(r["extra"], {"ops": 1, "first": CUES[0]["start"] + 2000})
+
+    STORED = "JSON.parse(localStorage.getItem('sync.unsaved')||'[]')"
+
+    def test_niet_opgeslagen_werk_per_bestand(self):
+        subs = [entry(SRT, "original"), entry(SYNC, "sync")]
+        r = self.run_page(
+            "setTimeout(()=>%s,2200);setTimeout(()=>{%s},3000);setTimeout(()=>%s,3500);setTimeout(()=>{%s},4500);"
+            "setTimeout(()=>%s,5000);" % (self.PICK % json.dumps(SRT), self.NUDGE, self.PICK % json.dumps(SYNC),
+                                         self.NUDGE, self.PICK % json.dumps(SRT)),
+            wait=7000, subs=subs,
+            extra="({files:%s.map(u=>u.opened.path),txt:document.querySelector('#unsavedTxt').textContent})" % self.STORED)
+        self.assertEqual(r["extra"]["files"], [SRT, SYNC])
+        self.assertIn("(+1)", r["extra"]["txt"])
+
+    def test_het_elfde_bestand_duwt_het_oudste_weg_en_zegt_dat(self):
+        many = ("localStorage.setItem('sync.unsaved',JSON.stringify([...Array(10).keys()].map(n=>({name:'E'+n,"
+                "video:'/media/demo/v'+n+'.mkv',opened:{kind:'srt',path:'p'+n},ops:[],at:Date.now()}))));loadUnsaved();")
+        r = self.run_page(many + "setTimeout(()=>{%s},2500);" % self.NUDGE,
+                          extra="({n:%s.length,first:%s[0].name,toast:document.querySelector('#toast').textContent})"
+                          % (self.STORED, self.STORED))
+        self.assertEqual((r["extra"]["n"], r["extra"]["first"]), (10, "E1"))
+        self.assertIn("E0 is vervallen", r["extra"]["toast"])
+
+    def test_verlopen_werk_wordt_gemeld(self):
+        r = self.run_page(self.unsaved() + "const v=JSON.parse(localStorage.getItem('sync.unsaved'));"
+                          "[].concat(v).forEach(u=>u.at-=8*86400e3);localStorage.setItem('sync.unsaved',JSON.stringify(v));"
+                          "loadUnsaved();window.__said=document.querySelector('#toast').textContent;", extra="__said")
+        self.assertIn("is gewist: S01E01", r["extra"])
+
+    def test_onbekend_is_geen_taal_voor_opslaan(self):
+        r = self.run_page("setTimeout(()=>{S.langMore=[{code:'fra',display:'Frans'},{code:'und',display:'Onbekend'}];"
+                          "S.langButtons=[];renderLangTiles()},2500);",
+                          extra="document.querySelector('#langTilesOther').textContent")
+        self.assertIn("Frans", r["extra"])
+        self.assertNotIn("Onbekend", r["extra"])
+
+    # ---- keuring 2
+    def test_stappen_na_het_versturen_blijven_als_niet_opgeslagen_werk(self):
+        # save, one more step before the answer is in, then another file
+        subs = [entry(SRT, "original"), entry(SYNC, "sync")]
+        r = self.run_page(
+            "setTimeout(()=>{%sdocument.querySelector('#bSave').click();%s%s},2500);"
+            % (self.NUDGE, self.NUDGE, self.PICK % json.dumps(SYNC)),
+            wait=7000, subs=subs + [entry(SYNCED, "synced")],
+            extra="%s.map(u=>[u.opened.path,u.ops.length])" % self.STORED, query="")
+        self.assertEqual(r["extra"], [[SYNCED, 1]])
+
+    def test_synced_van_een_vorige_versie_opent_niet_vanzelf(self):
+        subs = [entry(SRT, "original"), entry(SYNCED, "synced", stale=True)]
+        r = self.run_page(subs=subs, extra="({sub:S.subPath,list:document.querySelector('#subSel').textContent})")
+        self.assertEqual(r["extra"]["sub"], SRT)
+        self.assertIn("hoort bij een vorige versie", r["extra"]["list"])
+
+    def test_opslaan_van_een_oud_bestand_vraagt_een_tweede_tik(self):
+        subs = [entry(SRT, "original"), entry(SYNCED, "synced", stale=True)]
+        tap = "document.querySelector('#bSave').click();"
+        r = self.run_page(
+            "setTimeout(()=>%s,2200);setTimeout(()=>{%s%s;window.__b=document.querySelector('#bSave').textContent},3200);"
+            "setTimeout(()=>{%s},4200);" % (self.PICK % json.dumps(SYNCED), self.NUDGE, tap, tap),
+            wait=7000, subs=subs, extra="__b")
+        self.assertIn("vorige versie", r["extra"])
+        self.assertEqual([b.get("stale_ok") for b in self.bodies("/api/sync/save")], [True])
 
 
 if __name__ == "__main__":

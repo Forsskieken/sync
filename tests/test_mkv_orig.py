@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The original of an embedded subtitle is kept before the first replacement
-(blueprint 2026-12-18, step 1, the requirement to keep the original track as .orig)."""
+(blueprint 2026-12-18, step 1: keep the original track as .orig)."""
 import os
 import subprocess
 import sys
@@ -8,6 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# release notes go to a throwaway folder, never to the home of whoever runs the tests
+_STATE = tempfile.TemporaryDirectory()
+os.environ.setdefault("NOTIFY_STATE_DIR", _STATE.name)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import mkv  # noqa: E402
 import subs  # noqa: E402
@@ -78,9 +81,9 @@ class KeepOriginal(unittest.TestCase):
     def test_original_of_a_track_and_backup_of_a_loose_srt_do_not_collide(self):
         # Show S01E01.eng.srt is backed up as Show S01E01.eng.srt.orig; the track's
         # original must not take (or lose to) that same name.
-        loose = self.media / "Show S01E01.eng.srt"
-        loose.write_text(subs.render_srt(NEW), encoding="utf-8")
-        backup = subs.write_srt(loose, OLD)
+        # (that backup was made by saving before 2026-12-22; those files are still on disk)
+        backup = self.media / "Show S01E01.eng.srt.orig"
+        backup.write_text(subs.render_srt(NEW), encoding="utf-8")
         mkv.replace_subtitle(self.video, sub_track(self.video)["id"], NEW, self.cache)
         track_orig = mkv.orig_path(self.video, "eng")
         self.assertNotEqual(track_orig, backup)

@@ -125,6 +125,9 @@ _MARKERS = {
     "foreign": None,
     "orig": None,
     "original": None,
+    # The work files of this tool (syncfiles.py): "X.SYNC.en.srt", "X.SYNCED.en.srt".
+    "sync": None,
+    "synced": None,
 }
 
 # Scheidingstekens tussen stam en label en tussen de stukken van het label.
@@ -365,6 +368,8 @@ _CASES = [
     # pagina mogen und opleveren, en die lopen langs normalize().
     ("film.und.srt", None, "unmatched", {}),
     ("film.unknown.srt", None, "unmatched", {}),
+    ("film.SYNC.en.srt", "eng", "name", {}),
+    ("film.SYNCED.nl.forced.srt", "nld", "name", {"forced": True}),
     ("film.onbekend.srt", None, "unmatched", {}),
 ]
 

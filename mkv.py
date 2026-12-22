@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import List, Optional
 
 import lang
+import notify
 from subs import parse_srt, read_text, render_srt
 
 log = logging.getLogger("mkv")
@@ -67,6 +68,50 @@ class MkvLanguageUnknown(MkvError):
         self.reason = reason
         super().__init__(
             f"taal van {tag or '(geen label)'} kon niet vastgesteld worden ({reason})")
+
+
+class MkvInUse(MkvError):
+    """The video is being played (or, with on_unknown="refuse", that cannot be told): it
+    is not replaced. `device` is None when unknown."""
+
+    def __init__(self, path: str, device: Optional[str], detail: str = ""):
+        self.path = path
+        self.device = device
+        why = f"wordt afgespeeld op {device}" if device else f"niet te zeggen of het speelt ({detail})"
+        super().__init__(f"{Path(path).name} {why}; niet vervangen, origineel ongewijzigd")
+
+
+# fn(path) -> {"state": "playing"|"free"|"unknown", "device", "detail"}, see inuse.playing.
+# Injected so that this module needs no network and can be tested without it. None (no
+# check set) means no guard.
+_in_use_check = None
+
+
+def set_in_use_check(fn) -> None:
+    global _in_use_check
+    _in_use_check = fn
+
+
+def _guard_in_use(video: Path, on_unknown: str) -> None:
+    """Never replace a file under a player (2026-12-22): a player reading it with range
+    requests gets bytes of the new file at offsets of the old one.
+
+    on_unknown: what to do when the server cannot be asked. "refuse" for work nobody is
+    watching over (the queue, the bulk run); "proceed" for something the user just tapped."""
+    if _in_use_check is None:
+        return
+    r = _in_use_check(video)
+    if r["state"] == "playing":
+        log.warning("mkv guard: refused to replace %s, playing on %s; original untouched",
+                    video.name, r["device"])
+        raise MkvInUse(str(video), r["device"])
+    if r["state"] == "unknown":
+        if on_unknown == "refuse":
+            log.warning("mkv guard: Jellyfin unreachable (%s), cannot tell whether %s plays; "
+                        "not replaced, original untouched", r["detail"], video.name)
+            raise MkvInUse(str(video), None, r["detail"])
+        log.warning("mkv guard: Jellyfin unreachable (%s), cannot tell whether %s plays; "
+                    "going ahead because it was asked from the page", r["detail"], video.name)
 
 
 # Dezelfde lijst als browse() in app.py hanteert (blueprint, Veiligheid:
@@ -190,6 +235,7 @@ def identify(path: Path) -> dict:
             # "Taal: ... van het bestaande spoor"-regel in sync.html.
             "language_display": lang.display(code),
             "name": props.get("track_name"),
+            "uid": props.get("uid"),
             "default": bool(props.get("default_track")),
             "forced": bool(props.get("forced_track")),
             # Gemeten property-naam (mkvmerge -J op een spoor gemuxt met
@@ -226,7 +272,9 @@ def _cache_key(path: Path) -> str:
 
 def cache_path(cache_dir: Path, path: Path, track_id: int) -> Path:
     """CACHE_DIR/embedded/<sleutel>-t<id>.srt - blueprint §3, "Uithalen"."""
-    return cache_dir / "embedded" / f"{_cache_key(path)}-t{track_id}.srt"
+    # "-v2": versions before 2026-12-22 wrote straight to the final name, so a file without
+    # it may be half a track and is never read again.
+    return cache_dir / "embedded" / f"{_cache_key(path)}-t{track_id}-v2.srt"
 
 
 _GUI_PROGRESS = re.compile(r"#GUI#progress\s+(\d+)%")
@@ -389,19 +437,26 @@ def extract(path: Path, track_id: int, dest: Path, job: Optional[dict] = None) -
 
     dest.parent.mkdir(parents=True, exist_ok=True)
     codec_id = track["codec_id"]
-    if codec_id in _TEXT_CODECS:
-        _extract_track(path, track_id, dest, job)
-    else:
-        # ASS/SSA/WebVTT: eerst in eigen vorm uithalen, dan met ffmpeg naar srt.
-        # De .tmp-tussenstap staat in dezelfde map als dest (CACHE_DIR/embedded)
-        # en wordt hierna opgeruimd; hij is nooit het bestand dat de pagina ziet.
-        raw = dest.with_suffix(_CONVERT_EXT[codec_id])
+    # Never straight into dest: whoever sees dest takes it for the whole track, also after a
+    # full disk or a restart. A name of its own per call, so two extractions (service and
+    # convert.py) cannot write into each other's file.
+    done = dest.with_name(f".{uuid.uuid4().hex[:12]}.part.srt")
+    raw = done if codec_id in _TEXT_CODECS else done.with_suffix(_CONVERT_EXT[codec_id])
+    try:
         _extract_track(path, track_id, raw, job)
-        job["phase"] = "omzetten"
-        try:
-            _convert_to_srt(raw, dest, path.name)
-        finally:
-            raw.unlink(missing_ok=True)
+        if raw != done:
+            # ASS/SSA/WebVTT: first in their own form, then ffmpeg to srt.
+            job["phase"] = "omzetten"
+            _convert_to_srt(raw, done, path.name)
+        if not done.is_file():
+            raise MkvError(f"spoor {track_id} van {path.name} uithalen leverde geen bestand op")
+        os.replace(done, dest)
+    except OSError as e:
+        raise MkvError(f"spoor {track_id} van {path.name} kon niet uitgehaald worden: "
+                       f"{e.strerror or e}") from e
+    finally:
+        raw.unlink(missing_ok=True)
+        done.unlink(missing_ok=True)
     return dest
 
 
@@ -906,10 +961,10 @@ def submit_extract(path: Path, track_id: int, cache_dir: Path) -> dict:
         # grendel (blueprint §3, "Uithalen": "een tweede keer openen van
         # hetzelfde bestand is gratis").
         job = _new_job("extract", path)
-        job["state"] = "done"
         job["percent"] = 100
         job["cues"] = parse_srt(read_text(dest), source=str(dest))
         job["finished"] = _now()
+        job["state"] = "done"
         with _LOCK:
             _DONE.append(job)
         log.info("uithalen (cache): %s spoor %s -> %d cues", path.name, track_id, len(job["cues"]))
@@ -948,26 +1003,26 @@ def _run_extract_job(job: dict, path: Path, track_id: int, dest: Path,
         job["cues"] = parse_srt(read_text(dest), source=str(dest))
         job["percent"] = 100
         job["phase"] = None
-        job["state"] = "done"
         job["finished"] = _now()
         log.info("uithalen klaar: %s spoor %s, %d cues", path.name, track_id, len(job["cues"]))
+        job["state"] = "done"
     except MkvError as e:
-        job["state"] = "error"
         job["error"] = str(e)
         job["phase"] = None
         job["finished"] = _now()
         log.error("uithalen mislukt: %s spoor %s: %s", path.name, track_id, e)
+        job["state"] = "error"
     except Exception as e:
         # Een onverwachte fout (bug, niet een MkvError) mag de taak niet
         # stilzwijgend op "running" laten hangen - blueprint, Werking bij
         # fouten: "een fout wordt afgehandeld of doorgegeven, nooit
         # stilzwijgend genegeerd". exc_info zodat de traceback in het
         # journaal staat, niet alleen "onverwachte fout".
-        job["state"] = "error"
         job["error"] = f"onverwachte fout: {e}"
         job["phase"] = None
         job["finished"] = _now()
         log.exception("uithalen: onverwachte fout op %s spoor %s", path.name, track_id)
+        job["state"] = "error"
     finally:
         file_lock.release()
         with _LOCK:
@@ -1013,14 +1068,14 @@ def _run_task_job(job: dict, work, file_lock: "_FileLock") -> None:
     try:
         work(job)
         job["percent"] = 100
+        job["phase"], job["finished"] = None, _now()
         job["state"] = "done"
     except Exception as e:  # noqa: BLE001 - zelfde afspraak als de andere taken: nooit stil op "running" blijven
-        job["state"] = "error"
         job["error"] = str(e) or type(e).__name__
         log.exception("%s: taak mislukt op %s", job["kind"], Path(job["path"]).name)
+        job["phase"], job["finished"] = None, _now()
+        job["state"] = "error"
     finally:
-        job["phase"] = None
-        job["finished"] = _now()
         file_lock.release()
         with _LOCK:
             if _CURRENT is job:
@@ -1046,22 +1101,33 @@ _ORPHAN_SUFFIXES = (".syncpart", ".syncold")
 
 
 def _cleanup_orphans(directory: Path) -> None:
-    """Stap 4: brokken en achtergebleven .syncold-bestanden van een gecrashte
-    eerdere run opruimen. Alleen in deze ene map (geen wandeling over de hele
-    share) en alleen ouder dan 6 uur."""
-    now = time.time()
+    """Step 4: left-overs of a replacement that was cut off (.syncpart, .syncold). Only in
+    this one folder, never a walk over the share. Whoever calls this holds the task lock.
+
+    When the video they belong to is MISSING, they may be the only copy: then nothing is
+    removed, at any age. A .syncold that reads as an MKV is the original and is put back."""
     try:
-        entries = list(directory.iterdir())
+        entries = sorted(directory.iterdir())
     except OSError as e:
         log.warning("kon %s niet doorzoeken op verweesde brokken: %s", directory, e)
         return
-    for f in entries:
-        if not (f.name.startswith(".") and f.name.endswith(_ORPHAN_SUFFIXES)):
+    left = [(f, directory / f.name[1:-len(suffix)], suffix)
+            for suffix in _ORPHAN_SUFFIXES for f in entries
+            if f.name.startswith(".") and f.name.endswith(suffix)]
+    # decided before anything is put back: what was the only copy a moment ago stays
+    missing = {target for _, target, _ in left if not os.path.lexists(target)}
+    for target in sorted(missing):
+        mine = [(f, suffix) for f, t, suffix in left if t == target]
+        if not any(suffix == ".syncold" and _put_back(f, target) for f, suffix in mine):
+            _report_only_copy([f for f, _ in mine], target)
+    now = time.time()
+    for f, target, suffix in left:
+        if target in missing:
             continue
         try:
-            age = now - f.stat().st_mtime
+            age = now - f.lstat().st_mtime
         except OSError:
-            continue  # verdwenen tussen iterdir() en stat() - niets te ruimen
+            continue  # gone between iterdir() and lstat()
         if age < _ORPHAN_MAX_AGE_S:
             continue
         try:
@@ -1069,6 +1135,60 @@ def _cleanup_orphans(directory: Path) -> None:
             log.warning("verweesd brok opgeruimd: %s (%.1f uur oud)", f, age / 3600)
         except OSError as e:
             log.warning("kon verweesd brok %s niet opruimen: %s", f, e)
+
+
+def _put_back(old: Path, target: Path) -> bool:
+    """The service stopped between the two renames of _atomic_replace (or both failed): the
+    video is gone and its original is `old`."""
+    if old.is_symlink() or not old.is_file() or target.suffix.lower() != ".mkv":
+        return False
+    # The new file is only renamed away from its .syncpart name when the swap succeeds. A
+    # .syncold without one is what was left after a success (or the video was renamed or
+    # removed since): putting that back would bring an old video to life.
+    chunk = old.with_name(old.name[:-len(".syncold")] + ".syncpart")
+    if not chunk.is_file():
+        return False
+    try:
+        if not identify(old)["tracks"]:
+            return False
+        # link, not rename: it fails instead of overwriting a video that appeared meanwhile
+        os.link(old, target)
+    except (MkvError, OSError) as e:
+        log.error("kon %s niet terugzetten als %s: %s", old, target.name, e)
+        return False
+    try:
+        old.unlink()
+    except OSError as e:
+        log.warning("%s staat terug, maar %s kon niet weg: %s", target.name, old.name, e)
+    log.warning("vervanging was halverwege afgebroken: %s teruggezet als %s", old, target.name)
+    notify.notify_ha(f"Een afgebroken vervanging is hersteld: {target.name} stond als {old.name} en is "
+                     f"teruggezet in {target.parent.name}.", False)
+    return True
+
+
+def _report_only_copy(left: List[Path], target: Path) -> None:
+    names = " en ".join(f.name for f in left)
+    log.error("%s ontbreekt; %s blijft staan (mogelijk de enige kopie), kijk dit met de hand na",
+              target, names)
+    notify.notify_once(
+        "orphan-" + hashlib.sha1(os.fsencode(target)).hexdigest()[:8],
+        f"{target.name} ontbreekt in {target.parent.name}, maar {names} staat er nog. Niets is "
+        f"gewist. Eerst: die map bekijken en het bestand met de hand terugzetten.")
+
+
+def tidy(directory: Path, cache_dir: Path) -> None:
+    """_cleanup_orphans from outside a task: only when nothing is running, because a running
+    replacement has the video under its .syncold name for a moment."""
+    lock = _FileLock(cache_dir)
+    try:
+        lock.acquire(str(directory))
+    except (MkvBusy, OSError) as e:
+        log.info("left-overs in %s not looked at now (%s)", directory, e)
+        return
+    try:
+        _cleanup_orphans(directory)
+    finally:
+        lock.release()
 
 
 class MkvCatastrophic(MkvError):
@@ -1131,7 +1251,7 @@ def _atomic_replace(chunk: Path, target: Path) -> None:
 
 def _execute_transaction(source: Path, target: Path, drop_track_ids: List[int],
                          add_srt: Optional[Path], label: dict, cache_dir: Path,
-                         job: dict) -> None:
+                         job: dict, on_unknown: str = "proceed") -> None:
     """De volledige vervangingsvolgorde, stappen 1-10 (blueprint, Opbouw §3).
 
     `source` is het bestand dat gelezen wordt, `target` waar het resultaat
@@ -1181,6 +1301,9 @@ def _execute_transaction(source: Path, target: Path, drop_track_ids: List[int],
 
     # 4. Verweesde brokken opruimen.
     _cleanup_orphans(source.parent)
+
+    # First check, before minutes of muxing for nothing.
+    _guard_in_use(source, on_unknown)
 
     orig_info = identify(source)
     chunk = source.parent / f".{source.name}.syncpart"
@@ -1235,6 +1358,8 @@ def _execute_transaction(source: Path, target: Path, drop_track_ids: List[int],
                 f"halve vorige run). origineel ongewijzigd.")
 
         chunk_size = chunk.stat().st_size
+        # Second check, right before the swap: playback may have started while muxing.
+        _guard_in_use(source, on_unknown)
         try:
             _atomic_replace(chunk, target)
         except MkvCatastrophic:
@@ -1260,24 +1385,60 @@ def _execute_transaction(source: Path, target: Path, drop_track_ids: List[int],
     finally:
         # 10. Het brok verwijderen als het er nog ligt; het cache-srt'je laten
         #     staan (goedkoop, wordt 's nachts opgeruimd).
-        if not skip_chunk_cleanup:
+        # Never when the video is missing (interrupted between the two renames): the chunk
+        # then shows that the swap never happened, and the .syncold may be put back.
+        if not skip_chunk_cleanup and (os.path.lexists(target) or os.path.lexists(source)):
             chunk.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- het origineel bewaren
 
 def orig_path(video: Path, language: str, forced: bool = False, hearing_impaired: bool = False) -> Path:
-    """Where the original of an embedded subtitle track is kept: next to the video, named
+    """Where the original of an embedded subtitle track is kept (the CURRENT one, see
+    _orig_copies; it need not exist): next to the video, named
     after what identifies the track (language, forced, SDH) and not after its track number,
     because the number changes with every replacement (the new track is written last).
 
-    The ending is `.mkvtrack.orig` and NOT `.srt.orig`: `subs.write_srt` backs a loose
-    `<video>.eng.srt` up as `<video>.eng.srt.orig`, and with the same name the one written
-    first would win and the other original would be lost. A backup of a srt always ends in
+    The ending is `.mkvtrack.orig` and NOT `.srt.orig`: earlier versions backed a loose
+    `<video>.eng.srt` up as `<video>.eng.srt.orig` before overwriting it (those files are still
+    on disk), and with the same name the one written first would win and the other original would be lost. A backup of a srt always ends in
     `.srt.orig`, so this name can never collide with it. `find_srts` only lists names ending
     in `.srt`, so Jellyfin and the page never offer it as a subtitle of its own."""
-    tags = "".join((f".{language}", ".forced" if forced else "", ".sdh" if hearing_impaired else ""))
-    return video.with_name(f"{video.stem}{tags}.mkvtrack.orig")
+    import syncfiles        # not at the top: syncfiles imports this module
+    tags = _orig_tags(language, forced, hearing_impaired)
+    kept = _orig_copies(video, tags)[-1]
+    unsure = _orig_copies(video, tags + _UNSURE)[-1]
+    if os.path.lexists(kept) and not (os.path.lexists(unsure)
+                                      and syncfiles.release_state(video, kept.name) == "stale"):
+        return kept
+    return unsure if os.path.lexists(unsure) else kept
+
+
+# A copy of a track that carries our own name: it may be an original (the convert button
+# names its tracks "... sync") or our own edited text. The page says that it is not certain.
+_UNSURE = ".unsure"
+_UNSURE_RE = re.compile(r"\.unsure(\.\d+)?\.mkvtrack\.orig$")
+
+
+def is_unsure_copy(path: Path) -> bool:
+    return bool(_UNSURE_RE.search(path.name)) and path.is_file()
+
+
+def _orig_tags(language: str, forced, hearing_impaired) -> str:
+    return "".join((f".{language}", ".forced" if forced else "", ".sdh" if hearing_impaired else ""))
+
+
+def _orig_copies(video: Path, tags: str) -> List[Path]:
+    """[name of the first original, then the numbered ones in order]. A new release under the
+    same file name gets `...<tags>.2.mkvtrack.orig` and so on; the highest is the current one."""
+    first = video.with_name(f"{video.stem}{tags}.mkvtrack.orig")
+    pattern = re.compile(re.escape(video.stem + tags) + r"\.(\d+)\.mkvtrack\.orig")
+    try:
+        found = sorted((int(m.group(1)), name) for name in os.listdir(video.parent)
+                       if (m := pattern.fullmatch(name)))
+    except OSError:
+        found = []
+    return [first] + [video.with_name(name) for _, name in found]
 
 
 def track_orig_path(video: Path, track: dict) -> Path:
@@ -1288,18 +1449,24 @@ def track_orig_path(video: Path, track: dict) -> Path:
 
 
 def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
-    """Before the FIRST replacement of a track: keep the track as it is now as its
-    `.orig`, unless there already is one. The replacement throws the old track away, so
-    without this "start again from the original" (blueprint 2026-12-18, step 1) has
-    nothing to start from. Failing here stops the replacement: better no save than a save
-    that cannot be undone. Returns the path of the `.orig`.
+    """Before a track that is not ours is replaced: keep it as `.orig`. The replacement
+    throws the old track away, so without this "start again from the original" (blueprint
+    2026-12-18, step 1) has nothing to start from. Failing here stops the replacement: better
+    no save than a save that cannot be undone. Returns the path of the current `.orig`.
 
-    Written to a part file next to it and renamed, so a `.orig` is either complete or absent."""
-    dest = track_orig_path(path, track)
-    if dest.exists() or dest.is_symlink():
-        return dest
-    if dest.parent != path.parent:
-        raise MkvError(f"het pad van het origineel ({dest}) ligt niet naast {path.name}")
+    A track that carries our own name is skipped when there is another copy to start from (a
+    `.orig`, SYNC or loose subtitle); else it is kept as `...unsure.mkvtrack.orig`. An
+    existing `.orig` is never written again: when the track differs from it the new one is
+    kept as well, under the next number. Written to a part file and renamed, so a `.orig`
+    is either complete or absent."""
+    import syncfiles        # not at the top: syncfiles imports this module
+    current = track_orig_path(path, track)
+    own = syncfiles.is_own_track(track)
+    key = syncfiles.key_of_track(track)
+    if own and key is not None and syncfiles.has_original_copy(path, key):
+        return current
+    if current.parent != path.parent:
+        raise MkvError(f"het pad van het origineel ({current}) ligt niet naast {path.name}")
     # The page has normally extracted the track already; the cache key contains the
     # modification time of the video, so a cached file is never from an older version.
     src = cache_path(cache_dir, path, track["id"])
@@ -1310,11 +1477,26 @@ def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
     if not cues:
         raise MkvError(f"spoor {track['id']} van {path.name} heeft geen leesbare cues; "
                        f"het origineel is niet bewaard en er is niets vervangen")
-    part = dest.with_name(dest.name + ".part")
+    dest = current
+    # not the track number in the name: it changes with every replacement
+    part = path.with_name(f".orig-{uuid.uuid4().hex[:12]}.part")
     try:
+        if current.is_file() and parse_srt(read_text(current), source=str(current)) == cues:
+            syncfiles.note_release(path, current.name)
+            return current
+        tags = _orig_tags(track["language"], track["forced"], track["hearing_impaired"])
+        tags += _UNSURE if own else ""
+        copies = _orig_copies(path, tags)
+        dest = copies[-1]
+        if os.path.lexists(dest):
+            tail = dest.name[:-len(".mkvtrack.orig")].rsplit(".", 1)[-1]
+            number = int(tail) + 1 if tail.isdigit() else 2
+            dest = path.with_name(f"{path.stem}{tags}.{number}.mkvtrack.orig")
+            if os.path.lexists(dest):
+                raise MkvError(f"{dest.name} bestaat al; niets vervangen")
         shutil.copyfile(src, part)
         os.chmod(part, 0o644)
-        if len(parse_srt(read_text(part), source=str(part))) != len(cues):
+        if parse_srt(read_text(part), source=str(part)) != cues:
             raise MkvError(f"het bewaarde origineel van {path.name} wijkt af van het spoor; niets vervangen")
         os.replace(part, dest)
     except OSError as e:
@@ -1322,6 +1504,7 @@ def keep_original(path: Path, track: dict, cache_dir: Path, job: dict) -> Path:
                        f"{e.strerror or e}. Er is niets vervangen.") from e
     finally:
         part.unlink(missing_ok=True)
+    syncfiles.note_release(path, dest.name)
     log.info("origineel bewaard: %s (%d cues, spoor %s)", dest.name, len(cues), track["id"])
     return dest
 
@@ -1341,7 +1524,8 @@ def sync_name(name: str) -> str:
 
 
 def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Path,
-                     language: Optional[str] = None, job: Optional[dict] = None) -> dict:
+                     language: Optional[str] = None, job: Optional[dict] = None,
+                     on_unknown: str = "proceed", track_name_fn=None) -> dict:
     """Vervangt tekstspoor track_id in path door cues (kind "replace-sub").
 
     language=None laat taal, spoornaam en de default/forced/hearing-impaired-
@@ -1373,7 +1557,8 @@ def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Pat
 
     label = {
         "language": lang_code,
-        "track_name": sync_name(track["name"] or lang.display(lang_code)),
+        # None: the "… sync" name of the convert button; the queue passes syncfiles.own_track_name.
+        "track_name": (track_name_fn or sync_name)(track["name"] or lang.display(lang_code)),
         "default": track["default"],
         "forced": track["forced"],
         "hearing_impaired": track["hearing_impaired"],
@@ -1393,12 +1578,13 @@ def replace_subtitle(path: Path, track_id: int, cues: List[dict], cache_dir: Pat
              "" if language is None else " (opgegeven)")
 
     keep_original(path, track, cache_dir, job)
-    _execute_transaction(path, path, [track_id], add_srt, label, cache_dir, job)
+    _execute_transaction(path, path, [track_id], add_srt, label, cache_dir, job, on_unknown)
     return {"path": str(path), "track_id": track_id, "language": lang_code}
 
 
 def submit_replace_subtitle(path: Path, track_id: int, cues: List[dict],
-                            cache_dir: Path, language: Optional[str] = None) -> dict:
+                            cache_dir: Path, language: Optional[str] = None,
+                            on_unknown: str = "proceed", track_name_fn=None) -> dict:
     """Start het vervangen van een tekstspoor als achtergrondtaak. Zelfde
     grendel als submit_extract(): hoogstens één taak tegelijk, van welke soort
     ook (blueprint §3, "Taken")."""
@@ -1437,41 +1623,54 @@ def submit_replace_subtitle(path: Path, track_id: int, cues: List[dict],
         _CURRENT = job
 
     threading.Thread(target=_run_replace_job,
-                     args=(job, path, track_id, cues, cache_dir, language, file_lock),
+                     args=(job, path, track_id, cues, cache_dir, language, file_lock, on_unknown, track_name_fn),
                      daemon=True, name=f"mkv-replace-{job['id'][:8]}").start()
     return dict(job)
 
 
+def _job_in_use(job: dict, e: "MkvInUse") -> None:
+    """Not a failure: the queue tries again later, so no ERROR (the guard already logged a WARN)."""
+    job["error"] = str(e)
+    job["in_use"] = True
+    job["phase"] = None
+    job["finished"] = _now()
+    job["state"] = "error"
+
+
 def _run_replace_job(job: dict, path: Path, track_id: int, cues: List[dict],
                      cache_dir: Path, language: Optional[str],
-                     file_lock: "_FileLock") -> None:
+                     file_lock: "_FileLock", on_unknown: str = "proceed", track_name_fn=None) -> None:
     global _CURRENT
     job["state"] = "running"
     job["phase"] = "voorbereiden"
     try:
-        result = replace_subtitle(path, track_id, cues, cache_dir,
-                                  language=language, job=job)
+        result = replace_subtitle(path, track_id, cues, cache_dir, language=language, job=job,
+                                  on_unknown=on_unknown, track_name_fn=track_name_fn)
         job["percent"] = 100
         job["phase"] = None
-        job["state"] = "done"
         job["finished"] = _now()
         job["result"] = result
         log.info("vervangen klaar: %s spoor %s", path.name, track_id)
+        job["state"] = "done"
+    except MkvInUse as e:
+        _job_in_use(job, e)
     except MkvError as e:
-        job["state"] = "error"
+        job["catastrophic"] = isinstance(e, MkvCatastrophic)
         job["error"] = str(e)
         log.error("vervangen mislukt (fase %s) op %s spoor %s: %s",
                  job.get("phase"), path.name, track_id, e)
         job["phase"] = None
         job["finished"] = _now()
+        job["state"] = "error"
     except Exception as e:
         # Zelfde afspraak als _run_extract_job: een bug mag de taak niet
         # stilzwijgend op "running" laten hangen.
-        job["state"] = "error"
         job["error"] = f"onverwachte fout: {e}"
         job["phase"] = None
         job["finished"] = _now()
+        job["unexpected"] = True
         log.exception("vervangen: onverwachte fout op %s spoor %s", path.name, track_id)
+        job["state"] = "error"
     finally:
         file_lock.release()
         with _LOCK:
@@ -1620,7 +1819,8 @@ def _log_ingest_language(language: Optional[str], plan: dict, srt: Path) -> None
 
 
 def ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = None,
-          drop_srt: bool = False, force: bool = False, job: Optional[dict] = None) -> dict:
+          drop_srt: bool = False, force: bool = False, job: Optional[dict] = None,
+          on_unknown: str = "proceed", track_name_fn=None) -> dict:
     """Bouwt een MKV met srt erin - hetzij een bestaand MKV waar de srt bij
     komt, hetzij een AVI/MP4 dat wordt omgezet (blueprint §3b: "één handeling,
     niet twee" - convert.py roept straks exact deze functie aan, dus alle
@@ -1647,14 +1847,16 @@ def ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = No
         # mkvmerge-aanroep, geen brok, geen wijziging - alleen een taak die
         # meteen "done" is met het resultaat erin.
         log.info("ingest overgeslagen: %s", plan["skip"]["reason"])
-        job["state"] = "done"
         job["percent"] = 100
         job["result"] = {**plan["skip"], "skipped": True}
         job["finished"] = _now()
+        job["state"] = "done"
         return job["result"]
 
     label = plan["label"]
     target = plan["target"]
+    if track_name_fn is not None:
+        label = {**label, "track_name": track_name_fn(lang.display(label["language"]))}
 
     # De srt die de mux in gaat wordt altijd door onszelf geschreven met
     # render_srt (blueprint §3, "Muxen"): lost de tekensetvraag in één keer op
@@ -1670,7 +1872,10 @@ def ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = No
              video.name, srt.name, target.name, len(cues), label["language"],
              " forced" if label["forced"] else "", " default" if label["default"] else "")
 
-    _execute_transaction(video, target, [], add_srt, label, cache_dir, job)
+    _execute_transaction(video, target, [], add_srt, label, cache_dir, job, on_unknown)
+    import syncfiles        # not at the top: syncfiles imports this module
+    syncfiles.note_release(target, "added:" + syncfiles.key_str(syncfiles.Key(
+        label["language"], bool(label["forced"]), bool(label.get("hearing_impaired")))))
 
     if drop_srt:
         try:
@@ -1689,7 +1894,8 @@ def ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = No
 
 
 def submit_ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = None,
-                  drop_srt: bool = False, force: bool = False) -> dict:
+                  drop_srt: bool = False, force: bool = False,
+                  on_unknown: str = "proceed", track_name_fn=None) -> dict:
     """Start het inbouwen/omzetten als achtergrondtaak. Zelfde grendel als
     submit_extract()/submit_replace_subtitle(): hoogstens één taak tegelijk,
     van welke soort ook (blueprint §3, "Taken").
@@ -1732,21 +1938,43 @@ def submit_ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[st
         # voorcontrole IS de volledige afhandeling van deze poging.
         _log_ingest_language(language, plan, srt)
         log.info("ingest overgeslagen: %s", plan["skip"]["reason"])
-        job["state"] = "done"
         job["percent"] = 100
         job["result"] = {**plan["skip"], "skipped": True}
         job["finished"] = _now()
+        job["state"] = "done"
         with _LOCK:
             _DONE.append(job)
         return dict(job)
 
     threading.Thread(target=_run_ingest_job,
-                     args=(job, video, srt, cache_dir, language, drop_srt, force, file_lock),
+                     args=(job, video, srt, cache_dir, language, drop_srt, force, file_lock, on_unknown,
+                           track_name_fn),
                      daemon=True, name=f"mkv-ingest-{job['id'][:8]}").start()
     return dict(job)
 
 
-def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
+def _tracks_for_key(tracks: List[dict], language: str, forced: bool, hearing_impaired: bool) -> List[dict]:
+    """The text tracks that embedding a srt with this key would replace. One place, so that
+    saving (embed_plan) and the queue (submit_embed_srt) never decide differently."""
+    return [t for t in tracks
+            if t["type"] == "subtitles" and t["editable"] is not False
+            and _same_sub_key(t["language"], t["forced"], language, forced)
+            and bool(t["hearing_impaired"]) == bool(hearing_impaired)]
+
+
+def embed_plan(video: Path, key) -> dict:
+    """What embedding a subtitle with this key (language, forced, sdh) would do, without
+    doing it: {"matches": [tracks], "ass_loss": bool}. ass_loss: the one track it replaces
+    is ASS/SSA, so its styling would be gone for good. Judged by the track that is there
+    now: a kept `.orig` holds the srt conversion only, and may date from a refused or failed
+    replacement."""
+    matches = _tracks_for_key(identify(video)["tracks"], *key)
+    return {"matches": matches,
+            "ass_loss": len(matches) == 1 and matches[0]["codec_id"] in ("S_TEXT/ASS", "S_TEXT/SSA")}
+
+
+def submit_embed_srt(video: Path, srt: Path, cache_dir: Path, *, track_name_fn=None,
+                     on_unknown: str = "proceed") -> dict:
     """Puts a saved loose srt into the MKV as a track, as a background task: replaces the
     track with the same (language, forced) key if there is one, else adds one. This is
     what "every subtitle is embedded when saved" needs; `ingest` alone would skip when a
@@ -1760,10 +1988,7 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
     # force=True: we want the plan (language, forced) and not the "already there" skip.
     plan = _resolve_ingest(video, srt, None, True)
     label = plan["label"]
-    existing = [t for t in identify(video)["tracks"]
-                if t["type"] == "subtitles" and t["editable"] is not False
-                and _same_sub_key(t["language"], t["forced"], label["language"], label["forced"])
-                and bool(t["hearing_impaired"]) == bool(label.get("hearing_impaired"))]
+    existing = embed_plan(video, (label["language"], label["forced"], label.get("hearing_impaired")))["matches"]
     if len(existing) > 1:
         # Two tracks with the same language, forced and SDH: guessing would replace
         # (and throw away) the wrong one.
@@ -1776,43 +2001,48 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path) -> dict:
         if not cues:
             raise MkvError(f"{srt.name} bevat geen leesbare cues; niets ingebed")
         log.info("inbedden: %s vervangt spoor %s van %s", srt.name, existing[0]["id"], video.name)
-        return submit_replace_subtitle(video, existing[0]["id"], cues, cache_dir)
+        return submit_replace_subtitle(video, existing[0]["id"], cues, cache_dir, on_unknown=on_unknown,
+                                       track_name_fn=track_name_fn)
     log.info("inbedden: %s wordt een nieuw spoor in %s", srt.name, video.name)
     # force=True: the check above already decided that no track matches on language, forced
     # AND SDH; ingest's own skip knows no SDH flag and would drop a SDH srt next to a plain
     # track of the same language.
-    return submit_ingest(video, srt, cache_dir, force=True)
+    return submit_ingest(video, srt, cache_dir, force=True, on_unknown=on_unknown, track_name_fn=track_name_fn)
 
 
 def _run_ingest_job(job: dict, video: Path, srt: Path, cache_dir: Path,
                     language: Optional[str], drop_srt: bool, force: bool,
-                    file_lock: "_FileLock") -> None:
+                    file_lock: "_FileLock", on_unknown: str = "proceed", track_name_fn=None) -> None:
     global _CURRENT
     job["state"] = "running"
     job["phase"] = "voorbereiden"
     try:
         result = ingest(video, srt, cache_dir, language=language, drop_srt=drop_srt,
-                        force=force, job=job)
+                        force=force, job=job, on_unknown=on_unknown, track_name_fn=track_name_fn)
         job["percent"] = 100
         job["phase"] = None
-        job["state"] = "done"
         job["finished"] = _now()
         job["result"] = result
         log.info("ingest klaar: %s", result.get("path"))
+        job["state"] = "done"
+    except MkvInUse as e:
+        _job_in_use(job, e)
     except MkvError as e:
-        job["state"] = "error"
+        job["catastrophic"] = isinstance(e, MkvCatastrophic)
         job["error"] = str(e)
         log.error("ingest mislukt (fase %s) op %s: %s", job.get("phase"), video.name, e)
         job["phase"] = None
         job["finished"] = _now()
+        job["state"] = "error"
     except Exception as e:
         # Zelfde afspraak als _run_extract_job/_run_replace_job: een bug mag
         # de taak niet stilzwijgend op "running" laten hangen.
-        job["state"] = "error"
         job["error"] = f"onverwachte fout: {e}"
         job["phase"] = None
         job["finished"] = _now()
+        job["unexpected"] = True
         log.exception("ingest: onverwachte fout op %s", video.name)
+        job["state"] = "error"
     finally:
         file_lock.release()
         with _LOCK:

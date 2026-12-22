@@ -34,8 +34,10 @@ import time
 from pathlib import Path
 from typing import Iterator, List, Optional, Tuple
 
+import inuse
 import lang
 import mkv
+import syncfiles
 from notify import notify_ha as _notify_ha  # verhuisd naar notify.py (blueprint 2026-12-16, stap 10)
 from paths import allowed_roots, resolve_in_roots
 from subs import find_srts
@@ -55,7 +57,7 @@ def _setup_logging() -> None:
     levels = {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"}
     want = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
     logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s %(message)s")
-    for name in ("subs", "paths", "lang", "mkv", "convert", "notify"):
+    for name in ("subs", "paths", "lang", "mkv", "convert", "notify", "syncfiles", "inuse"):
         logging.getLogger(name).setLevel(want if want in levels else "INFO")
     if want not in levels:
         log.warning("LOG_LEVEL %r is onbekend, INFO gebruikt", want[:20])
@@ -280,6 +282,21 @@ def _group_videos(roots: List[Path]) -> Iterator[Tuple[Path, List[dict]]]:
             yield video, find_srts(video)
 
 
+def _split_work_files(srt_items: List[dict]) -> Tuple[List[dict], List[dict]]:
+    """(originals, SYNC/SYNCED). The bulk run is for originals: embedding a work file of the
+    page would put a second copy of the same subtitle in the video."""
+    work = [s for s in srt_items if s["role"] != syncfiles.ORIGINAL]
+    return [s for s in srt_items if s["role"] == syncfiles.ORIGINAL], work
+
+
+def _work_row(video: Path, srt_item: dict) -> dict:
+    return {"video": video, "container": video.suffix.lower().lstrip("."), "srt_name": srt_item["name"],
+            "srt_path": Path(srt_item["path"]), "language": srt_item["language"] or "-",
+            "origin": srt_item["lang_origin"], "lang_source": srt_item["lang_source"],
+            "outcome": "skip-workfile", "action_text": "overslaan: werkbestand van sync",
+            "plan": None, "lang_override": None}
+
+
 def _group_baseline_tracks(video: Path) -> Optional[List[Tuple[str, bool]]]:
     """Bestaande tekstsporen van `video` vóór deze run, als (taal, forced)-
     paren - dezelfde selectie als mkv._resolve_ingest() voor zijn eigen
@@ -425,6 +442,11 @@ def _evaluate_group(video: Path, srt_items: List[dict], requested_lang: Optional
     ervan, en dat is precies waarom scan/proefrun en --apply hier twee
     (verwant, maar niet identieke) code-paden hebben.
     """
+    srt_items, work = _split_work_files(srt_items)
+    if work:
+        skipped = [_work_row(video, s) for s in work]
+        return (_evaluate_group(video, srt_items, requested_lang, force) if srt_items else []) + skipped
+
     if not srt_items:
         return [_evaluate(video, None, requested_lang, force)]
 
@@ -538,7 +560,7 @@ def cmd_scan(args: argparse.Namespace) -> None:
     # r["video"] (keuringsbevinding MATIG 2): een geketende rij toont daar
     # bewust het (voorspelde) NIEUWE pad van de video, dus tellen op die
     # kolom zou dezelfde video als film.avi én als film.mkv meetellen.
-    srt_rows = [r for r in rows if r["outcome"] != "no-srt"]
+    srt_rows = [r for r in rows if r["outcome"] not in ("no-srt", "skip-workfile")]
     none_n = sum(1 for r in srt_rows if r["lang_source"] == "none")
     unmatched_n = sum(1 for r in srt_rows if r["lang_source"] == "unmatched")
     ambiguous_n = sum(1 for r in srt_rows if r["lang_source"] == "ambiguous")
@@ -618,7 +640,7 @@ def _handle_row(row: dict, args: argparse.Namespace, cache_dir: Path,
         stats.skipped += 1
         stats.skipped_unknown += 1
         return None
-    if outcome == "skip-existing":
+    if outcome in ("skip-existing", "skip-workfile"):
         stats.skipped += 1
         return None
     if outcome in ("refuse", "error"):
@@ -675,7 +697,14 @@ def _handle_row(row: dict, args: argparse.Namespace, cache_dir: Path,
         # gevonden taal mag --lang nooit overschrijven.
         result = mkv.ingest(row["video"], row["srt_path"], cache_dir,
                             language=row["lang_override"], drop_srt=args.drop_srt,
-                            force=args.force)
+                            force=args.force, on_unknown="refuse")
+    except mkv.MkvInUse as e:
+        # Not a failure: nothing was touched and a later run picks it up.
+        stats.skipped += 1
+        why = f"speelt af op {e.device}" if e.device else "niet te zeggen of het speelt (Jellyfin)"
+        print(f"{row['video']}: overgeslagen: {why}")
+        log.info("%s: overgeslagen: %s", row["video"], why)
+        return None
     except mkv.MkvError as e:
         stats.failed += 1
         log.error("ingest mislukt op %s: %s", row["video"], e)
@@ -738,6 +767,12 @@ def _run_group_apply(video: Path, srt_items: List[dict], args: argparse.Namespac
     identify()-aanroep daarop is betrouwbaarder dan raden - vandaar dat dit
     NIET dezelfde weg volgt als _evaluate_group() (scan/proefrun).
     """
+    srt_items, work = _split_work_files(srt_items)
+    for srt_item in work:
+        _handle_row(_work_row(video, srt_item), args, cache_dir, stats)
+    if work and not srt_items:
+        return
+
     if not srt_items:
         row = _evaluate(video, None, args.lang, args.force)
         _handle_row(row, args, cache_dir, stats)
@@ -765,6 +800,7 @@ def _run_group_apply(video: Path, srt_items: List[dict], args: argparse.Namespac
 
 
 def cmd_run(args: argparse.Namespace) -> None:
+    mkv.set_in_use_check(inuse.playing)
     roots = _resolve_roots(args.roots)
     if args.lang is not None and lang.normalize(args.lang) is None:
         print(f"FOUT: onbekende taalcode --lang {args.lang!r}", file=sys.stderr)

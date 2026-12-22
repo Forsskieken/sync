@@ -10,7 +10,6 @@ gaan als gewone uitzonderingen naar boven.
 
 import logging
 import re
-import shutil
 from pathlib import Path
 from typing import List, Optional
 
@@ -121,8 +120,6 @@ _TRAIL = re.compile(r"\n\s*\Z")
 def render_srt(cues: List[dict], source: str = "") -> str:
     """Bouwt de srt-tekst. Klapt lege regels binnen een cue in tot één overgang.
 
-    Apart van write_srt omdat mkv.py de tekst rechtstreeks nodig heeft: die weg
-    schrijft een werkbestand in de cache en wil daar geen .orig-backup naast.
     `source` staat alleen in de WARN-regel; zonder die naam is bij een bulkrun
     achteraf niet te zeggen om welk bestand het ging.
     """
@@ -172,21 +169,12 @@ def render_srt(cues: List[dict], source: str = "") -> str:
     return "\n".join(blocks)
 
 
-def write_srt(path: Path, cues: List[dict]) -> Path:
-    """Schrijft de srt. Maakt eenmalig een .orig backup."""
-    backup = path.with_name(path.name + ".orig")
-    if not backup.exists():
-        shutil.copy2(path, backup)
-    path.write_text(render_srt(cues, source=str(path)), encoding="utf-8")
-    return backup
-
-
 # ---------------------------------------------------------------- srt's zoeken
 
 # Release groups (RARBG and others) put subtitles in a sub folder: "Subs/2_English.srt" for a
 # film, "Subs/<episode stem>/2_English.srt" for a series. Neither the tool nor Jellyfin found
-# those (found 2026-12-21). They are listed as "found in Subs" and only adopted (copied
-# next to the video under a proper name) when saved; the original is never touched.
+# those (2026-12-21). They are listed as "found in Subs"; SYNC and SYNCED are written next to
+# the video, and the original is never touched.
 # Same list as mkv.VIDEO_EXTENSIONS; mkv imports this module, so it cannot be imported here.
 VIDEO_SUFFIXES = (".mkv", ".mp4", ".m4v", ".avi", ".ts", ".webm")
 SUB_DIRS = ("Subs", "Subtitles", "subs", "subtitles")
@@ -237,11 +225,22 @@ def adopt_target(srt: Path) -> Optional[Path]:
 def find_srts(video: Path, include_sub_dirs: bool = False) -> List[dict]:
     """De losse .srt-bestanden die bij deze video horen, met hun taaloordeel.
 
+    Every item also has "role" (sync, synced or original) and "key" (syncfiles.key_str, or
+    None without a language).
+
     Staat hier en niet in app.py omdat convert.py precies dezelfde lijst nodig
     heeft en app.py niet mag importeren.
     """
     if not video.parent.is_dir():
         return []
+    # Imported here: syncfiles imports mkv, and mkv imports this module.
+    import syncfiles
+
+    def role_key(srt_name: str):
+        key = syncfiles.key_of_srt(video.stem, srt_name)
+        return {"role": syncfiles.role_of(video.stem, srt_name),
+                "key": syncfiles.key_str(key) if key else None}
+
     out = []
     for f in sorted(video.parent.iterdir()):
         if f.suffix.lower() != ".srt":
@@ -265,6 +264,7 @@ def find_srts(video: Path, include_sub_dirs: bool = False) -> List[dict]:
             "forced": d["forced"],
             "hearing_impaired": d["hearing_impaired"],
             "tag": d["tag"],
+            **role_key(f.name),
         })
     if include_sub_dirs:
         # Only for the page: convert.py must never ingest (and maybe drop) these originals.
@@ -278,6 +278,8 @@ def find_srts(video: Path, include_sub_dirs: bool = False) -> List[dict]:
                 "lang_source": d["source"], "lang_origin": "map " + f.parent.name,
                 "display": d["display"], "forced": d["forced"],
                 "hearing_impaired": d["hearing_impaired"], "tag": d["tag"],
-                "adopt_to": str(target),
+                # a file in Subs is never one of ours; its key is that of the name it
+                # would have next to the video
+                **role_key(target.name), "role": syncfiles.ORIGINAL,
             })
     return out

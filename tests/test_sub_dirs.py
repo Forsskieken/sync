@@ -21,7 +21,8 @@ class SubDirs(unittest.TestCase):
         found = subs.find_srts(v, include_sub_dirs=True)
         self.assertEqual(len(found), 1)
         self.assertEqual(found[0]["language"], "eng")
-        self.assertEqual(found[0]["adopt_to"], str(self.d / "Film.1989.en.srt"))
+        self.assertEqual((found[0]["role"], found[0]["key"]), ("original", "eng|0|0"))
+        self.assertNotIn("adopt_to", found[0])
         self.assertEqual(subs.adopt_target(s), self.d / "Film.1989.en.srt")
 
     def test_series_with_per_episode_folder(self):
@@ -30,7 +31,7 @@ class SubDirs(unittest.TestCase):
         (self.d / "Subs" / "Show.S01E01").mkdir(parents=True)
         s = self.d / "Subs" / "Show.S01E01" / "3_Dutch.srt"; s.write_text(SRT)
         found = subs.find_srts(v, include_sub_dirs=True)
-        self.assertEqual([f["adopt_to"] for f in found], [str(self.d / "Show.S01E01.nl.srt")])
+        self.assertEqual([f["key"] for f in found], ["nld|0|0"])
 
     def test_flat_subs_folder_with_two_videos_is_ambiguous(self):
         for n in ("A.mkv", "B.mkv"):

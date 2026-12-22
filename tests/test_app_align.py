@@ -17,6 +17,9 @@ os.environ["ALLOWED_ROOTS"] = json.dumps([str(MEDIA)])
 os.environ["CACHE_DIR"] = str(Path(_TMP.name) / "cache")
 os.environ["JELLYFIN_API_KEY"] = "test-key"
 
+# release notes go to a throwaway folder, never to the home of whoever runs the tests
+_STATE = tempfile.TemporaryDirectory()
+os.environ.setdefault("NOTIFY_STATE_DIR", _STATE.name)
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fastapi.testclient import TestClient  # noqa: E402
@@ -195,14 +198,14 @@ class Endpoints(unittest.TestCase):
         self.assertEqual(done["cues"][3]["start"], round(3000 * 1.0427))
         self.assertEqual(self.start(scale=3).status_code, 400)
 
-    def embedded_video(self, name="emb.mkv"):
+    def embedded_video(self, name="emb.mkv", title="English"):
         """A real MKV with one English SubRip track holding CUES."""
         video = MEDIA / name
         srt = Path(self.tmp.name) / "in.srt"
         write_srt_file(srt, CUES)
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=2",
                         "-i", str(srt), "-map", "0:a", "-map", "1:s", "-c:a", "aac", "-c:s", "srt",
-                        "-metadata:s:s:0", "language=eng", str(video)], check=True)
+                        "-metadata:s:s:0", "language=eng", "-metadata:s:s:0", f"title={title}", str(video)], check=True)
         return video
 
     def test_a_track_in_the_mkv_is_the_original_when_there_is_no_orig(self):
@@ -218,9 +221,9 @@ class Endpoints(unittest.TestCase):
         # a track that is not there is a 400, not a task that fails later
         self.assertEqual(self.start(path=str(video), sub_path=None, track_id=99).status_code, 400)
 
-    def test_the_kept_original_of_a_track_wins_over_the_track(self):
+    def test_the_kept_original_of_a_track_wins_over_our_own_track(self):
         self.local_worker()
-        video = self.embedded_video("emb2.mkv")
+        video = self.embedded_video("emb2.mkv", title="English SYNCED")
         tid = next(t["id"] for t in appmod.mkv.identify(video)["tracks"] if t["type"] == "subtitles")
         original = [{"start": 5, "end": 900, "text": "Kept original."}]
         orig = appmod.mkv.orig_path(video, "eng")
@@ -237,6 +240,7 @@ class Endpoints(unittest.TestCase):
         subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=440:d=2",
                         "-i", str(srt), "-map", "0:a", "-map", "1:s", "-c:a", "aac", "-c:s", "srt",
                         "-metadata:s:s:0", "language=eng", "-disposition:s:0", "hearing_impaired",
+                        "-metadata:s:s:0", "title=English SYNCED",
                         str(video)], check=True)
         track = next(t for t in appmod.mkv.identify(video)["tracks"] if t["type"] == "subtitles")
         self.assertTrue(track["hearing_impaired"])
@@ -316,8 +320,8 @@ class Endpoints(unittest.TestCase):
         self.assertEqual((r.status_code, r.json()["reason"]), (200, "not_seen"))
 
 
-class EmbedOnSave(unittest.TestCase):
-    """Saving a loose srt also puts it into the MKV."""
+class EmbedSrt(unittest.TestCase):
+    """Saving a loose srt also puts it into the MKV (2026-12-18)."""
 
     @classmethod
     def setUpClass(cls):
@@ -341,9 +345,6 @@ class EmbedOnSave(unittest.TestCase):
         (self.dir / "seed.tmp").unlink(missing_ok=True)
         return v
 
-    def save(self, srt, video, cues):
-        return self.client.post("/api/subtitle/save", json={"path": str(srt), "video_path": str(video), "cues": cues})
-
     def wait(self, job):
         end = time.time() + 60
         while time.time() < end:
@@ -352,33 +353,6 @@ class EmbedOnSave(unittest.TestCase):
                 return j
             time.sleep(0.3)
         self.fail("embedding did not finish")
-
-    def track_cues(self, video):
-        t = next(t for t in appmod.mkv.identify(video)["tracks"] if t["type"] == "subtitles")
-        dest = self.dir / "x.tmp.srt"
-        appmod.mkv.extract(video, t["id"], dest)
-        out = subs.parse_srt(subs.read_text(dest))
-        dest.unlink()
-        return out
-
-    def test_an_existing_track_of_that_language_is_replaced_and_the_old_one_kept(self):
-        v = self.video("A.mkv", True)
-        srt = self.dir / "A.en.srt"
-        write_srt_file(srt, CUES)
-        moved = [{**c, "start": c["start"] + 3000, "end": c["end"] + 3000} for c in CUES]
-        r = self.save(srt, v, moved)
-        self.assertEqual(r.status_code, 200)
-        job = r.json()["embed"]["job"]
-        self.assertEqual(self.wait(job)["state"], "done")
-        got = self.track_cues(v)
-        self.assertEqual([c["text"] for c in got], [c["text"] for c in CUES])
-        self.assertLessEqual(abs(got[0]["start"] - 3000), 2)
-        # the srt on disk is the new one and has its own backup; the track's old content is kept too
-        self.assertEqual(subs.parse_srt(subs.read_text(srt))[0]["start"], 3000)
-        self.assertTrue((self.dir / "A.en.srt.orig").is_file())
-        orig = appmod.mkv.orig_path(v, "eng")
-        self.assertEqual(subs.parse_srt(subs.read_text(orig))[0]["start"], 0)
-        self.assertEqual(len(appmod.mkv.identify(v)["tracks"]), 2)         # audio + one subtitle, not two
 
     def test_two_matching_tracks_refuse_instead_of_guessing(self):
         v = self.dir / "T.mkv"
@@ -402,51 +376,6 @@ class EmbedOnSave(unittest.TestCase):
         job = appmod.mkv.submit_embed_srt(v, loose, self.dir.parent / "mycache")
         self.assertEqual(self.wait(job["id"])["state"], "done")
         self.assertEqual(len([t for t in appmod.mkv.identify(v)["tracks"] if t["type"] == "subtitles"]), 2)
-
-    def test_without_a_track_of_that_language_a_track_is_added(self):
-        v = self.video("B.mkv", False)
-        srt = self.dir / "B.en.srt"
-        write_srt_file(srt, CUES)
-        r = self.save(srt, v, CUES)
-        self.assertEqual(self.wait(r.json()["embed"]["job"])["state"], "done")
-        tracks = [t for t in appmod.mkv.identify(v)["tracks"] if t["type"] == "subtitles"]
-        self.assertEqual([t["language"] for t in tracks], ["eng"])
-        self.assertEqual(len(self.track_cues(v)), len(CUES))
-
-    def test_a_video_that_is_not_an_mkv_is_skipped_and_the_srt_is_saved(self):
-        v = self.dir / "C.mp4"
-        v.write_bytes(b"not read")
-        srt = self.dir / "C.en.srt"
-        write_srt_file(srt, CUES)
-        r = self.save(srt, v, CUES)
-        self.assertEqual(r.status_code, 200)
-        self.assertIn("skipped", r.json()["embed"])
-        self.assertEqual(v.read_bytes(), b"not read")
-
-    def test_an_srt_whose_language_is_unknown_is_saved_but_not_embedded(self):
-        v = self.video("D.mkv", False)
-        before = v.read_bytes()
-        srt = self.dir / "D.srt"
-        write_srt_file(srt, CUES)
-        with self.assertLogs("mkv", "INFO"), self.assertLogs("sync", "WARNING"):
-            r = self.save(srt, v, CUES)
-        self.assertEqual(r.status_code, 200)
-        self.assertIn("taal", r.json()["embed"]["error"])
-        self.assertEqual(v.read_bytes(), before)
-        self.assertTrue((self.dir / "D.srt.orig").is_file())
-
-    def test_without_video_path_nothing_is_embedded(self):
-        srt = self.dir / "E.en.srt"
-        write_srt_file(srt, CUES)
-        r = self.client.post("/api/subtitle/save", json={"path": str(srt), "cues": CUES})
-        self.assertNotIn("embed", r.json())
-
-    def test_a_video_outside_the_media_dir_is_refused(self):
-        srt = self.dir / "F.en.srt"
-        write_srt_file(srt, CUES)
-        r = self.client.post("/api/subtitle/save", json={"path": str(srt), "video_path": "/etc/hostname", "cues": CUES})
-        self.assertEqual(r.status_code, 403)
-
 
 class PlayerReloadConfig(unittest.TestCase):
     def test_bad_values_are_ignored_with_a_warning(self):

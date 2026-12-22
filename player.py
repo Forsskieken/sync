@@ -30,6 +30,8 @@ from typing import Awaitable, Callable, Dict, List, Optional
 
 import httpx
 
+import lang as languages
+
 log = logging.getLogger("sync")
 
 TICKS_PER_MS = 10_000
@@ -130,8 +132,13 @@ def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]
         return None
     hint = req.track_hint or {}
     lang, codec = (hint.get("language") or "").lower(), (hint.get("codec") or "").lower()
+
+    def code(value) -> str:
+        # "dut" and "nld" are the same language, and either side may use either one
+        return languages.normalize(value) or (value or "").lower()
+
     same = [s for s in subs if not s.get("IsExternal")
-            and (not lang or (s.get("Language") or "").lower() == lang)
+            and (not lang or code(s.get("Language")) == code(lang))
             and (not codec or (s.get("Codec") or "").lower() == codec)]
     n = hint.get("ordinal", 0)
     if isinstance(n, int) and 0 <= n < len(same):
@@ -159,7 +166,7 @@ async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int
                           "replaceAllMetadata": "false", "replaceAllImages": "false"})
     waited = 0.0
     while True:
-        idx = find_index(_streams_of(await _item(jf, req.item_id)), req, cfg.map_path)
+        idx = await asyncio.to_thread(find_index, _streams_of(await _item(jf, req.item_id)), req, cfg.map_path)
         if idx is not None:
             return idx
         if waited >= cfg.stream_wait_s:
@@ -225,7 +232,7 @@ async def refresh_item(jf: Jellyfin, req: Request, cfg: Config, expect: List[tup
             await jf.sleep(1)
             waited += 1
             item = await _item(jf, req.item_id)
-            idx = find_index(_streams_of(item), req, cfg.map_path)
+            idx = await asyncio.to_thread(find_index, _streams_of(item), req, cfg.map_path)
             sources = item.get("MediaSources") or []
             if idx is None or not sources:
                 last = "Jellyfin lijst de ondertitel niet"
@@ -263,7 +270,9 @@ async def item_id_for_video(jf: Jellyfin, video: str, cfg: Config, now: Callable
             d = await jf.call("GET", "/Items", params={
                 "recursive": "true", "includeItemTypes": "Episode,Movie,Video", "fields": "Path",
                 "enableImages": "false", "enableUserData": "false", "enableTotalRecordCount": "false"}) or {}
-            _ids = {cfg.map_path(i["Path"]): i["Id"] for i in d.get("Items") or [] if i.get("Path") and i.get("Id")}
+            # map_path resolves symlinks on the share, for every item: not on the event loop
+            found = [(i["Path"], i["Id"]) for i in d.get("Items") or [] if i.get("Path") and i.get("Id")]
+            _ids = await asyncio.to_thread(lambda: {cfg.map_path(p): item for p, item in found})
             _ids_at = clock()
         if video in _ids:
             return _ids[video]

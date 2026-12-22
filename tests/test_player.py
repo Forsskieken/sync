@@ -286,8 +286,14 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
             await player.refresh(FakeJF().jf(), player.Request("a/../b", ITEM, SRT, "srt"), cfg())
 
 
-if __name__ == "__main__":
-    unittest.main()
+class LanguageHint(unittest.TestCase):
+    def test_both_codes_of_a_language_are_the_same(self):
+        streams = [{"Type": "Subtitle", "Index": 3, "Language": "dut", "Codec": "subrip", "IsExternal": False}]
+        for asked in ("nld", "dut"):
+            req = player.Request("", "item", "/x.mkv", "mkv", {"language": asked, "codec": "subrip", "ordinal": 0})
+            self.assertEqual(player.find_index(streams, req, str), 3)
+        req = player.Request("", "item", "/x.mkv", "mkv", {"language": "eng", "codec": "subrip", "ordinal": 0})
+        self.assertIsNone(player.find_index(streams, req, str))
 
 
 class ItemRefresh(unittest.IsolatedAsyncioTestCase):
@@ -350,3 +356,7 @@ class ItemRefresh(unittest.IsolatedAsyncioTestCase):
         r = player.Request(SESSION, "../x", SRT, "srt")
         with self.assertRaises(player.PlayerError):
             await player.refresh_item(f.jf(), r, cfg(), EXPECT)
+
+
+if __name__ == "__main__":
+    unittest.main()

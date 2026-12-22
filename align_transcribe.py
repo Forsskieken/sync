@@ -6,7 +6,7 @@ against it with align_global. Called by align_compute.py when the job says
 only inside the functions, so the tests can import this file without them.
 
 It is WhisperX rebuilt from what is already installed, not the `whisperx` package (which
-would bring its own torch pin and pyannote, and the notubiz project showed what that costs):
+would bring its own torch pin and pyannote, and elsewhere that has proven costly):
 
   1. faster-whisper (its built-in VAD is off, see USE_VAD)
   2. optional refinement: wav2vec2 forced alignment (torchaudio MMS_FA) of the words whisper

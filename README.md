@@ -18,7 +18,8 @@ buttons go down to a tenth of a second.
   locally and scrub through it.
 - **Nudge.** ±1 s, ±½ s, ±0.1 s, from the current cue onward or over the whole
   file. Arrow keys work: ←/→ 0.1 s, ↑/↓ 1 s.
-- **Undo**, then **Save** — the old file is kept as a backup first.
+- **Undo**, then **Save** — the result goes to its own file, `X.SYNCED.<lang>.srt`; the
+  original is never written. See *SYNC and SYNCED* below.
 - **The player picks up the saved subtitle by itself** (*Speler bijwerken*): the
   server is told the file changed and the player that is playing it is made to
   load it again. See *Live reload* below. The **Herladen** button does the same
@@ -34,7 +35,8 @@ buttons go down to a tenth of a second.
   cue by cue, with a small reading margin. You see before and after, take it
   over, nudge what is left and save. See *Aligning on the speech*.
 - **Nudge subtitles embedded in an MKV**, not just loose `.srt` files: pick a
-  track, fix the timing, save it back into the container.
+  track, fix the timing, and Save puts the result into the container once nobody
+  is watching the file.
 - **Convert to MKV.** A video with a loose `.srt` next to it becomes one MKV
   with the subtitle built in, without re-encoding, so the collection ends up
   in one shape.
@@ -159,6 +161,36 @@ in the env file. Everything else is read-only, so a mismatch shows up as
 Then open `http://127.0.0.1:8099/`. It listens on the loopback only, so reach it
 over an SSH tunnel: `ssh -L 8099:127.0.0.1:8099 jan@<host>`.
 
+### Upgrading from an earlier version
+
+Stop the service, copy the new files over the old ones (as under *Getting the
+files there*), and start it again.
+
+One thing to do by hand, only if you used a version from before the track names
+carried `sync`: a track that it replaced looks like an untouched original,
+although its times are yours. Give it an own name, then the kept
+`.mkvtrack.orig` next to it counts as the original again. As the service
+account, with the path of that video and the name the track has now (`Engels`
+and `eng` here):
+
+```bash
+f='/path/to/Show S02E01.mkv'
+python3 - "$f" <<'EOF'
+import json, subprocess, sys
+video = sys.argv[1]
+found = json.loads(subprocess.check_output(["mkvmerge", "-J", video]))["tracks"]
+found = [t for t in found if t["type"] == "subtitles" and t["properties"].get("track_name") == "Engels"
+         and t["properties"].get("language") == "eng"]
+if len(found) != 1:
+    sys.exit(f"expected exactly one such track, found {len(found)}; nothing changed")
+subprocess.run(["mkvpropedit", video, "--edit", f"track:={found[0]['properties']['uid']}",
+                "--set", "name=Engels SYNCED"], check=True)
+EOF
+```
+
+It changes only the name, and only when exactly one track has that name and
+language. On a locale error, prefix the command with `LC_ALL=C.UTF-8`.
+
 ### Behind a reverse proxy (https)
 
 To reach it by name over https, put nginx in front and keep the app on the
@@ -173,23 +205,101 @@ public certificate logs.
 
 The user needs read and write access to everything under `ALLOWED_ROOTS`.
 
+## SYNC and SYNCED
+
+Next to a video `X.mkv` the tool keeps two files of its own per language (and per
+forced / hearing-impaired flag):
+
+| File | What it is |
+|---|---|
+| `X.SYNC.en.srt` | A copy of the original, made when work starts: when an embedded track is extracted, or at the first change to a loose `.srt`. Never written again |
+| `X.SYNCED.en.srt` | What **Save** writes. There is one per language; a later save overwrites it |
+
+The tool notes (in its state directory) which video each `SYNC` and `SYNCED`
+belongs to; its own muxes do not change that. After a new release under the same
+name the page says that the file belongs to a previous version, does not open it
+by itself, and asks for a second tap before saving from it. About files from
+before this was noted it makes no claim: an embedded one then reads *niet zeker
+of het in de MKV zit*.
+
+Only these exact names count: a downloaded `X.en.sync.srt` is an ordinary subtitle.
+An existing `SYNC` is never overwritten, so after a new release under the same file
+name it still holds the text of the old one (delete it to get a new copy).
+
+`SYNC` is only made from an original, never from text that was already changed. When
+there is none (or it cannot be read) Save still writes `SYNCED` and says that no
+`SYNC` was made.
+
+Times that a shift pushes before 0:00 are set to 0:00; a line that would end before
+it keeps its duration at the start. Saving accepts up to 30000 cues of 4000
+characters; aligning on the speech up to 5000 cues.
+
+Changes that were not saved are kept per file (ten files, seven days); the page
+says so when one is dropped.
+
+The original (a loose `.srt`, a `.srt.orig` left by earlier versions, or the track
+in the MKV) is not written by any of this. Nothing is saved without a tap on
+Save: changes that were not saved stay in the browser, and the page offers to
+bring them back.
+
 ## Embedded subtitles
 
 - The track picker lists embedded tracks alongside loose `.srt` files. Pick
-  one, load it, nudge it like any other track, then save it back into the
-  container.
+  one, load it and nudge it like any other.
 - A SubRip track (`S_TEXT/UTF8`) edits directly. ASS/SSA/WebVTT tracks can be
-  edited too, but only by replacing them with SubRip on save — styling and
-  positioning are lost, and the page asks an extra confirmation first. PGS and
-  VobSub (picture subtitles) are shown but not editable, since there is no
-  OCR; they pass through untouched.
-- Safety order, always: mux into a hidden `.<name>.syncpart` chunk **in the
-  same directory** as the original, check it (track counts, duration, cue
-  count and text), only then swap it in atomically. Any failed check leaves
-  the original untouched.
-- **No backup is kept once a save succeeds** — the check beforehand is the
-  safeguard, not a copy afterwards. Close the file in the player first: one
-  still holding it open can make the atomic swap fail.
+  edited too, but only by replacing them with SubRip: styling and positioning
+  are lost. For ASS/SSA the page asks three taps first. PGS and VobSub (picture
+  subtitles) are shown but not editable, since there is no OCR; they pass
+  through untouched.
+
+### Saving embeds
+
+Save writes `SYNCED` at once, has the player load it, and puts the embedding in a
+queue (unless *Embed on save* is off, the video is not an MKV, or two tracks of
+that language exist, in which case the page says so).
+
+- The SYNCED track **takes the place of the track of its language** (and
+  forced / SDH flag); with no such track it is added. It is named after the track
+  it replaces, with `SYNCED` behind it.
+- Before a track that this tool did not write is replaced, it is kept next to the
+  video as `X.<lang>[.forced][.sdh].mkvtrack.orig`. **Do not delete that file**:
+  after the replacement it is the only copy of the original track. Media players
+  ignore it. A new release under the same name gets `...<flags>.2.mkvtrack.orig`
+  and so on. Usually the highest number belongs to the release that is there
+  now; when a track was added to a release that had none, its original is the
+  loose `.srt` it came from.
+- A track whose name already ends in `sync` or `SYNCED` may be an original (the
+  convert button names its tracks that way). When there is no other copy to
+  start from, it is kept as `...<flags>.unsure.mkvtrack.orig` before it is
+  replaced, and the page says that it is not certain to be the original.
+- Replacing an ASS/SSA track always asks for confirmation: its styling is lost.
+- **An MKV that a Jellyfin session is playing is never replaced.** The queue waits
+  until the file has been free for two minutes (no wait if nobody was playing it),
+  and the same check runs inside the mux, before it starts and again just before
+  the file is swapped. When Jellyfin cannot be reached the queue waits too.
+- The page shows each queued item under the buttons: waiting (and for which
+  device), muxing, done (stays until *OK*, or a day), or failed with the reason.
+  *Niet inbedden* cancels one that is still waiting. A failure and an item that
+  waits longer than `PENDING_STUCK_H` hours give one message each on
+  `HA_WEBHOOK_URL`; success gives none.
+- When the folder of the video is missing or empty (share not mounted) the item
+  waits without using up an attempt; after `PENDING_STUCK_H` hours there is one
+  message. When the state directory cannot be written nothing is embedded, one
+  message goes out and the queue tries again with pauses of up to 15 minutes.
+- The queue lives in the service's state directory (`pending/`, mode 700) and
+  survives restarts.
+- Safety order of every mux: write into a hidden `.<name>.syncpart` chunk **in
+  the same directory** as the original, check it (track counts, duration, cue
+  count and text), only then swap it in atomically. Any failed check leaves the
+  original untouched.
+- **Left-overs.** `.<name>.syncpart` and `.<name>.syncold` older than six hours are
+  removed, but never while the video they belong to is missing: then they may be
+  the only copy. A readable `.syncold` with its `.syncpart` next to it (the swap
+  never happened) is put back under the name of the video, never over a file
+  that is there (when the service starts or next works in that folder), and you
+  get a message.
+  If both renames of the fallback swap fail, you get an urgent message naming the
+  files; nothing is retried by itself.
 
 ## Converting to MKV
 
@@ -200,6 +310,9 @@ The user needs read and write access to everything under `ALLOWED_ROOTS`.
 - `convert.py` does the rest of the collection from the command line: `scan`
   only reports; `run` without `--apply` is a dry run too and writes nothing.
   Only `run --apply` touches files. See `convert.py --help`.
+- The bulk run leaves `SYNC` and `SYNCED` files alone, and skips a video that is
+  being played (or when that cannot be told). The button on the page refuses a
+  video that is being played.
 - `convert.py` needs the **same** `ALLOWED_ROOTS` and `CACHE_DIR` as the
   running service — its lock file must point at the same place, or two
   rewrites of the same file could run at once. Source the service's env file
@@ -372,6 +485,9 @@ The server checks the ranges and answers `400` for anything else.
 
 ### Live reload
 
+Save writes `SYNCED`, so what the player is made to load is that external
+subtitle, also when an embedded track was edited.
+
 After every save, with or without a player, the page has Jellyfin re-read the item
 and checks that `/Videos/{id}/{source}/Subtitles/{index}/Stream.srt` serves the saved
 cue times (within 50 ms; ffmpeg's extraction from an MKV shifts a cue by a few ms). A replaced file is
@@ -435,7 +551,10 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `CACHE_DIR` | Where converted audio and extracted embedded subtitles are kept. `CacheDirectory=` in the unit creates it |
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`. `DEBUG` also tells you why a `.srt` next to a video was left out of the list |
 | `SUB_LANG_BUTTONS` | JSON list, which language tiles the page offers first when embedding or replacing a subtitle track. A display preference — it never labels anything by itself. Default `["nld","eng"]` |
-| `HA_WEBHOOK_URL` | Optional. `convert.py run --apply` posts its summary line here when set, and the web service and the workers post one message per fault (refused token, worker switched off); unset means no notification and no error |
+| `HA_WEBHOOK_URL` | Optional. `convert.py run --apply` posts its summary line here when set, and the web service and the workers post one message per fault (refused token, worker switched off, embedding failed or waiting too long); unset means no notification and no error |
+| `PENDING_GRACE_S` | How long a video must be free after playback before the queue muxes it (default 120) |
+| `PENDING_CHECK_S` | How often the queue looks while something waits (default 30) |
+| `PENDING_STUCK_H` | After this many hours of waiting, one message (default 24) |
 | `ALIGN_METHOD` | `window` (default) or `global`: what the page uses when the menu has no choice |
 | `ALIGN_REMOTE_URL` | Optional. `http://<gpu machine>:8092`; unset means all alignment runs on the CPU worker |
 | `ALIGN_REMOTE_TOKEN_FILE` | Path of the file with the GPU worker's token (mode 600; a file readable by others is refused). Read for every job, so a new token needs no restart |
@@ -463,8 +582,11 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
   is sent (at most 100 MB, 5000 cues, strict field list, audio named by its own
   sha256 and nothing else) and runs as an ordinary user. The CPU worker has no
   network at all: its socket arrives as an open file.
-- Saving a loose `.srt` writes a backup first and reports its name; saving into
-  or converting to an MKV does not — see *Embedded subtitles* above.
+- Saving only ever writes `SYNCED` (and `SYNC` once), atomically, next to the
+  video, and refuses a symlink in that place. The original subtitle file is not
+  touched. Replacing an embedded track keeps the old one in `.mkvtrack.orig`;
+  converting with the button or `convert.py` keeps no copy of the video, the
+  check before the swap is the safeguard.
 
 ## The API
 
@@ -474,7 +596,11 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/browse?path=` | GET | Directories, videos and subtitles under a path |
 | `/api/video/info` | GET | Audio codec and stream details of a video |
 | `/api/subtitle?path=` | GET | The cues as `{start, end, text}` in ms |
-| `/api/subtitle/save` | POST | Writes the cues back, returns the backup path. With `video_path` (an MKV) the srt is also embedded: the answer has `embed` = `{job}`, `{skipped}` or `{error}` |
+| `/api/sync/begin` | POST | `{video_path, source: {srt_path} or {track_id}, language?}` → makes `SYNC` if it is not there yet: `{sync, created, key, from, synced_name}`. `422 {"code": "language_unknown"}`, `409` when the track is not extracted yet |
+| `/api/sync/save` | POST | `{video_path, source, language?, cues, embed, confirm?}` → writes `SYNCED`: `{saved, sync, role, key, synced_name, embed}`, with `embed` = `{pending, state, device, replaces}`, `{skipped: "not_mkv"\|"off"\|"two_tracks"}` or `{error}`. `409 {"code": "ass_confirm"}` without `confirm: "ass_loss"` when ASS/SSA styling would be lost; nothing is written then |
+| `/api/pending` | GET | The embedding queue: open items and those of the last day |
+| `/api/pending/cancel` | POST | `{id}` → cancels an item that is waiting |
+| `/api/subtitle/save` | POST | `410 Gone`: an old page; reload it |
 | `/api/audio/prepare` | POST | Starts the conversion, returns a job key |
 | `/api/audio/progress?key=` | GET | State and percentage of that job |
 | `/api/audio?key=` | GET | The audio stream |
@@ -487,8 +613,19 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/mkv/tracks?path=` | GET | Tracks in a container, with `editable`/`reason` per track and the language tiles to offer |
 | `/api/mkv/extract` | POST | `{path, track_id}` → starts extracting an embedded track, returns `{job}` |
 | `/api/mkv/job?id=` | GET | State, percentage, phase and error of a track/mux job; a finished extract also carries `cues` |
-| `/api/mkv/save` | POST | `{path, track_id, cues, language?}` → starts the mux back into the container. Omit `language` to keep the old track's language and flags |
+| `/api/mkv/save` | POST | `410 Gone`: an old page; reload it |
 | `/api/mkv/ingest` | POST | `{video_path, srt_path, language?, drop_srt?}` → starts converting to MKV / embedding the loose subtitle |
+
+## Tests
+
+```bash
+python3 -m unittest discover -s tests
+```
+
+They work on generated files in temporary folders and need `ffmpeg` and
+`mkvtoolnix`. The tests of the page (`tests/test_sync_html.py`) need a headless
+Chromium; without it they are skipped and the run says so on its last line. Set
+`SYNC_REQUIRE_BROWSER=1` to make that a failure instead.
 
 ## License
 

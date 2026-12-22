@@ -6,29 +6,35 @@ Leest de actieve Jellyfin-sessie, laadt de bijhorende .srt van schijf,
 schrijft aangepaste tijden terug, en laat de speler het spoor herladen.
 """
 
+import asyncio
+import contextlib
 import hashlib
 import json
 import logging
 import os
-import shutil
 import re
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Literal, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 import align_job
 import align_rules
+import inuse
 import lang
 import mkv
+import pending
 import player
+import syncfiles
 from paths import allowed_roots, resolve_in_roots
-from subs import adopt_target, find_srts, parse_srt, read_text, write_srt
+from subs import adopt_target, find_srts, parse_srt, read_text
 
 # ---------------------------------------------------------------- logging
 
@@ -44,7 +50,8 @@ _want = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 # verdrinken, en met DEBUG komen httpcore en asyncio er nog bij. De root blijft
 # daarom op WARNING staan - waarschuwingen en fouten uit bibliotheken wil je wél
 # zien, alleen hun gebabbel niet.
-_OWN = ("sync", "subs", "paths", "lang", "mkv", "convert", "notify", "align")
+_OWN = ("sync", "subs", "paths", "lang", "mkv", "convert", "notify", "align",
+        "syncfiles", "inuse", "pending")
 logging.basicConfig(level=logging.WARNING,
                     format="%(levelname)s %(name)s %(message)s")
 for _name in _OWN:
@@ -159,7 +166,17 @@ def _lang_tiles(codes: List[str]) -> List[dict]:
 # Chrome speelt deze audiocodecs af; al de rest moet naar AAC.
 PLAYABLE = {"aac", "mp3", "opus", "vorbis", "flac"}
 
-app = FastAPI(title="sync")
+@contextlib.asynccontextmanager
+async def _lifespan(_app):
+    # Here and not at import: tests import this module without wanting a worker thread or a
+    # guard that asks a Jellyfin that is not there.
+    mkv.set_in_use_check(inuse.playing)
+    pending.start_worker(CACHE_DIR, ALLOWED_ROOTS, player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY),
+                         player.Config(reload_by_client=PLAYER_RELOAD, map_path=_resolved_map))
+    yield
+
+
+app = FastAPI(title="sync", lifespan=_lifespan)
 
 # ---------------------------------------------------------------- paden
 
@@ -205,6 +222,35 @@ def index():
     return FileResponse(HERE / "sync.html", headers={"Cache-Control": "no-cache"})
 
 
+def _list_subs(local: str) -> list:
+    try:
+        video = safe_path(local)
+        return _with_sync_info(video, find_srts(video, include_sub_dirs=True))
+    except HTTPException:
+        return []
+
+
+# Reading the folder of the video goes to the share, and a share can hang. Not on the event
+# loop, not in the pool that serves the other requests, and one call per video at a time, so
+# that a page that polls every second cannot pile them up.
+_listing_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="listing")
+_listings: Dict[str, "asyncio.Future"] = {}
+_LISTING_TIMEOUT_S = 5
+
+
+async def _session_subs(local: str) -> list:
+    loop = asyncio.get_running_loop()
+    future = _listings.get(local)
+    if future is None or future.get_loop() is not loop:
+        future = _listings[local] = loop.run_in_executor(_listing_pool, _list_subs, local)
+    done, _ = await asyncio.wait({future}, timeout=_LISTING_TIMEOUT_S)
+    if not done:
+        log.warning("session: the folder of %s does not answer within %g s", Path(local).name, _LISTING_TIMEOUT_S)
+        raise HTTPException(503, "de map van de video reageert niet")
+    _listings.pop(local, None)
+    return future.result()
+
+
 @app.get("/api/session")
 async def session():
     sessions = await jf_get("/Sessions")
@@ -224,11 +270,7 @@ async def session():
         se = f"S{item.get('ParentIndexNumber', 0):02d}E{item.get('IndexNumber', 0):02d}"
         name = f"{item['SeriesName']} {se} - {name}"
 
-    subs = []
-    try:
-        subs = find_srts(safe_path(local), include_sub_dirs=True)
-    except HTTPException:
-        pass
+    subs = await _session_subs(local)
 
     return {
         "playing": True,
@@ -262,76 +304,76 @@ class Cue(BaseModel):
     text: str
 
 
-class SaveBody(BaseModel):
-    path: str
-    cues: List[Cue]
-    # The video this srt belongs to: when given (and it is an MKV) the saved srt is also
-    # embedded as a track (requirement: every subtitle is embedded when saved).
-    video_path: Optional[str] = None
-    # Embed even without video_path: the server then looks for the video next to the srt. The
-    # page only knows the video in TV mode; a srt opened by browsing (the phone) has none.
-    embed: bool = False
+# path -> ((mtime, size, inode), sha256): the page asks every second and hashing reads the
+# whole file over the share.
+_hashes: Dict[str, tuple] = {}
 
 
-def _sibling_video(srt: Path) -> Optional[Path]:
-    """The one video in the srt's folder whose name the srt starts with ("Show - S01E19.mkv" for
-    "Show - S01E19.- 1x19 - Title.en.srt"); None when there is none or more than one."""
-    hits = [v for v in srt.parent.iterdir()
-            if v.is_file() and not v.is_symlink() and v.suffix.lower() in mkv.VIDEO_EXTENSIONS
-            and srt.name.startswith(v.stem + ".")]
-    return hits[0] if len(hits) == 1 else None
+def _synced_hash(srt: Path) -> Optional[str]:
+    st = srt.stat()
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
+    known = _hashes.get(str(srt))
+    if known and known[0] == stamp:
+        return known[1]
+    sha = syncfiles.sha256_file(srt)
+    if sha:
+        if len(_hashes) >= 1000:
+            _hashes.clear()
+        _hashes[str(srt)] = (stamp, sha)
+    return sha
 
 
-@app.post("/api/subtitle/save")
-def subtitle_save(body: SaveBody):
-    f = safe_path(body.path)
-    if not f.is_file():
-        raise HTTPException(404, f"Niet gevonden: {body.path}")
-    adopted = None
-    target = adopt_target(f)
-    if target is not None:
-        # A srt from a Subs folder: saved next to the video under a proper name, so the tool
-        # and Jellyfin find it; the original in Subs stays as it was (it is the backup).
-        target = safe_path(str(target))
-        if target.exists():
-            raise HTTPException(409, f"{target.name} bestaat al naast de video; open die in plaats van {f.parent.name}/{f.name}")
-        shutil.copyfile(f, target)
-        adopted, f = str(f), target
-    video = _video_path(body.video_path) if body.video_path else None
-    if video is None and body.embed:
-        found = _sibling_video(f)
-        video = _video_path(str(found)) if found is not None else None
-    cues = sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"])
-    backup = write_srt(f, cues)
-    out = {"saved": str(f), "backup": str(backup), "cues": len(cues)}
-    if adopted:
-        out["adopted_from"] = adopted
-    if video is not None:
-        out["video"] = str(video)
-        out["embed"] = _embed_after_save(video, f)
-    elif body.embed:
-        out["embed"] = {"skipped": "geen video naast de srt gevonden om in te bedden"}
-    return out
-
-
-def _embed_after_save(video: Path, srt: Path) -> dict:
-    """{"job": id} when embedding started, else {"skipped"|"error": reason}. The srt
-    is already saved at this point and stays; a refused or failed embedding is shown
-    to the user but never turns the save into an error."""
+def _embed_status(video: Path, key: str, srt: Path) -> Tuple[Optional[str], Optional[str]]:
+    """(status, error) of the embedding of one SYNCED file, for the list on the page."""
     if video.suffix.lower() != ".mkv":
-        return {"skipped": "geen MKV: inbedden vraagt omzetten (de omzetknop)"}
+        return "not_mkv", None
     try:
-        job = mkv.submit_embed_srt(video, srt, CACHE_DIR)
-    except mkv.MkvBusy as e:
-        log.warning("embed: %s saved but not embedded, busy with %s", srt.name, e)
-        return {"error": f"Opgeslagen als srt, maar niet ingebed: er loopt al een taak ({e})"}
-    except mkv.MkvLanguageUnknown:
-        log.warning("embed: %s saved but not embedded, language unknown", srt.name)
-        return {"error": "Opgeslagen als srt, maar niet ingebed: de taal van de srt is niet te bepalen (zet .en of .nl in de naam)"}
-    except mkv.MkvError as e:
-        log.warning("embed: %s saved but not embedded: %s", srt.name, e)
-        return {"error": f"Opgeslagen als srt, maar niet ingebed: {e}"}
-    return {"job": job["id"]}
+        got = pending.status_for(video, key, _synced_hash(srt))
+    except Exception as e:  # noqa: BLE001 - a status in a list must never make the list fail
+        log.error("cannot read the embedding queue (%s); the list shows no status for %s", e, srt.name)
+        return None, None
+    status, error = (got["status"], got["error"]) if got else (None, None)
+    # "in the MKV" only when it is noted that SYNCED belongs to the video that is there now
+    if status == "in_mkv" and syncfiles.release_state(video, srt.name) != "same":
+        status = "unknown"
+    return status, error
+
+
+def _synced_name(video: Path, key: "syncfiles.Key") -> Optional[str]:
+    """The name Save will write, so the page never has to build one itself."""
+    try:
+        return syncfiles.synced_path(video, key).name
+    except syncfiles.SyncNameError:
+        return None
+
+
+def _key_from_str(key: str) -> "syncfiles.Key":
+    code, forced, sdh = key.split("|")
+    return syncfiles.Key(code, forced == "1", sdh == "1")
+
+
+def _with_sync_info(video: Path, items: List[dict]) -> List[dict]:
+    for item in items:
+        if not item["key"]:
+            continue
+        key = _key_from_str(item["key"])
+        item["synced_name"] = _synced_name(video, key)
+        if item["role"] in (syncfiles.SYNC, syncfiles.SYNCED):
+            item["stale"] = syncfiles.release_state(video, item["name"]) == "stale"
+        if item["role"] == syncfiles.SYNC:
+            item["unsure"] = mkv.is_unsure_copy(mkv.orig_path(video, key.lang3, key.forced, key.sdh))
+        if item["role"] == syncfiles.SYNCED:
+            item["embed_status"], item["embed_error"] = _embed_status(video, item["key"], Path(item["path"]))
+    return items
+
+
+# Gone on purpose, without a redirect: a tab that was still open on the phone must never
+# overwrite an original or mux right away again. To be removed one release later.
+@app.post("/api/subtitle/save")
+@app.post("/api/mkv/save")
+def old_save():
+    log.warning("an old page tried to save; it was told to reload")
+    raise HTTPException(410, "deze pagina is verouderd; herlaad ze")
 
 
 @app.get("/api/browse")
@@ -347,7 +389,8 @@ def browse(path: str):
         if f.is_dir():
             dirs.append({"name": f.name, "path": str(f)})
         elif f.suffix.lower() in mkv.VIDEO_EXTENSIONS:
-            vids.append({"name": f.name, "path": str(f), "subtitles": find_srts(f, include_sub_dirs=True)})
+            vids.append({"name": f.name, "path": str(f),
+                         "subtitles": _with_sync_info(f, find_srts(f, include_sub_dirs=True))})
     return {"path": str(d), "parent": str(d.parent), "dirs": dirs, "videos": vids}
 
 # ---------------------------------------------------------------- mkv
@@ -379,6 +422,16 @@ def mkv_tracks(path: str):
     # endpoint voor te maken: de voorkant vraagt dit toch alleen op het moment
     # dat ze de taalkeuze voor dit bestand moet tekenen (blueprint §3b, "De
     # voorkant").
+    for t in info["tracks"]:
+        if t["type"] != "subtitles":
+            continue
+        key = syncfiles.key_of_track(t)
+        t["own"] = syncfiles.is_own_track(t)
+        t["key"] = syncfiles.key_str(key) if key else None
+        # Replacing it would lose its styling.
+        t["ass"] = t["codec_id"] in ("S_TEXT/ASS", "S_TEXT/SSA")
+        t["synced_name"] = _synced_name(f, key) if key else None
+        t["unsure"] = bool(t["own"] and key and mkv.is_unsure_copy(mkv.track_orig_path(f, t)))
     info["lang_buttons"] = _lang_tiles(SUB_LANG_BUTTONS)
     info["lang_more"] = _lang_tiles(_LANG_MORE_CODES)
     return info
@@ -409,38 +462,6 @@ def mkv_job(id: str):
     if job is None:
         raise HTTPException(404, "Onbekende taak")
     return job
-
-
-class SaveMkvBody(BaseModel):
-    path: str
-    track_id: int
-    cues: List[Cue]
-    # Ontbreekt dit veld, dan laat mkv.replace_subtitle taal, spoornaam en de
-    # default/forced/hearing-impaired-vlaggen van het OUDE spoor ongemoeid
-    # (blueprint §4: "language ontbreekt = taal en vlaggen van het oude spoor
-    # behouden").
-    language: Optional[str] = None
-
-
-@app.post("/api/mkv/save")
-def mkv_save(body: SaveMkvBody):
-    f = _video_path(body.path)
-    # Zelfde sortering als /api/subtitle/save: de cues gaan in tijdsorde de
-    # mux in, ongeacht in welke volgorde de voorkant ze aanleverde.
-    cues = sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"])
-    try:
-        job = mkv.submit_replace_subtitle(f, body.track_id, cues, CACHE_DIR,
-                                          language=body.language)
-    except mkv.MkvBusy as e:
-        raise HTTPException(409, str(e))
-    except mkv.MkvError as e:
-        # track_id die niet bestaat, een niet-bewerkbaar spoor (PGS/VobSub) of
-        # een taalcode die lang.normalize() niet kent: alle drie afgekeurde
-        # invoer voor DIT verzoek, dus 400 - submit_replace_subtitle() heeft
-        # dat al synchroon gecontroleerd vóór de achtergrondtaak start
-        # (blueprint §4, Veiligheid).
-        raise HTTPException(400, str(e))
-    return {"job": job}
 
 
 def _srt_path(path: str) -> Path:
@@ -479,6 +500,12 @@ def mkv_ingest(body: IngestBody):
     if target.parent != video.parent:
         raise HTTPException(403, "Doelmap wijkt af van de bronmap")
 
+    # Asked here as well as in the transaction, to answer this tap with the reason at once.
+    # Unknown goes ahead (the guard logs a WARN): the user asked for it on the page.
+    state = inuse.playing(video)
+    if state["state"] == inuse.PLAYING:
+        raise HTTPException(409, f"speelt nu op {state['device']}; probeer het na het kijken")
+
     try:
         job = mkv.submit_ingest(video, srt, CACHE_DIR, language=body.language,
                                 drop_srt=body.drop_srt)
@@ -494,6 +521,299 @@ def mkv_ingest(body: IngestBody):
         # de achtergrondtaak start (blueprint §4, Veiligheid).
         raise HTTPException(400, str(e))
     return {"job": job}
+
+# ---------------------------------------------------------------- SYNC and SYNCED
+
+class SyncSource(BaseModel):
+    srt_path: Optional[str] = None
+    track_id: Optional[int] = None
+
+
+class SyncBeginBody(BaseModel):
+    video_path: str
+    source: SyncSource
+    # For an embedded track: overrides its label. For a loose srt: only when the name has none.
+    language: Optional[str] = None
+
+
+class SyncSaveBody(SyncBeginBody):
+    cues: List[Cue]
+    embed: bool = False
+    confirm: Optional[str] = None
+    stale_ok: bool = False              # saving from a file of an older release, confirmed
+
+
+class Opened:
+    """What the page has open, checked: either a loose srt or a track of the video."""
+
+    def __init__(self, video: Path, key: "syncfiles.Key", srt: Optional[Path] = None,
+                 name: Optional[str] = None, track_id: Optional[int] = None, tracks: Optional[list] = None):
+        self.video, self.key, self.srt, self.name = video, key, srt, name
+        self.track_id, self.tracks = track_id, tracks
+
+    @property
+    def kind(self) -> str:
+        return "srt" if self.track_id is None else "track"
+
+    def __str__(self) -> str:
+        return self.name if self.track_id is None else f"embedded track {self.track_id}"
+
+
+def _identify(video: Path) -> list:
+    try:
+        return mkv.identify(video)["tracks"]
+    except mkv.MkvError as e:
+        raise HTTPException(500, str(e))
+
+
+def _opened(body: SyncBeginBody) -> Opened:
+    video = _video_path(body.video_path)
+    if (body.source.srt_path is None) == (body.source.track_id is None):
+        raise HTTPException(400, "Geef precies een bron op: srt_path of track_id")
+    override = None
+    if body.language is not None:
+        override = lang.normalize(body.language)
+        if override is None or override == "und":
+            raise HTTPException(400, "Onbekende taalcode")
+    if body.source.srt_path is not None:
+        srt = _srt_path(body.source.srt_path)
+        given = Path(body.source.srt_path)
+        # Belongs to this video: next to it under its stem, or in a Subs folder that
+        # adopt_target maps to it.
+        judged_as = given.name
+        if not (given.parent.resolve() == video.parent and lang.detect_srt(video.stem, given.name)["match"]):
+            target = adopt_target(srt)
+            if target is None or target.parent != video.parent or not target.name.startswith(video.stem + "."):
+                raise HTTPException(400, f"{given.name} hoort niet bij {video.name}")
+            judged_as = target.name
+        key = syncfiles.key_of_srt(video.stem, judged_as)
+        if key is None and override:
+            tag = lang.detect_srt(video.stem, judged_as)
+            key = syncfiles.Key(override, tag["forced"], tag["hearing_impaired"])
+        opened = Opened(video, key, srt=srt, name=given.name)
+    else:
+        tracks = _identify(video)
+        track = next((t for t in tracks if t["id"] == body.source.track_id and t["type"] == "subtitles"), None)
+        if track is None:
+            raise HTTPException(400, f"Spoor {body.source.track_id} bestaat niet in {video.name}")
+        if track["editable"] is False:
+            raise HTTPException(400, f"Spoor {track['id']} is niet bewerkbaar: {track['reason'] or 'onbekende reden'}")
+        key = syncfiles.key_of_track(track, override)
+        opened = Opened(video, key, track_id=track["id"], tracks=tracks)
+    if opened.key is None:
+        raise HTTPException(422, {"code": "language_unknown"})
+    return opened
+
+
+def _original_cues(opened: Opened) -> Tuple[List[dict], str]:
+    """(cues, what they came from) for SYNC: the original of what is open, always from
+    disk or the cache, never from the browser."""
+    video, key = opened.video, opened.key
+    own = opened.kind == "track" and syncfiles.is_own_track(
+        next(t for t in opened.tracks if t["id"] == opened.track_id))
+    track_id = opened.track_id
+    if opened.kind == "srt" and syncfiles.role_of(video.stem, opened.name) == syncfiles.ORIGINAL:
+        backup = _checked_orig(opened.srt.with_name(opened.srt.name + ORIG_SUFFIX))
+        path = backup or opened.srt
+    elif opened.kind == "track" and not own:
+        path = None                              # what is open is the original itself
+    else:
+        try:
+            source = syncfiles.files_for(video, key, opened.tracks, prefer=opened.kind)["original"]
+        except mkv.MkvError as e:
+            raise HTTPException(500, str(e))
+        if source is not None:
+            path, track_id = source.path, source.track_id
+        elif own and not syncfiles.has_original_copy(video, key):
+            # Nothing else to start from: this track, kept as a copy that is marked unsure
+            # (the convert button names the tracks it adds like ours).
+            if not mkv.cache_path(CACHE_DIR, video, track_id).is_file():
+                raise HTTPException(409, f"Haal eerst spoor {track_id} uit (open het op de pagina)")
+            try:
+                path = mkv.keep_original(video, next(t for t in opened.tracks if t["id"] == track_id),
+                                         CACHE_DIR, {})
+            except mkv.MkvError as e:
+                raise HTTPException(500, str(e))
+        else:                                    # none, or more than one
+            # What is open is our own work; SYNC is never made from changed text.
+            raise HTTPException(422, "geen eenduidig origineel voor deze ondertitel gevonden; geen SYNC gemaakt")
+    if path is None:
+        dest = mkv.cache_path(CACHE_DIR, video, track_id)
+        if not dest.is_file():
+            if opened.kind == "track" and track_id == opened.track_id:
+                raise HTTPException(409, f"Haal eerst spoor {track_id} uit (open het op de pagina)")
+            # The original sits in another track than what is open (or a loose work file is
+            # open): nothing has extracted that track, and it only reads.
+            try:
+                mkv.extract(video, track_id, dest)
+            except mkv.MkvError as e:
+                raise HTTPException(500, str(e))
+        path, origin = dest, f"embedded track {track_id}"
+    else:
+        real = resolve_in_roots(str(path), ALLOWED_ROOTS)
+        if real is None or not real.is_file():
+            raise HTTPException(400, f"{path.name} wijst buiten de toegelaten mappen of naar niets")
+        path, origin = real, real.name
+    cues = parse_srt(read_text(path), source=str(path))
+    problem = syncfiles.cue_problem(cues)
+    if problem:
+        raise HTTPException(422, f"bron heeft geen leesbare cues; geen SYNC gemaakt ({problem})")
+    return cues, origin
+
+
+def _write_work_file(video: Path, path: Path, cues: List[dict], create_only: bool = False) -> dict:
+    try:
+        return syncfiles.write(video, path, cues, create_only=create_only, roots=ALLOWED_ROOTS)
+    except syncfiles.SyncPathError as e:
+        raise HTTPException(400, str(e))
+    except OSError as e:
+        log.error("cannot write %s: %s; nothing was changed", path, e)
+        raise HTTPException(500, f"{path.name} kon niet geschreven worden: {e.strerror or e}")
+
+
+def _begin(opened: Opened) -> dict:
+    """Makes SYNC if it is not there yet. An existing SYNC is never touched."""
+    try:
+        sync = syncfiles.sync_path(opened.video, opened.key)
+    except syncfiles.SyncNameError as e:
+        raise HTTPException(400, str(e))
+    out = {"sync": str(sync), "created": False, "key": syncfiles.key_str(opened.key), "from": None}
+    if not (sync.is_file() and not sync.is_symlink()):
+        cues, origin = _original_cues(opened)
+        out["created"] = _write_work_file(opened.video, sync, cues, create_only=True)["created"]
+        out["from"] = origin
+        if out["created"]:
+            syncfiles.note_release(opened.video, sync.name)
+            log.info("begin: %s created from %s (%d cues)", sync.name, origin, len(cues))
+    return out
+
+
+@app.post("/api/sync/begin")
+def sync_begin(body: SyncBeginBody):
+    opened = _opened(body)
+    out = _begin(opened)
+    key = opened.key
+    out["unsure"] = mkv.is_unsure_copy(mkv.orig_path(opened.video, key.lang3, key.forced, key.sdh))
+    return {**out, "synced_name": _synced_name(opened.video, opened.key)}
+
+
+def _timing_change(before: Optional[Path], cues: List[dict]) -> str:
+    """For the log line of a save: what moved compared with the previous SYNCED, else SYNC."""
+    if before is None:
+        return "nothing to compare with"
+    try:
+        old = parse_srt(read_text(before), source=str(before))
+    except OSError:
+        return "nothing to compare with"
+    if len(old) != len(cues):
+        return f"cue count {len(old)} -> {len(cues)}"
+    first = next((i for i, (a, b) in enumerate(zip(old, cues)) if a["start"] != b["start"]), None)
+    if first is None:
+        return "no start time changed"
+    return f"net {cues[-1]['start'] - old[-1]['start']:+d} ms from cue {first + 1}"
+
+
+@app.post("/api/sync/save")
+def sync_save(body: SyncSaveBody):
+    opened = _opened(body)
+    video, key = opened.video, opened.key
+    cues = syncfiles.clamp_to_zero(sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"]))
+    problem = syncfiles.cue_problem(cues)
+    if problem:
+        raise HTTPException(400, problem)
+    try:
+        synced = syncfiles.synced_path(video, key)
+    except syncfiles.SyncNameError as e:
+        raise HTTPException(400, str(e))
+
+    # Decided now and not in the queue, because the user is looking at the page now.
+    is_mkv = video.suffix.lower() == ".mkv"
+    plan = None
+    if is_mkv and body.embed:
+        try:
+            plan = mkv.embed_plan(video, key)
+        except mkv.MkvError as e:
+            raise HTTPException(500, str(e))
+    if (opened.kind == "srt" and not body.stale_ok
+            and syncfiles.release_state(video, opened.name) == "stale"):
+        raise HTTPException(409, {"code": "stale_confirm"})
+    confirmed = body.confirm == "ass_loss"
+    if plan and plan["ass_loss"] and not confirmed:
+        raise HTTPException(409, {"code": "ass_confirm", "track": plan["matches"][0]["id"]})
+
+    # Safety net: SYNC missing for whatever reason. A SYNC that cannot be made must not hold
+    # the work back: the original itself is not written by this save (a track is kept as
+    # .orig before it is replaced).
+    sync, sync_error = None, None
+    try:
+        sync = _begin(opened)["sync"]
+    except (HTTPException, OSError) as e:
+        sync_error = str(getattr(e, "detail", e))
+        log.warning("save: no SYNC for %s (%s); saving SYNCED anyway", synced.name, sync_error)
+    change = _timing_change(synced if synced.is_file() else Path(sync) if sync else None, cues)
+    sha = _write_work_file(video, synced, cues)["sha256"]
+    syncfiles.note_release(video, synced.name)
+
+    matches = plan["matches"] if plan else []
+    if not is_mkv:
+        embed, what = {"skipped": "not_mkv"}, "nothing to embed (not an MKV)"
+    elif not body.embed:
+        embed, what = {"skipped": "off"}, "nothing to embed (embedding off)"
+    elif len(matches) > 1:
+        ids = [t["id"] for t in matches]
+        embed = {"skipped": "two_tracks", "tracks": ids}
+        what = f"nothing to embed (two matching tracks {', '.join(map(str, ids))})"
+    else:
+        state = inuse.playing(video)
+        replaces = matches[0]["id"] if matches else None
+        try:
+            item = pending.enqueue(video, syncfiles.key_str(key), synced, sha, ass_ok=confirmed)
+        except OSError as e:
+            log.error("save: cannot write the embedding queue (%s); %s is saved but will not be "
+                      "embedded", e, synced.name)
+            embed, what = {"error": "de wachtrij kon niet geschreven worden"}, "not queued"
+        else:
+            embed = {"pending": item["id"], "state": state["state"], "device": state["device"],
+                     "replaces": replaces}
+            when = {inuse.PLAYING: f"playing on {state['device']}: embed queued",
+                    inuse.FREE: "not playing: embedding now",
+                    inuse.UNKNOWN: f"Jellyfin unreachable ({state['detail']}): embed queued"}[state["state"]]
+            what = f"{when} (pending {item['id'][:8]})" + (f", replaces track {replaces}" if replaces is not None else "")
+    log.info("save: %s (opened: %s), %d cues, %s, %s", synced.name, opened, len(cues), change, what)
+    return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED, "key": syncfiles.key_str(key),
+            "synced_name": synced.name, "embed": embed}
+
+
+@app.get("/api/pending")
+def pending_list():
+    try:
+        items = pending.list_items()
+    except OSError as e:
+        log.error("cannot read the embedding queue: %s", e)
+        raise HTTPException(500, "de wachtrij is niet te lezen")
+    for item in items:
+        job = mkv.get_job(item["job"]) if item["state"] == "running" and item["job"] else None
+        item["percent"] = job["percent"] if job else None
+    return {"items": items}
+
+
+class CancelBody(BaseModel):
+    id: str
+
+
+@app.post("/api/pending/cancel")
+def pending_cancel(body: CancelBody):
+    if not pending.ID_RE.match(body.id):
+        raise HTTPException(400, "Ongeldig id")
+    try:
+        cancelled = pending.cancel(body.id)
+    except OSError as e:
+        log.error("cannot write the embedding queue: %s", e)
+        raise HTTPException(500, "de wachtrij is niet te lezen")
+    if not cancelled:
+        raise HTTPException(409, "dit wacht niet meer; er valt niets te annuleren")
+    return {"ok": True}
+
 
 # ---------------------------------------------------------------- audio
 
@@ -724,12 +1044,16 @@ async def item_refresh(body: ItemRefreshBody):
     bestand anders pas na ongeveer 60 s (zie player.refresh_item)."""
     if body.item_id is not None and not player.ID_RE.match(body.item_id):
         raise HTTPException(400, "Ongeldig item-id")
-    if not body.expect or len(body.expect) > _MAX_CUES or any(
+    if not body.expect or len(body.expect) > syncfiles.MAX_CUES or any(
             len(c) != 2 or not (0 <= c[0] <= _MAX_MS and 0 <= c[1] <= _MAX_MS) for c in body.expect):
         raise HTTPException(400, "Ongeldige cuelijst")
-    saved, video = safe_path(body.saved_path), safe_path(body.video_path)
-    if not saved.is_file() or not video.is_file():
-        raise HTTPException(404, f"Niet gevonden: {body.saved_path if not saved.is_file() else body.video_path}")
+    def look():
+        saved, video = safe_path(body.saved_path), safe_path(body.video_path)
+        return saved, video, saved.is_file(), video.is_file()
+
+    saved, video, has_saved, has_video = await run_in_threadpool(look)
+    if not has_saved or not has_video:
+        raise HTTPException(404, f"Niet gevonden: {body.saved_path if not has_saved else body.video_path}")
     jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
     cfg = player.Config(reload_by_client=PLAYER_RELOAD, map_path=_resolved_map)
     try:
@@ -743,6 +1067,11 @@ async def item_refresh(body: ItemRefreshBody):
         raise HTTPException(502, str(e))
 
 
+# Sessions that are being reloaded right now. No await between the check and the add, so on
+# the one event loop this is as good as a lock per session, without a dict that only grows.
+_refreshing = set()
+
+
 @app.post("/api/player/refresh")
 async def player_refresh(body: RefreshBody):
     """Na een geslaagde save: Jellyfin laten zien dat het bestand veranderd is en
@@ -752,17 +1081,26 @@ async def player_refresh(body: RefreshBody):
     for ident in (body.session_id, body.item_id):
         if not player.ID_RE.match(ident):
             raise HTTPException(400, "Ongeldig sessie- of item-id")
-    saved = safe_path(body.saved_path)
-    if not saved.is_file():
+    def look():
+        saved = safe_path(body.saved_path)
+        return saved, saved.is_file()
+
+    saved, there = await run_in_threadpool(look)
+    if not there:
         raise HTTPException(404, f"Niet gevonden: {body.saved_path}")
     jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
     req = player.Request(body.session_id, body.item_id, str(saved), body.kind, body.track_hint, body.method)
+    if body.session_id in _refreshing:
+        raise HTTPException(409, "de tv wordt nog herladen")
+    _refreshing.add(body.session_id)
     try:
         return await player.refresh(jf, req, player.Config(reload_by_client=PLAYER_RELOAD, map_path=_resolved_map))
     except player.PlayerError as e:
         if e.kind == "not_seen":
             return {"ok": False, "reason": "not_seen", "message": str(e)}
         raise HTTPException(502, str(e))
+    finally:
+        _refreshing.discard(body.session_id)
 
 
 # ---------------------------------------------------------------- uitlijnen
@@ -774,11 +1112,12 @@ _ALIGN_RANGES = {
     "fast_gap": (0, 2000), "fast_lead": (0, 1000), "window_ms": (5000, 60000),
     "jump_search_ms": (0, 600000),     # 0 = off; the menu offers 0, 2, 5 and 10 minutes
 }
-_MAX_CUES, _MAX_TEXT, _MAX_MS = 5000, 500, 6 * 3600 * 1000
+# Aligning computes per cue and keeps its own limit; saving and SYNC allow more (syncfiles).
+_MAX_CUES, _MAX_MS = 5000, syncfiles.MAX_MS
 
 # "window": every cue is looked for in a window (the measured route); "global": the whole episode
 # is written out once and the subtitle laid against it (blueprint 2026-12-18). The choice stays
-# "window" until the measurement has been judged; the page can ask for the other per run.
+# "window" until the measurement has decided it; the page can ask for the other per run.
 ALIGN_METHODS = ("window", "global")
 
 
@@ -848,8 +1187,37 @@ def _checked_orig(candidate: Path) -> Optional[Path]:
     return real
 
 
-def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]) -> Tuple[Path, str, Optional[List[dict]]]:
-    """(path of the original, "orig" | "srt" | "mkv", cues).
+def _align_work_file(video: Path, srt: Path) -> Optional[Tuple[Path, str, Optional[List[dict]], Optional[int]]]:
+    """For a SYNC or SYNCED file that is open: its original, else SYNC. None means: use
+    what is open."""
+    key = syncfiles.key_of_srt(video.stem, srt.name)
+    if key is None:
+        return None
+    try:
+        found = syncfiles.files_for(video, key)
+    except mkv.MkvError as e:
+        raise HTTPException(500, str(e))
+    original = found["original"]
+    if original is not None:
+        if original.kind == "track":
+            return video, "mkv", None, original.track_id
+        path = _checked_orig(original.path)
+        if path:
+            kind = "orig" if path.name.endswith((ORIG_SUFFIX, ".mkvtrack.orig")) else "srt"
+            return path, kind, parse_srt(read_text(path), source=str(path)), None
+    sync = _checked_orig(found["sync"]) if found["sync"] else None
+    if sync and sync != srt:
+        log.warning("align: no single original for %s; aligning from %s", srt.name, sync.name)
+        return sync, "sync", parse_srt(read_text(sync), source=str(sync)), None
+    log.warning("align: no single original for %s and no SYNC; aligning from the file itself", srt.name)
+    return None
+
+
+def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]
+                  ) -> Tuple[Path, str, Optional[List[dict]], Optional[int]]:
+    """(path of the original, "orig" | "srt" | "mkv" | "sync", cues, track id).
+
+    A SYNC or SYNCED file is never the starting point when its original can be found.
 
     Order (blueprint 2026-12-18): `<srt>.orig` if it exists, else the srt itself, else
     the track in the MKV. For a track the `.orig` is the one that `mkv.track_orig_path` names;
@@ -860,9 +1228,13 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int])
         raise HTTPException(400, "Geef precies een ondertitel op: sub_path (losse srt) of track_id (spoor in de MKV)")
     if sub_path is not None:
         srt = _srt_path(sub_path)
+        if syncfiles.role_of(video.stem, srt.name) != syncfiles.ORIGINAL:
+            found = _align_work_file(video, srt)
+            if found:
+                return found
         orig = _checked_orig(srt.with_name(srt.name + ORIG_SUFFIX))
         src, kind = (orig, "orig") if orig else (srt, "srt")
-        return src, kind, parse_srt(read_text(src), source=str(src))
+        return src, kind, parse_srt(read_text(src), source=str(src)), None
     try:
         info = mkv.identify(video)
     except mkv.MkvError as e:
@@ -872,10 +1244,21 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int])
         raise HTTPException(400, f"Spoor {track_id} bestaat niet in {video.name}")
     if track["editable"] is False:
         raise HTTPException(400, f"Spoor {track_id} is niet bewerkbaar: {track['reason'] or 'onbekende reden'}")
-    orig = _checked_orig(mkv.track_orig_path(video, track))
-    if orig:
-        return orig, "orig", parse_srt(read_text(orig), source=str(orig))
-    return video, "mkv", None
+    # A track that is not ours is the original itself (a kept .orig may be of an older release).
+    if syncfiles.is_own_track(track):
+        key = syncfiles.key_of_track(track)
+        source = syncfiles.files_for(video, key, info["tracks"], prefer="track")["original"] if key else None
+        orig = _checked_orig(source.path) if source and source.path else None
+        if orig is None:
+            orig = _checked_orig(mkv.track_orig_path(video, track))
+        if orig:
+            kind = "orig" if orig.name.endswith((ORIG_SUFFIX, ".mkvtrack.orig")) else "srt"
+            return orig, kind, parse_srt(read_text(orig), source=str(orig)), None
+        sync = syncfiles.sync_path(video, key) if key else None
+        sync = _checked_orig(sync) if sync else None
+        if sync:
+            return sync, "sync", parse_srt(read_text(sync), source=str(sync)), None
+    return video, "mkv", None, track_id
 
 
 def _remote_place():
@@ -930,13 +1313,14 @@ def align_start(body: AlignStartBody):
     if body.scale is not None and not 0.8 <= body.scale <= 1.25:
         raise HTTPException(400, "scale moet tussen 0,8 en 1,25 liggen")
     settings = _align_settings(body.settings)
-    source, kind, cues = _align_source(f, body.sub_path, body.track_id)
+    source, kind, cues, track_id = _align_source(f, body.sub_path, body.track_id)
     flac = CACHE_DIR / f"{cache_key(f)}.align.flac"
 
     def check(found: List[dict]) -> List[dict]:
         # The same limits as before, now on what is on disk instead of what the browser sent.
         if not 1 <= len(found) <= _MAX_CUES:
-            raise RuntimeError(f"Aantal cues moet 1 tot {_MAX_CUES} zijn (gevonden: {len(found)}) in {source.name}")
+            raise RuntimeError(f"Uitlijnen kan 1 tot {_MAX_CUES} cues aan; {source.name} heeft er {len(found)}. "
+                               f"Verschuiven en opslaan werken wel.")
         if any(not (0 <= c["start"] <= _MAX_MS and 0 <= c["end"] <= _MAX_MS) for c in found):
             raise RuntimeError(f"{source.name} heeft een cue met een tijd buiten 0 tot 6 uur")
         if body.scale:
@@ -954,9 +1338,9 @@ def align_start(body: AlignStartBody):
         nonlocal cues
         if cues is None:
             job["phase"] = "ondertitel uit de MKV halen"
-            dest = mkv.cache_path(CACHE_DIR, f, body.track_id)
+            dest = mkv.cache_path(CACHE_DIR, f, track_id)
             if not dest.is_file():
-                mkv.extract(f, body.track_id, dest, job=job)
+                mkv.extract(f, track_id, dest, job=job)
             cues = check(parse_srt(read_text(dest), source=str(dest)))
         job["align_cues"], job["align_settings"] = cues, settings
         remote, problem = _remote_place()

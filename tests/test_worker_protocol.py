@@ -273,10 +273,10 @@ class Gpu(Base):
         self.assertEqual({c[2] for c in self.gate.calls}, {"job-1"})
 
     def test_busy_gate_gives_409_with_holder_and_no_job(self):
-        self.gate.answers["/claim"] = (409, {"holder": "notubiz", "since": "14:02"})
+        self.gate.answers["/claim"] = (409, {"holder": "transcriber", "since": "14:02"})
         st, data = self.req("POST", "/align", *self._body())
         self.assertEqual(st, 409)
-        self.assertEqual(json.loads(data)["holder"], "notubiz")
+        self.assertEqual(json.loads(data)["holder"], "transcriber")
         self.assertNotIn("/release", self.gate.endpoints())
 
     def test_gate_unavailable_is_503(self):
@@ -308,7 +308,7 @@ class GpuSleep(Base):
 
         def answer():
             n["c"] += 1
-            return (200, {"ok": True}) if n["c"] == 1 else (409, {"holder": "notubiz"})
+            return (200, {"ok": True}) if n["c"] == 1 else (409, {"holder": "transcriber"})
         self.gate.answers["/claim"] = (answer, None)
         self.cfg.gpu_max_s = 30
         st, lines = self.align(meta())
@@ -393,10 +393,10 @@ class GateClient(unittest.TestCase):
             gate = FakeGate(f"{t}/g.sock")
             os.environ["GA_GATE_SOCKET"] = f"{t}/g.sock"
             try:
-                gate.answers["/claim"] = (409, {"holder": "notubiz", "since": "now"})
+                gate.answers["/claim"] = (409, {"holder": "transcriber", "since": "now"})
                 with self.assertRaises(gpu_claim.GateBusy) as cm:
                     gpu_claim.claim("subtitle-sync", "j1")
-                self.assertEqual(cm.exception.holder, "notubiz")
+                self.assertEqual(cm.exception.holder, "transcriber")
                 gate.answers["/claim"] = (403, {"error": "wrong unit"})
                 with self.assertRaises(gpu_claim.GateError):
                     gpu_claim.claim("subtitle-sync", "j1")

@@ -87,6 +87,11 @@ def _state_dir(state_dir: Optional[Path] = None) -> Path:
     return d
 
 
+def state_dir() -> Path:
+    """The state directory of this service, made if needed; pending.py keeps its queue in it."""
+    return _state_dir()
+
+
 def _flag(key: str, state_dir: Optional[Path]) -> Path:
     if not _KEY.match(key):
         # the key becomes a file name; refuse anything that is not a plain word
@@ -117,6 +122,14 @@ def notify_once(key: str, summary: str, ok: bool = False, state_dir: Optional[Pa
             log.error("message for %s was sent but the flag %s cannot be written (%s); "
                       "this process will not repeat it, a restart might", key, flag, e)
     return True
+
+
+def is_reported(key: str) -> bool:
+    """Whether notify_once would stay silent for this key."""
+    try:
+        return key in _reported_in_memory or _flag(key, None).exists()
+    except OSError:
+        return key in _reported_in_memory
 
 
 def clear(key: str, state_dir: Optional[Path] = None) -> None:

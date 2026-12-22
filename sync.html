@@ -187,11 +187,16 @@ audio{width:100%;margin-top:8px}
 .langTiles{margin-top:8px}
 .langTiles .grid{margin-bottom:8px}
 
-/* ---- MKV: waarschuwing vóór de ASS/SSA-bevestiging ---- */
-.saveWarn{
-  font:600 12px/1.4 var(--sans);color:var(--red);
-  text-align:center;margin-bottom:8px;
-}
+/* ---- what Save will do, the queue and unsaved work ---- */
+.saveLine{font:400 11px/1.4 var(--sans);color:var(--dim);text-align:center;margin-bottom:10px;
+  overflow-wrap:anywhere}
+.qrow{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--line);
+  border-radius:8px;padding:8px 10px;margin-bottom:8px;font:500 12px/1.4 var(--sans)}
+.qrow span{flex:1;overflow-wrap:anywhere}
+.qrow .act{flex:none;padding:0 12px;min-height:40px}
+.qrow.done{border-color:var(--green);color:var(--green)}
+.qrow.failed{border-color:var(--red);color:var(--red)}
+.qrow.unsaved{border-color:var(--yellow)}
 
 .toast{
   position:fixed;left:50%;bottom:18px;transform:translateX(-50%);
@@ -337,15 +342,11 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
      spoor. Los van #subBar omdat de taalkeuze bij de OPSLAG-handeling hoort,
      niet bij de keuzelijst - blueprint §3b, "De voorkant". -->
 <section class="panel hide" id="mkvBar">
-  <div class="eyebrow" style="margin-bottom:8px">Taal in de MKV</div>
+  <div class="eyebrow" style="margin-bottom:8px">Taal</div>
   <div class="langLine" id="langLine">Taal: Onbekend</div>
   <div class="langTiles hide" id="langTiles">
     <div class="grid" id="langTilesMain"></div>
     <div class="grid six hide" id="langTilesOther"></div>
-  </div>
-  <div class="prog hide" id="muxProg" style="margin-top:8px;padding:0;border-bottom:0">
-    <div class="lbl"><span id="muxTxt">muxen</span><b id="muxPct">0%</b></div>
-    <div class="bar"><div class="fill" id="muxFill"></div></div>
   </div>
 </section>
 
@@ -382,7 +383,7 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
       <span id="alignFpsTxt"></span>
       <button class="act" id="bFpsAlign">Omzetten en opnieuw uitlijnen</button>
     </div>
-    <!-- Buttons above the list: on a phone you need not scroll through every proposal first. -->
+    <!-- Knoppen boven de lijst: op een telefoon hoef je niet eerst door alle voorstellen te scrollen. -->
     <div class="grid" style="grid-template-columns:2fr 1fr;gap:8px;margin-bottom:10px">
       <button class="act primary" id="bTake">Overnemen</button>
       <button class="act" id="bDrop">Verwerpen</button>
@@ -418,16 +419,20 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   <div class="fpsNote">Werkt altijd op het hele bestand, verankerd op 00:00:00.</div>
 </details>
 
-<!-- ASS/SSA-waarschuwing (blueprint §5, "Drie tikken bij ASS/SSA") - alleen
-     zichtbaar tijdens die tussenstap, verdwijnt weer zodra de normale
-     bevestiging met de omvang verschijnt. -->
-<div class="saveWarn hide" id="saveWarn"></div>
+<div class="qrow unsaved hide" id="unsavedBar">
+  <span id="unsavedTxt"></span>
+  <button class="act" id="bUnsavedBack">Terug</button>
+  <button class="act" id="bUnsavedDrop">Weggooien</button>
+</div>
+
 <div class="grid four" style="margin-bottom:10px">
   <button class="act" id="bUndo" disabled>Ongedaan</button>
   <button class="act" id="bReset" disabled>Herstel</button>
   <button class="act" id="bReload">Herladen</button>
   <button class="act primary" id="bSave" disabled>Opslaan</button>
 </div>
+<div class="saveLine hide" id="saveLine"></div>
+<div id="queue"></div>
 
 <details>
   <summary>Cues <span id="cueCount"></span></summary>
@@ -445,7 +450,10 @@ const S = {
   pos:0, posAt:0, paused:true,
   selected:null,      // pad dat aangetikt is
   opened:null,        // pad dat geladen is
-  videoPath:null,     // pad van de video die nu bijgeregeld wordt (beide modi) - voor de "speler heeft dit open"-waarschuwing
+  videoPath:null,     // video playing on the TV - for the "the player has this open" warning
+  // The video the subtitle list belongs to, in both modes. Not videoPath: that is what is on the
+  // TV, so in local mode it is empty or another file.
+  file:null,
   jobKey:null, jobCancel:null,   // audio-uitpaktaak
   // idle | loading | done | error - bepaalt of #bPrepareAudio zichtbaar en
   // klikbaar is. Audio wordt niet meer automatisch uitgepakt bij het openen
@@ -454,7 +462,6 @@ const S = {
   // dat kostte elk geopend bestand een ffmpeg-run voor niets.
   audioState:'idle',
   extractCancel:null,            // uithaaltaak van een ingebed spoor
-  muxCancel:null,                // mux-poller van doMkvSave() (keuringsbevinding ERNSTIG 2)
   videoFps:null,
   // --- MKV: ingebed spoor (blueprint §3b/§5) ---
   embTracks:[],        // bewerkbare ondertitelsporen van de HUIDIGE video, uit /api/mkv/tracks
@@ -462,7 +469,7 @@ const S = {
   // uitsluitend voor de weergave in #subSel (blueprint §3, "Beeldondertitels":
   // "worden opgesomd, maar niet aangeboden om te bewerken"). Bewust een apart
   // veld naast S.embTracks in plaats van daar de beeldsporen bij te mengen:
-  // loadEmbeddedSub(), refreshTrackAfterSave() en de taalbalk gaan er nu
+  // loadEmbeddedSub() en de taalbalk gaan er nu
   // overal van uit dat ELK spoor in S.embTracks bewerkbaar is, en dat mag zo
   // blijven - alleen addEmbeddedOptions() heeft de volledige lijst nodig.
   subTracks:[],
@@ -473,7 +480,15 @@ const S = {
   // null = taal van het oude spoor blijft staan (blueprint §3b: "er wordt niets
   // afgeleid en niets geraden"); {code, display} pas na een tik op een tegel.
   subLangChoice:null,
-  mkvSaveStage:0, mkvSaveTimer:null,
+  assStage:0, assTimer:null, assForced:false,   // the three taps for ASS/SSA
+  staleStage:0, staleOk:false,   // the extra tap for a file of an older release
+  saving:false,          // Save and the reload after it are running
+  begun:false,           // SYNC has been asked for the opened file
+  syncedName:null,       // name the server gave for what Save writes
+  tracksLoaded:false,
+  // --- queue and unsaved work ---
+  queue:[], queueStates:{}, queueTimer:null, cancelArm:null,
+  unsaved:[], restore:null,
   // Gedeelde race-guard (keuringsronde stap-8-reparatie, ERNSTIG 1): één
   // oplopend volgnummer voor "welke ondertitel-selectie/spoorlijst hoort bij
   // wat er nu op het scherm staat". Elke functie die een aanvraag start die
@@ -530,7 +545,10 @@ async function api(path, opts){
   if(!r.ok){
     let d = await r.text();
     try{ d = JSON.parse(d).detail || d; }catch(e){}
-    throw new Error(d);
+    // The caller has to be able to read a detail that carries a code (ass_confirm, language_unknown).
+    const err = new Error(typeof d === 'string' ? d : (d.code || JSON.stringify(d)));
+    err.status = r.status; err.detail = d;
+    throw err;
   }
   return r.json();
 }
@@ -603,6 +621,18 @@ function applyOps(){
       S.cues = op.cues.map(c => ({...c}));
     }
   }
+  // Shifted to before 0:00: the server takes no negative times. Done after all steps, so that
+  // shifting back gives the old times. A line that would end before 0:00 keeps its duration
+  // at the start, so that its text does not silently vanish from the screen.
+  S.clamped = 0;
+  for(const c of S.ops.length ? S.cues : []){
+    if(c.start < 0){
+      S.clamped++;
+      if(c.end <= 0) c.end -= c.start;
+      c.start = 0;
+    }
+    if(c.end < c.start) c.end = c.start;
+  }
   S.dirty = S.ops.length > 0;
   listSig = '';
 }
@@ -621,25 +651,33 @@ function shift(delta){
   if(!S.cues.length){ toast('Laad eerst een ondertitel','err'); return; }
   const from = S.scope==='all' ? 0 : anchorIndex(livePos());
   if(from < 0){ toast('Geen cue vanaf deze positie','err'); return; }
+  const before = S.clamped || 0;
   S.ops.push({type:'shift', from, delta});
-  applyOps(); render();
+  applyOps(); changed();
+  if(S.clamped > before) toast(`${S.clamped} ${S.clamped === 1 ? 'regel valt' : 'regels vallen'} vóór 0:00 en ${S.clamped === 1 ? 'staat' : 'staan'} nu op 0:00`, 'err', 5000);
 }
 function scale(factor){
   if(!S.cues.length){ toast('Laad eerst een ondertitel','err'); return; }
   if(!(factor > 0) || factor === 1){ toast('Van en naar zijn gelijk','err'); return; }
   S.ops.push({type:'scale', factor});
-  applyOps(); render();
+  applyOps(); changed();
+}
+// While saving, the steps that were sent are cut off the front of the list afterwards; taking
+// one back and adding another would then lose the new one.
+function savingNow(){
+  if(S.saving) toast('Even wachten: aan het opslaan', 'err');
+  return S.saving;
 }
 function undo(){
-  if(!S.ops.pop()) return;
-  applyOps(); render();
+  if(savingNow() || !S.ops.pop()) return;
+  applyOps(); rememberUnsaved(); render();
 }
 // Alles terug naar zoals van schijf geladen. Framerates raad je nu eenmaal,
 // dus je wil er een paar kunnen proberen zonder stap voor stap terug te tikken.
 function reset(){
-  if(!S.ops.length) return;
+  if(!S.ops.length || savingNow()) return;
   S.ops = [];
-  applyOps(); render();
+  applyOps(); rememberUnsaved(); render();
   toast('Terug naar het geladen bestand','ok');
 }
 // Verschil tussen nu en zoals-geladen. Werkt voor verschuiven en schalen.
@@ -729,6 +767,7 @@ function render(){
   $('#bUndo').disabled = !S.ops.length;
   $('#bReset').disabled = !S.ops.length;
   updateSaveButton();
+  updateUnsavedBar();
   updateAlignButton();
   $('#cueCount').textContent = S.cues.length ? `\u00b7 ${S.cues.length}` : '';
   renderList(ci);
@@ -785,7 +824,6 @@ function resetFileState(){
   // De taak zelf op de server loopt gewoon door - een mux rondt af en
   // vervangt het bestand op schijf, alleen luisteren we hier niet meer naar.
   if(S.extractCancel){ S.extractCancel(); S.extractCancel = null; }
-  if(S.muxCancel){ S.muxCancel(); S.muxCancel = null; }
   // Zelfde reden als hierboven: een omzet-/inbouwtaak van het bestand dat we
   // verlaten mag zijn uitkomst niet meer op S toepassen (blueprint §5,
   // "Omzetknop" - dezelfde ERNSTIG 1/2-les als de mux-poller hierboven).
@@ -809,6 +847,7 @@ function resetFileState(){
   S.subOrigin = null; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
   S.mkvPath = null; S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = []; S.mkvSize = 0;
   S.subsMeta = {}; S.subMeta = null; S.convLangChoice = null;
+  S.file = null; S.tracksLoaded = false; S.begun = false; S.syncedName = null; S.assForced = false;
   S.audioState = 'idle';
   listSig = '';
 
@@ -822,14 +861,12 @@ function resetFileState(){
   updateAudioButton();
 
   $('#subProg').classList.add('hide');
-  $('#muxProg').classList.add('hide');
   $('#convProg').classList.add('hide');
   $('#convLangTiles').classList.add('hide');
   $('#convLangTilesOther').classList.add('hide');
   // MATIG 5: verweesde emb:-opties expliciet verwijderen in plaats van te
   // vertrouwen op de fillSubs()-aanroep die er meestal toch achteraan komt -
-  // deze functie moet op zichzelf al een schone lei opleveren, ook op de
-  // plek waar hij zonder fillSubs() gebruikt wordt (refreshTrackAfterSave()).
+  // deze functie moet op zichzelf al een schone lei opleveren.
   [...$('#subSel').querySelectorAll('option[data-emb]')].forEach(o => o.remove());
 
   resetSaveStage();
@@ -842,6 +879,11 @@ function resetFileState(){
 // Eén keuzelijst voor losse .srt's ÉN ingebedde sporen (blueprint §5): de
 // optiewaarde is het pad voor een losse srt, "emb:<track_id>" voor een spoor
 // in de MKV zelf. loadSub() splitst op dat voorvoegsel.
+function forgetOpened(){
+  // What belonged to the previously opened file.
+  S.begun = false; S.syncedName = null; S.assForced = false; S.assStage = 0; clearTimeout(S.assTimer);
+  S.staleStage = 0; S.staleOk = false;
+}
 async function loadSub(value){
   // Keuringsronde stap-8-reparatie, ERNSTIG 1: deze functie had geen
   // volgnummer zoals loadEmbeddedTracks() (S._embToken, nu het gedeelde
@@ -859,6 +901,7 @@ async function loadSub(value){
   const token = ++S._selToken;
   if(S.extractCancel){ S.extractCancel(); S.extractCancel = null; }
   $('#subProg').classList.add('hide');
+  forgetOpened();
   if(!value){
     S.base=[]; S.cues=[]; S.ops=[]; S.dirty=false; S.subPath=null;
     S.subOrigin=null; S.trackId=null; S.trackInfo=null; S.subLangChoice=null;
@@ -873,6 +916,7 @@ async function loadSub(value){
   // Het taaloordeel van DEZE srt (blueprint §5, "Omzetknop") - komt al mee
   // met find_srts()/fillSubs(), geen extra aanroep nodig.
   S.subMeta = S.subsMeta[value] || null;
+  if(S.subMeta && S.subMeta.stale) toast(`Dit bestand ${STALE_TXT}`, 'err', 6000);
   S.convLangChoice = null;
   updateMkvBar();
   // GEVONDEN MET DE CDP-BROWSERTEST (niet met lezen te vinden): de
@@ -890,6 +934,8 @@ async function loadSub(value){
     S.subPath = d.path; S.base = d.cues; S.ops = [];
     applyOps(); render();
     toast(`${d.cues.length} cues geladen`,'ok');
+    updateMkvBar();
+    maybeRestore();
   }catch(e){
     if(token !== S._selToken) return;
     toast(e.message,'err');
@@ -901,21 +947,99 @@ async function loadSub(value){
 // Losse .srt's (van find_srts, al aanwezig). De ingebedde sporen komen er
 // via addEmbeddedOptions() ASYNCHROON bij zodra /api/mkv/tracks terug is -
 // dat mag deze lijst niet laten wachten (blueprint §5).
-function fillSubs(subs){
+const ROLE_ORDER = {original:0, sync:1, synced:2};
+const EMBED_TXT = {in_mkv:'in de MKV', waiting:'wacht op de MKV', running:'wordt in de MKV gezet',
+  failed:'niet in de MKV', cancelled:'niet in de MKV', not_mkv:'geen MKV', unknown:'niet zeker of het in de MKV zit'};
+const STALE_TXT = 'hoort bij een vorige versie van de video';
+
+function srtText(s, subs){
+  if(!s.key) return s.name;
+  const flags = (s.forced ? ' (forced)' : '') + (s.hearing_impaired ? ' (SDH)' : '');
+  const head = `${s.display}${flags} · `;
+  if(s.role === 'sync') return head + 'SYNC — ' + (s.stale ? STALE_TXT
+    : s.unsure ? 'niet zeker dat dit het origineel is' : 'kopie van het origineel');
+  if(s.role === 'synced'){
+    if(s.stale) return head + 'SYNCED — ' + STALE_TXT;
+    let status = EMBED_TXT[s.embed_status] || 'niet in de MKV';
+    if(s.embed_status === 'failed' && s.embed_error) status += ` (${s.embed_error})`;
+    if(s.embed_status === 'cancelled') status += ' (zo gekozen)';
+    return head + 'SYNCED — ' + status;
+  }
+  // Two originals of one language: only the name still tells them apart.
+  const twins = subs.filter(x => x.key === s.key && x.role === 'original').length > 1;
+  return head + 'origineel' + (twins ? ` · ${s.name}` : '');
+}
+
+// Puts the loose .srt files in the list without loading one.
+function setSubOptions(subs){
   const sel = $('#subSel');
-  sel.innerHTML = '<option value="">-</option>';
+  [...sel.querySelectorAll('option:not([data-emb])')].forEach(o => o.remove());
+  const none = document.createElement('option');
+  none.value = ''; none.textContent = '-';
+  const before = sel.firstChild;
+  sel.insertBefore(none, before);
   // pad -> taaloordeel (language/lang_origin/display/forced/hearing_impaired,
   // uit lang.detect_srt() via find_srts() - subs.py), voor de omzetknop
   // hieronder: die moet weten wat er in het GESELECTEERDE bestand staat
   // zonder een tweede aanroep te doen.
   S.subsMeta = {};
-  subs.forEach(s=>{
+  const rank = s => [s.key || '~' + s.name, ROLE_ORDER[s.role] || 0, s.name];
+  [...subs].sort((a,b) => { const x = rank(a), y = rank(b);
+    for(let i=0;i<3;i++){ if(x[i] < y[i]) return -1; if(x[i] > y[i]) return 1; }
+    return 0; }).forEach(s=>{
     S.subsMeta[s.path] = s;
     const o = document.createElement('option');
-    o.value = s.path; o.textContent = s.name;
-    sel.appendChild(o);
+    o.value = s.path; o.textContent = srtText(s, subs);
+    sel.insertBefore(o, before);
   });
-  if(subs.length === 1){ sel.value = subs[0].path; loadSub(subs[0].path); }
+}
+
+function fillSubs(subs){
+  $('#subSel').innerHTML = '';
+  setSubOptions(subs);
+  // One language (key): open it at once, SYNCED if there is one, else the original. Never SYNC
+  // by itself: that is the copy for deliberately starting over.
+  const keys = new Set(subs.map(s => s.key || s.path));
+  // never a file of an older release by itself
+  const pick = keys.size === 1 && (subs.find(s => s.role === 'synced' && !s.stale)
+    || subs.find(s => s.role !== 'sync' && !s.stale));
+  $('#subSel').value = pick ? pick.path : '';
+  if(pick) loadSub(pick.path);
+}
+
+// After a save or a finished embedding: names and statuses from the server again, without
+// losing what is open.
+async function refreshList(){
+  const video = S.file, token = S._fileToken;
+  if(!video) return;
+  try{
+    let subs = null;
+    if(S.mode === 'tv'){
+      const d = await api('/api/session');
+      if(d.playing && d.video_path === video) subs = d.subtitles;
+    }
+    // Also in TV mode when the TV no longer plays this video: otherwise "waiting" stays
+    // after a failed embedding and Save stays grey.
+    if(!subs){
+      const d = await api('/api/browse?path=' + encodeURIComponent(video.slice(0, video.lastIndexOf('/')) || '/'));
+      const v = d.videos.find(x => x.path === video);
+      if(v){
+        subs = v.subtitles;
+        const e = entries.find(x => x.path === video);
+        if(e) e.subtitles = v.subtitles;
+      }
+    }
+    if(token !== S._fileToken) return;
+    if(subs){
+      const chosen = $('#subSel').value;
+      setSubOptions(subs);
+      if(S.subOrigin === 'file' && S.subPath){
+        S.subMeta = S.subsMeta[S.subPath] || S.subMeta;
+        $('#subSel').value = S.subPath;
+      } else $('#subSel').value = chosen;
+    }
+    await loadEmbeddedTracks(video);
+  }catch(e){ toast('Lijst niet bijgewerkt: ' + e.message, 'err'); }
 }
 
 // ---------------------------------------------------------------- MKV: sporen ophalen
@@ -929,7 +1053,9 @@ function fillSubs(subs){
 // disabled <option> met de reden erbij (zie de toelichting daar).
 async function loadEmbeddedTracks(path){
   const token = ++S._tracksSeq;   // niet _selToken: zie de toelichting bij die velden
-  S.mkvPath = path;
+  // A mux renumbers the tracks; the opened one is found again by its key.
+  const open = S.subOrigin === 'embedded' && S.mkvPath === path ? S.trackInfo : null;
+  S.mkvPath = path; S.tracksLoaded = false;
   S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = [];
   try{
     const d = await api('/api/mkv/tracks?path=' + encodeURIComponent(path));
@@ -939,7 +1065,14 @@ async function loadEmbeddedTracks(path){
     S.langMore = d.lang_more;
     S.subTracks = d.tracks.filter(t => t.type === 'subtitles');
     S.embTracks = S.subTracks.filter(t => t.editable !== false);
+    S.tracksLoaded = true;
     addEmbeddedOptions();
+    if(open && open.key && S.subOrigin === 'embedded'){
+      const same = S.embTracks.filter(t => t.key === open.key);
+      const now = same.find(t => t.own) || same[0];
+      if(now){ S.trackId = now.id; $('#subSel').value = 'emb:' + now.id; }
+    }
+    if(S.subOrigin === 'file' && S.subMeta && !S.subMeta.key) updateMkvBar();
     if(S.subOrigin === 'embedded'){
       // Zeldzaam: de gebruiker koos al een ingebed spoor voordat de sporenlijst
       // terug was. trackInfo verversen zodat editable/taal actueel is.
@@ -961,7 +1094,7 @@ async function loadEmbeddedTracks(path){
     // alleen in het succespad. Zonder deze aanroep blijven verweesde opties
     // staan: van een vorig bestand (als fillSubs() om wat voor reden dan ook
     // nog niet langs kwam) of, na een geslaagde mux, van vóór de hernummering
-    // als de ververs-aanroep in refreshTrackAfterSave() zelf faalt. Kies je
+    // als de ververs-aanroep in refreshList() zelf faalt. Kies je
     // zo'n optie, dan gaat een track-id van het verkeerde bestand of de
     // verkeerde (oude) nummering het commando in.
     addEmbeddedOptions();
@@ -996,7 +1129,9 @@ function addEmbeddedOptions(){
     } else {
       o.value = 'emb:' + t.id;
       const codec = t.editable === 'convert' ? `${t.codec} → wordt SRT` : t.codec;
-      o.textContent = `[${t.id}] ${t.language_display} · ${codec} (ingebed)`;
+      const role = t.unsure ? 'niet zeker het origineel' : t.own ? 'SYNCED' : 'origineel';
+      const flags = (t.forced ? ' (forced)' : '') + (t.hearing_impaired ? ' (SDH)' : '');
+      o.textContent = `[${t.id}] ${t.language_display}${flags} · ${role} · ${codec} (ingebed)`;
     }
     sel.appendChild(o);
   });
@@ -1019,6 +1154,7 @@ async function loadEmbeddedSub(trackId){
   S.trackId = trackId;
   S.trackInfo = S.embTracks.find(t => t.id === trackId) || null;
   S.subLangChoice = null;   // nieuw spoor: taal van HET OUDE spoor is het startpunt
+  forgetOpened();
   // Een ingebed spoor is geen losse srt - de omzetknop hoort dus te verdwijnen
   // (blueprint §5: die knop gaat over het inbouwen van een LOSSE srt).
   S.subMeta = null; S.convLangChoice = null; resetConvertStage();
@@ -1067,13 +1203,14 @@ function applyExtracted(job){
   $('#subProgFill').style.width = '100%';
   $('#subProgPct').textContent = '100%';
   $('#subProgTxt').textContent = 'gereed';
-  // Geen los pad: opslaan gaat voortaan via /api/mkv/save, niet
-  // /api/subtitle/save (blueprint §4: het werkbestand ligt in CACHE_DIR,
-  // buiten ALLOWED_ROOTS, en wordt daarom nooit als subPath aangeboden).
+  // No loose path: the work file is in CACHE_DIR, outside ALLOWED_ROOTS, and on Save the server
+  // gets the track number.
   S.subPath = null;
   S.base = job.cues; S.ops = [];
   applyOps(); render();
   toast(`${job.cues.length} cues geladen (ingebed spoor ${S.trackId})`,'ok');
+  maybeRestore();
+  begin();          // SYNC is made at extraction
 }
 
 // ---------------------------------------------------------------- MKV: taalkeuze en opslaan
@@ -1082,16 +1219,23 @@ function applyExtracted(job){
 // (SUB_LANG_BUTTONS + "Andere…") in dezelfde .nudge-stijl als de bestaande
 // verschuifknoppen.
 function langLineText(){
+  if(S.subOrigin === 'file'){
+    // Only for a loose srt whose name has no language.
+    return S.subLangChoice ? `Taal: ${S.subLangChoice.display} · gewijzigd` : 'Taal: Onbekend · geen label';
+  }
   if(!S.trackInfo) return 'Sporen laden…';
   const display = S.subLangChoice ? S.subLangChoice.display : S.trackInfo.language_display;
   const origin = S.subLangChoice ? 'gewijzigd' : 'van het bestaande spoor';
   return `Taal: ${display} · ${origin}`;
 }
+const needsTiles = () => S.subOrigin === 'embedded' || (S.subOrigin === 'file' && !!S.subPath && !!S.subMeta && !S.subMeta.key);
 
+// "Onbekend" gives no file name, so it is no choice for Save (the convert button keeps it).
+const named = t => t.code !== 'und';
 function renderLangTiles(){
   const main = $('#langTilesMain');
   main.innerHTML = '';
-  S.langButtons.forEach(t=>{
+  S.langButtons.filter(named).forEach(t=>{
     const b = document.createElement('button');
     b.className = 'nudge';
     b.innerHTML = `${t.display}<i>${t.code}</i>`;
@@ -1106,7 +1250,7 @@ function renderLangTiles(){
 
   const other = $('#langTilesOther');
   other.innerHTML = '';
-  S.langMore.forEach(t=>{
+  S.langMore.filter(named).forEach(t=>{
     const b = document.createElement('button');
     b.className = 'nudge';
     b.innerHTML = `${t.display}<i>${t.code}</i>`;
@@ -1120,17 +1264,17 @@ function pickLang(code, display){
   $('#langTiles').classList.add('hide');
   $('#langTilesOther').classList.add('hide');
   $('#langLine').textContent = langLineText();
-  // De taal staat IN de bevestigingstekst (blueprint §3b: "in dezelfde
-  // bevestiging als de omvang, niet ergens anders"). Een lopende bevestiging
-  // toonde dus nog de oude taal - die vervalt, opnieuw tikken bevestigt de
-  // nieuwe.
+  // Another language means other SYNC and SYNCED files, and a confirmation under way was
+  // about the previous one.
+  forgetOpened();
   resetSaveStage();
+  if(S.subOrigin === 'embedded' ? S.base.length : S.dirty) begin();
 }
 
 function updateMkvBar(){
-  const embedded = S.subOrigin === 'embedded';
-  $('#mkvBar').classList.toggle('hide', !embedded);
-  if(!embedded) return;
+  const show = needsTiles();
+  $('#mkvBar').classList.toggle('hide', !show);
+  if(!show){ resetSaveStage(); return; }
   $('#langLine').textContent = langLineText();
   // Rij dicht bij elke wissel van spoor - de vorige keuze hoort niet open te
   // blijven staan voor een net geladen ander spoor.
@@ -1141,216 +1285,416 @@ function updateMkvBar(){
 }
 
 $('#langLine').onclick = () => {
-  if(!S.trackInfo) return;
+  if(S.subOrigin === 'embedded' && !S.trackInfo) return;
   $('#langTiles').classList.toggle('hide');
 };
 
-// ---- de tik-bevestiging op #bSave voor een ingebed spoor ----
+// ---------------------------------------------------------------- SYNC, SYNCED and Save
+const isMkvFile = () => !!S.file && S.file.toLowerCase().endsWith('.mkv');
+const hasOpened = () => S.subOrigin === 'embedded' ? S.trackId !== null : !!S.subPath;
+
+// The key (language|forced|sdh) of what is open; null = the language is unknown.
+function currentKey(){
+  const meta = S.subOrigin === 'embedded' ? S.trackInfo : S.subMeta;
+  if(!meta) return null;
+  if(S.subLangChoice) return `${S.subLangChoice.code}|${meta.forced ? 1 : 0}|${meta.hearing_impaired ? 1 : 0}`;
+  return meta.key || null;
+}
+function syncedName(){
+  if(S.syncedName) return S.syncedName;
+  const meta = S.subOrigin === 'embedded' ? S.trackInfo : S.subMeta;
+  return !S.subLangChoice && meta ? meta.synced_name || null : null;
+}
+// The tracks embedding would replace (same rule as mkv.embed_plan on the server).
+const matching = () => S.subTracks.filter(t => t.editable !== false && t.key === currentKey());
+function needsAss(){
+  if(S.assForced) return true;
+  const m = matching();
+  return CFG.embed && isMkvFile() && m.length === 1 && !!m[0].ass;
+}
+function twoTracksText(ids){
+  const name = (S.subLangChoice && S.subLangChoice.display) ||
+    (S.subOrigin === 'embedded' ? S.trackInfo && S.trackInfo.language_display : S.subMeta && S.subMeta.display) || '';
+  return `niet in de MKV: twee ${name} sporen (${ids.join(', ')})`;
+}
+function saveLineText(){
+  const head = `Opslaan schrijft: ${syncedName() || 'een SYNCED-bestand'}`;
+  if(!isMkvFile()) return head + ' · geen MKV';
+  if(!CFG.embed) return head + ' · inbedden staat uit';
+  if(!S.tracksLoaded) return head + ' · daarna in de MKV';
+  const m = matching();
+  if(m.length > 1) return head + ' · ' + twoTracksText(m.map(t => t.id));
+  if(!m.length) return head + ' · daarna in de MKV, als nieuw spoor';
+  return head + ` · daarna in de MKV, vervangt spoor ${m[0].id}` + (m[0].name ? ` '${m[0].name}'` : '');
+}
+
+// Opening SYNCED and saving it again without changes is how a failed or cancelled embedding
+// is done after all.
+const canRetryEmbed = () => S.subOrigin === 'file' && !!S.subMeta && S.subMeta.role === 'synced' &&
+  CFG.embed && isMkvFile() && !['in_mkv', 'waiting', 'running'].includes(S.subMeta.embed_status);
+
+// The shift of the first cue that moved, for the button.
+function offsetText(){
+  for(let i=0;i<S.cues.length;i++){
+    const d = totalOffsetAt(i);
+    if(d) return (d > 0 ? '+' : '\u2212') + (Math.abs(d)/1000).toFixed(1).replace('.', ',') + ' s';
+  }
+  return '';
+}
+
 function resetSaveStage(){
-  S.mkvSaveStage = 0;
-  clearTimeout(S.mkvSaveTimer);
+  S.assStage = 0;
+  clearTimeout(S.assTimer);
   updateSaveButton();
 }
 
 function updateSaveButton(){
-  const btn = $('#bSave');
-  const warn = $('#saveWarn');
-  if(S.subOrigin !== 'embedded'){
-    warn.classList.add('hide');
-    btn.textContent = 'Opslaan';
-    btn.disabled = !S.dirty;
-    return;
-  }
-  if(!S.trackInfo){
-    // Sporenlijst nog niet terug (of geladen bestand heeft geen bewerkbaar
-    // spoor meer): geen taal bekend, dus geen bevestiging tonen die een
-    // verkeerd label zou kunnen vastzetten.
-    warn.classList.add('hide');
-    btn.textContent = 'kies eerst een taal';
-    btn.disabled = true;
-    return;
-  }
-  if(!S.dirty){
-    warn.classList.add('hide');
-    btn.textContent = 'In MKV opslaan';
-    btn.disabled = true;
-    return;
-  }
-  const convert = S.trackInfo.editable === 'convert';
-  const stage = S.mkvSaveStage;
-  // stage 0 is ALTIJD het startpunt "In MKV opslaan", of het spoor nu direct
-  // bewerkbaar is of eerst een ASS/SSA-omzetting nodig heeft - alleen het
-  // AANTAL tikken daarna verschilt (twee resp. drie, blueprint §5).
-  if(stage === 0){
-    warn.classList.add('hide');
-    btn.textContent = 'In MKV opslaan';
-    btn.disabled = false;
-  } else if(convert && stage === 1){
-    // Drie tikken bij ASS/SSA (blueprint §5): eerst deze aparte waarschuwing,
-    // want opmaak en plaatsing gaan verloren en dat is met niets terug te
-    // draaien - geen tweede sync haalt ze terug.
-    warn.classList.remove('hide');
-    warn.textContent = 'Let op · opmaak en plaatsing gaan verloren';
-    btn.textContent = 'Ik weet het, ga door';
-    btn.disabled = false;
-  } else {
-    warn.classList.add('hide');
-    const langDisplay = S.subLangChoice ? S.subLangChoice.display : S.trackInfo.language_display;
-    let txt = `Bevestig · herschrijft ${fmtSize(S.mkvSize)} · spoor als ${langDisplay}`;
-    if(S.mkvPath && S.videoPath && S.mkvPath === S.videoPath){
-      txt += ' · de speler heeft dit bestand open — stop de weergave eerst';
+  const btn = $('#bSave'), line = $('#saveLine');
+  const open = hasOpened() && !!S.file && S.cues.length > 0;
+  const key = open ? currentKey() : null;
+  line.classList.toggle('hide', !open);
+  if(open) line.textContent = key ? saveLineText() : 'Kies eerst een taal';
+  if(S.saving){ btn.textContent = 'Bezig…'; btn.disabled = true; return; }
+  if(!open || !(S.dirty || canRetryEmbed())){ btn.textContent = 'Opslaan'; btn.disabled = true; return; }
+  if(!key){ btn.textContent = 'kies eerst een taal'; btn.disabled = true; return; }
+  btn.disabled = false;
+  const off = offsetText();
+  btn.textContent = S.staleStage === 1 ? 'Hoort bij een vorige versie van de video — tik nog eens'
+    : S.assStage === 1 ? 'ASS-opmaak gaat verloren in de MKV — tik nog eens'
+    : S.assStage === 2 ? 'Zeker? tik nog eens'
+    : off ? `Opslaan · ${off}` : 'Opslaan';
+}
+
+const baseName = path => path.split('/').pop();
+const sourceOfOpened = () => S.subOrigin === 'embedded' ? {track_id: S.trackId} : {srt_path: S.subPath};
+function requestBody(){
+  const body = {video_path: S.file, source: sourceOfOpened()};
+  if(S.subLangChoice) body.language = S.subLangChoice.code;
+  return body;
+}
+
+// SYNC: the copy of the original, once per opened file. If it fails, nudging goes on; Save
+// tries again.
+async function begin(){
+  if(S.begun || !S.file || !hasOpened() || !currentKey()) return;
+  S.begun = true;
+  const token = S._selToken;
+  try{
+    const d = await api('/api/sync/begin', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(requestBody())});
+    if(token !== S._selToken) return;
+    S.syncedName = d.synced_name || null;
+    updateSaveButton();
+    if(d.unsure){
+      toast('Niet zeker dat dit het origineel is: het spoor draagt de naam van een eigen bewerking', 'err', 8000);
     }
-    btn.textContent = txt;
-    btn.disabled = false;
+    if(d.created){
+      // not over a warning that is still on screen: the list shows the copy anyway
+      if(!$('#toast').className.includes('show err')) toast(`Kopie gemaakt: ${baseName(d.sync)}`, 'ok');
+      refreshList();
+    }
+  }catch(e){
+    if(token === S._selToken) toast('Kopie niet gemaakt: ' + e.message, 'err', 6000);
   }
 }
 
-function updateMuxLabel(job, startedAt){
-  const pct = job.percent || 0;
-  let txt = job.phase || 'muxen';
-  if(pct > 0 && pct < 100){
-    const elapsedS = (performance.now() - startedAt) / 1000;
-    const etaS = elapsedS / pct * (100 - pct);
-    txt += ` · ${fmtDur(elapsedS)} verstreken, nog ~${fmtDur(etaS)}`;
-  }
-  $('#muxTxt').textContent = txt;
-  $('#muxPct').textContent = pct + '%';
+// After every change by the user.
+function changed(){
+  rememberUnsaved();
+  begin();
+  render();
 }
 
-// ERNSTIG 3: mkvmerge hernummert de sporen bij het muxen - onze eigen srt is
-// altijd het laatste invoerbestand, dus het spoor eruit wordt in de uitvoer
-// het HOOGST GENUMMERDE tekstspoor (gemeten, zie mkv.py bij
-// _execute_transaction: "het spoor eruit is in de uitvoer het hoogst
-// genummerde"). Zonder de sporenlijst opnieuw op te halen gebruikt een
-// tweede, snel achter elkaar volgende correctie het oude S.trackId, dat na
-// de mux een ANDER spoor kan aanduiden (bv. een anderstalig ondertitelspoor)
-// - de backend controleert track_id alleen op bestaan en bewerkbaarheid, niet
-// op taal, en zou dus zwijgend het verkeerde spoor overschrijven.
-//
-// Bewust een eigen, kleine matching hier in plaats van de generieke
-// "S.embTracks.find(t => t.id === S.trackId)" die loadEmbeddedTracks() al
-// voor het gewone geval gebruikt: die zoekt op het OUDE trackId, en dat
-// nummer kan na de mux toevallig een ANDER spoor treffen - precies de fout
-// die deze bevinding beschrijft. Hier pakken we in plaats daarvan het
-// hoogst genummerde tekstspoor, dezelfde regel als de backend zelf hanteert.
-async function refreshTrackAfterSave(path){
-  await loadEmbeddedTracks(path);
-  // Ondertussen elders geopend, of het opgeslagen spoor is niet meer
-  // 'embedded' (bv. de gebruiker koos intussen een losse .srt)? Dan is er
-  // niets meer om het nieuwe trackId aan te koppelen.
-  if(S.mkvPath !== path || S.subOrigin !== 'embedded') return;
-  const subs = S.embTracks.filter(t => t.type === 'subtitles');
-  const newest = subs.length ? subs.reduce((a,b) => b.id > a.id ? b : a) : null;
-  if(newest){
-    S.trackId = newest.id;
-    S.trackInfo = newest;
-  }
-  // De taal van het spoor dat we net schreven IS nu de taal van dat spoor -
-  // terug naar "van het bestaande spoor" (zelfde startpunt als
-  // loadEmbeddedSub() bij het openen van een spoor), tot een nieuwe tik.
-  S.subLangChoice = null;
-  updateMkvBar();
+function embedToast(embed, tvReloaded){
+  const head = 'SYNCED opgeslagen' + (tvReloaded ? ' · tv herladen' : '');
+  if(embed.error) return {msg:`${head} · niet in de MKV: ${embed.error}`, kind:'err'};
+  if(embed.skipped === 'not_mkv') return {msg:head + ' · geen MKV', kind:'ok'};
+  if(embed.skipped === 'off') return {msg:head + ' · inbedden staat uit', kind:'ok'};
+  if(embed.skipped === 'two_tracks') return {msg:head + ' · ' + twoTracksText(embed.tracks), kind:'err'};
+  const when = {playing:'in de MKV na het kijken', free:'wordt nu in de MKV gezet',
+    unknown:'in de MKV zodra Jellyfin bereikbaar is'}[embed.state] || 'in de MKV';
+  return {msg:`${head} · ${when}`, kind:'ok'};
 }
 
-// Na het opslaan van een losse srt: het inbedden in de MKV volgen op dezelfde balk als het opslaan van
-// een spoor. De srt zelf is al opgeslagen; een mislukt inbedden laat hem staan en zegt dat.
-async function embedHint(video, language){
-  const d = await api('/api/mkv/tracks?path=' + encodeURIComponent(video));
-  const subs = d.tracks.filter(t => t.type === 'subtitles');
-  const same = subs.filter(t => t.language === language);
-  // Het nieuwe spoor wordt altijd het laatste van zijn taal (zie player.py).
-  return same.length ? {language, codec:'subrip', ordinal: same.length - 1} : null;
+async function doSave(confirmAss){
+  const token = S._fileToken, selected = S._selToken, done = S.ops.length;
+  const sent = S.cues.map(c => ({start:Math.round(c.start), end:Math.round(c.end), text:c.text}));
+  const body = {...requestBody(), cues: sent, embed: CFG.embed};
+  if(confirmAss) body.confirm = 'ass_loss';
+  if(S.staleOk) body.stale_ok = true;
+  const entry = openedEntry(), sentOps = JSON.stringify(S.ops);
+  S.saving = true; updateSaveButton();
+  try{
+    const d = await api('/api/sync/save', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)});
+    if(entry) dropSent(entry, sentOps, done, d, sent);
+    loadQueue();
+    // When the answer arrives the queue has not looked yet whether something plays: without this
+    // second request the strip says "waiting for the MKV" for up to 30 s instead of which device.
+    if(d.embed.pending) setTimeout(loadQueue, 3000);
+    if(token !== S._fileToken || selected !== S._selToken){
+      toast(`${baseName(d.saved)} opgeslagen`, 'ok'); return;
+    }
+    const noSync = d.sync_error ? ` · geen SYNC gemaakt: ${d.sync_error}` : '';
+    // From now on SYNCED is open. What was nudged while saving stays.
+    const old = S.subOrigin === 'embedded' ? S.trackInfo : S.subMeta;
+    const [code] = d.key.split('|');
+    S.subMeta = {path:d.saved, name:baseName(d.saved), role:'synced', key:d.key, synced_name:d.synced_name,
+      language:code, display:(S.subLangChoice && S.subLangChoice.display) || old.language_display || old.display,
+      forced:old.forced, hearing_impaired:old.hearing_impaired,
+      embed_status: d.embed.pending ? 'waiting' : d.embed.skipped === 'not_mkv' ? 'not_mkv' : null};
+    S.subOrigin = 'file'; S.subPath = d.saved; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
+    S.syncedName = d.synced_name; S.assForced = false; S.begun = true;
+    S.base = sent; S.ops = S.ops.slice(done); applyOps();
+    if(S.ops.length) rememberUnsaved();
+    if(![...$('#subSel').options].some(o => o.value === d.saved)){
+      const o = document.createElement('option');
+      o.value = d.saved; o.textContent = d.synced_name; $('#subSel').appendChild(o);
+    }
+    $('#subSel').value = d.saved;
+    updateMkvBar(); render();
+    refreshList();
+    const player = await refreshPlayer('srt', d.saved, null);
+    // Do not push a red message about Jellyfin or the player away at once.
+    if(player !== 'err'){
+      const m = embedToast(d.embed, player === 'ok');
+      toast(m.msg + noSync, noSync ? 'err' : m.kind, noSync ? 8000 : 5000);
+    } else if(d.embed.error || d.embed.skipped === 'two_tracks'){
+      const m = embedToast(d.embed, false);
+      toast(m.msg + noSync, m.kind, 8000);
+    }
+  }catch(e){
+    if(e.detail && e.detail.code === 'stale_confirm'){
+      // the list did not say so yet
+      askStale();
+    } else if(e.detail && e.detail.code === 'ass_confirm'){
+      // The page did not know (track list not in yet): the sequence starts here.
+      S.assForced = true; armAss(1);
+    } else toast(e.message, 'err', 8000);
+  }finally{
+    S.saving = false; updateSaveButton();
+  }
 }
-function followEmbed(jobId, video, srtPath){
-  const prog = $('#muxProg');
-  prog.classList.remove('hide', 'done', 'err');
-  $('#muxTxt').textContent = 'inbedden in de MKV'; $('#muxPct').textContent = '0%';
-  $('#muxFill').style.width = '0%';
-  const startedAt = performance.now();
-  const language = alignLang();
-  S.muxCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(jobId), {
-    onTick: j => { $('#muxFill').style.width = (j.percent||0) + '%'; updateMuxLabel(j, startedAt); },
-    onDone: async j => {
-      S.muxCancel = null;
-      $('#muxFill').style.width = '100%';
-      prog.classList.add('done');
-      $('#muxTxt').textContent = 'ingebed'; $('#muxPct').textContent = '100%';
-      toast('Opgeslagen en ingebed in de MKV', 'ok');
-      let hint = null;
-      try{ hint = language ? await embedHint(video, language) : null; }catch(e){ /* zonder hint zoekt de server zelf */ }
-      refreshPlayer('mkv', video, hint);
-    },
-    onError: j => {
-      S.muxCancel = null;
-      prog.classList.add('err');
-      $('#muxTxt').textContent = j.error || 'inbedden mislukt';
-      toast('Opgeslagen als srt, maar inbedden mislukte: ' + (j.error || 'onbekende fout'), 'err', 8000);
-      refreshPlayer('srt', srtPath, null);
-    },
+
+const staleOpen = () => S.subOrigin === 'file' && !!S.subMeta && !!S.subMeta.stale;
+function askStale(){
+  S.staleStage = 1; S.staleOk = false;
+  toast(`Dit bestand ${STALE_TXT}: de tijden en de tekst kunnen niet passen`, 'err', 6000);
+  updateSaveButton();
+}
+
+// Three taps for ASS/SSA; no confirm() window, on a wall display tapping is all there is.
+function armAss(stage){
+  S.assStage = stage;
+  clearTimeout(S.assTimer);
+  S.assTimer = setTimeout(() => { S.assStage = 0; updateSaveButton(); }, 10000);
+  updateSaveButton();
+}
+
+// ---------------------------------------------------------------- queue (embedding)
+const SEEN = 'sync.seenDone';
+function readSeen(){
+  try{ const v = JSON.parse(localStorage.getItem(SEEN) || '[]'); return Array.isArray(v) ? v : []; }
+  catch(e){ return []; }
+}
+// With the finish time: a later save reuses the same id.
+const seenKey = it => `${it.id}:${it.finished}`;
+const episode = name => (name.match(/S\d+E\d+/i) || [name])[0];
+const clockText = ts => new Date(ts * 1000).toLocaleTimeString('nl-BE', {hour:'2-digit', minute:'2-digit'});
+
+function queueText(it){
+  const saved = 'SYNCED opgeslagen · ';
+  if(it.state === 'running') return `In de MKV zetten…${it.percent === null ? '' : ` ${it.percent} %`}`;
+  if(it.state === 'done') return `Klaar ${clockText(it.finished)} · ` + (it.verified
+    ? `SYNCED zit in de MKV als '${it.track_name}'` : 'in de MKV, Jellyfin nog niet bijgewerkt');
+  if(it.state === 'failed') return `Niet in de MKV gezet: ${it.error}`;
+  if(it.waiting_reason === 'playing') return saved + `wacht tot ${it.waiting_for} stopt`;
+  if(it.waiting_reason === 'unknown') return saved + 'wacht: Jellyfin onbereikbaar';
+  if(it.waiting_reason === 'missing') return saved + 'wacht: de map van de video is niet bereikbaar';
+  if(it.eta_s !== null) return saved + `in de MKV over ${Math.max(1, Math.ceil(it.eta_s / 60))} min`;
+  return saved + 'wacht op de MKV';
+}
+
+function renderQueue(){
+  const box = $('#queue');
+  box.innerHTML = '';
+  const seen = readSeen();
+  S.queue.forEach(it => {
+    if(it.state === 'cancelled' || (['done','failed'].includes(it.state) && seen.includes(seenKey(it)))) return;
+    const row = document.createElement('div');
+    row.className = 'qrow ' + it.state;
+    const txt = document.createElement('span');
+    txt.textContent = `${episode(it.name)} — ${queueText(it)}`;
+    row.appendChild(txt);
+    const button = (label, onTap) => {
+      const b = document.createElement('button');
+      b.className = 'act'; b.textContent = label; b.onclick = onTap; row.appendChild(b);
+    };
+    if(it.state === 'waiting') button(S.cancelArm && S.cancelArm.id === it.id ? 'Zeker niet?' : 'Niet inbedden', () => cancelTap(it.id));
+    if(it.state === 'done' || it.state === 'failed') button('OK', () => {
+      try{ localStorage.setItem(SEEN, JSON.stringify([...readSeen(), seenKey(it)].slice(-50))); }catch(e){ /* private mode */ }
+      renderQueue();
+    });
+    box.appendChild(row);
   });
 }
 
-async function doMkvSave(){
-  const btn = $('#bSave');
-  btn.disabled = true;
-  const prog = $('#muxProg');
-  prog.classList.remove('hide', 'done', 'err');
-  $('#muxTxt').textContent = 'muxen'; $('#muxPct').textContent = '0%';
-  $('#muxFill').style.width = '0%';
-  const startedAt = performance.now();
-  // Vastleggen vóór het antwoord binnen is: als de gebruiker ondertussen een
-  // ander bestand opent, zet resetFileState() S.mkvPath/S.trackId al op het
-  // nieuwe bestand - de rest van deze functie moet dan over DIT bestand
-  // blijven gaan, niet over wat er inmiddels in S staat.
-  const path = S.mkvPath, trackId = S.trackId;
-
-  const body = {
-    path, track_id: trackId,
-    cues: S.cues.map(c => ({start: Math.round(c.start), end: Math.round(c.end), text: c.text})),
-  };
-  if(S.subLangChoice) body.language = S.subLangChoice.code;
-
-  try{
-    const d = await api('/api/mkv/save', {method:'POST',
-      headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
-    // ERNSTIG 2: de afmeldfunctie bewaren, zoals S.jobCancel/S.extractCancel
-    // dat al doen voor audio en uithalen. resetFileState() roept hem aan bij
-    // elke navigatie weg van dit bestand: de mux op de server loopt gewoon
-    // door en vervangt het bestand (dat mag, en moet - anders staat er een
-    // brok te verweesen), maar zonder deze afmelding zou onDone() hieronder
-    // straks S.base/S.ops/S.dirty van een inmiddels ANDER geopend bestand
-    // overschrijven en de dirty-vlag stilzwijgend wissen.
-    S.muxCancel = pollJob('/api/mkv/job?id=' + encodeURIComponent(d.job.id), {
-      onTick: j => { $('#muxFill').style.width = (j.percent||0) + '%'; updateMuxLabel(j, startedAt); },
-      onDone: async j => {
-        S.muxCancel = null;
-        $('#muxFill').style.width = '100%';
-        prog.classList.add('done');
-        $('#muxTxt').textContent = 'gereed'; $('#muxPct').textContent = '100%';
-        // Wat op schijf staat is nu de nieuwe basis (zelfde afspraak als de
-        // bestaande /api/subtitle/save-tak hieronder).
-        S.base = S.cues.map(c => ({...c, start: Math.round(c.start), end: Math.round(c.end)}));
-        S.ops = []; applyOps(); render();
-        toast('Opgeslagen in de MKV','ok');
-        await refreshTrackAfterSave(path);
-        updateSaveButton();
-        // Bij een MKV gebeurt het herladen altijd door opnieuw te starten (zie player.py).
-        refreshPlayer('mkv', path, mkvTrackHint());
-      },
-      onError: j => {
-        S.muxCancel = null;
-        prog.classList.add('err');
-        $('#muxTxt').textContent = j.error || 'opslaan mislukt';
-        toast(j.error || 'Opslaan mislukt','err');
-        updateSaveButton();
-      },
-    });
-  }catch(e){
-    prog.classList.add('err');
-    $('#muxTxt').textContent = e.message;
-    toast(e.message,'err');
-    updateSaveButton();
+async function cancelTap(id){
+  if(!S.cancelArm || S.cancelArm.id !== id){
+    if(S.cancelArm) clearTimeout(S.cancelArm.timer);
+    S.cancelArm = {id, timer:setTimeout(() => { S.cancelArm = null; renderQueue(); }, 10000)};
+    renderQueue(); return;
   }
+  clearTimeout(S.cancelArm.timer); S.cancelArm = null;
+  try{
+    await api('/api/pending/cancel', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({id})});
+  }catch(e){ toast(e.message, 'err'); }
+  await loadQueue();
+  refreshList();
+}
+
+async function loadQueue(){
+  clearTimeout(S.queueTimer);
+  let again = 30000;           // also after an error: a restart of the service passes by itself
+  try{
+    const d = await api('/api/pending');
+    S.queue = d.items || [];
+    S.queue.forEach(it => {
+      const before = S.queueStates[it.id];
+      if((before === 'waiting' || before === 'running') && (it.state === 'done' || it.state === 'failed')){
+        if(it.state === 'done') toast(`${episode(it.name)}: SYNCED zit nu in de MKV`, 'ok', 5000);
+        if(it.video === S.file) refreshList();
+      }
+      S.queueStates[it.id] = it.state;
+    });
+    renderQueue();
+    if(S.queue.some(it => it.state === 'running')) again = 5000;
+    else if(!S.queue.some(it => it.state === 'waiting')) again = 0;
+  }catch(e){ console.warn('wachtrij niet opgehaald: ' + e.message); }
+  if(again){ clearTimeout(S.queueTimer); S.queueTimer = setTimeout(loadQueue, again); }
+}
+
+// ---------------------------------------------------------------- unsaved work
+// Changes without Save stay in the browser, per file; they are never saved silently and they
+// never disappear without the page saying so.
+const UNSAVED = 'sync.unsaved';
+const UNSAVED_MAX = 10, UNSAVED_DAYS = 7;       // enough for an evening of episodes
+const PAGE_ID = Math.random().toString(36).slice(2);
+const openingId = () => PAGE_ID + '/' + S._selToken;
+const fingerprint = () => S.base.length ? [S.base.length, S.base[0].start, S.base[S.base.length-1].start].join(':') : '';
+
+function openedEntry(){
+  if(!S.file || !hasOpened()) return null;
+  const opened = S.subOrigin === 'embedded'
+    ? {kind:'track', key:S.trackInfo ? S.trackInfo.key : null, own:!!(S.trackInfo && S.trackInfo.own), id:S.trackId}
+    : {kind:'srt', path:S.subPath};
+  return {video:S.file, opened};
+}
+function sameOpened(a, b){
+  if(a.video !== b.video || a.opened.kind !== b.opened.kind) return false;
+  if(a.opened.kind === 'srt') return a.opened.path === b.opened.path;
+  return a.opened.key ? a.opened.key === b.opened.key && a.opened.own === b.opened.own : a.opened.id === b.opened.id;
+}
+function writeUnsaved(list){
+  S.unsaved = list;
+  try{ list.length ? localStorage.setItem(UNSAVED, JSON.stringify(list)) : localStorage.removeItem(UNSAVED); }
+  catch(e){ toast('Niet-opgeslagen werk kan niet bewaard worden; het blijft alleen zolang deze pagina open is', 'err', 6000); }
+}
+const unsavedFor = entry => S.unsaved.find(u => sameOpened(u, entry));
+function dropUnsaved(entry){
+  writeUnsaved(S.unsaved.filter(u => !sameOpened(u, entry)));
+}
+// Only what was sent is saved. Steps made after it, for a file that was left meanwhile, stay
+// as unsaved work on top of the SYNCED that was just written.
+function dropSent(entry, sentOps, done, d, sent){
+  const old = unsavedFor(entry);
+  if(!old || JSON.stringify(old.ops.slice(0, done)) !== sentOps) return;   // other work: keep
+  dropUnsaved(entry);
+  if(old.ops.length === done) return;
+  writeUnsaved([...S.unsaved, {...old, opened:{kind:'srt', path:d.saved}, ops:old.ops.slice(done),
+    fingerprint:[sent.length, sent[0].start, sent[sent.length-1].start].join(':'), offset:'', load:''}]);
+}
+function rememberUnsaved(){
+  const entry = openedEntry();
+  if(!entry) return;
+  const old = unsavedFor(entry);
+  if(!S.ops.length){
+    if(old) dropUnsaved(entry);
+    return;
+  }
+  // Work of an earlier visit that was not taken back with "Terug" is replaced by this one.
+  if(old && old.load !== openingId()) toast(`Eerder niet-opgeslagen werk van ${old.name} is vervangen`, 'err', 5000);
+  const list = S.unsaved.filter(u => u !== old);
+  list.push({...entry, name:episode(baseName(S.file).replace(/\.[^.]+$/, '')), key:currentKey(),
+    lang:S.subLangChoice, fingerprint:fingerprint(), ops:S.ops, offset:offsetText(), at:Date.now(), load:openingId()});
+  while(list.length > UNSAVED_MAX){
+    const gone = list.shift();
+    toast(`Niet-opgeslagen werk van ${gone.name} is vervallen (meer dan ${UNSAVED_MAX} bestanden)`, 'err', 6000);
+  }
+  writeUnsaved(list);
+}
+function loadUnsaved(){
+  S.unsaved = [];
+  try{
+    const v = JSON.parse(localStorage.getItem(UNSAVED) || '[]');
+    const stored = Array.isArray(v) ? v : [v];      // one object: what an earlier version stored
+    const usable = stored.filter(u => u && typeof u.video === 'string' && u.opened && Array.isArray(u.ops));
+    const fresh = usable.filter(u => Date.now() - u.at < UNSAVED_DAYS*86400e3);
+    const old = usable.filter(u => !fresh.includes(u));
+    writeUnsaved(fresh.slice(-UNSAVED_MAX));
+    if(old.length) toast(`Niet-opgeslagen werk ouder dan ${UNSAVED_DAYS} dagen is gewist: ${old.map(u => u.name).join(', ')}`, 'err', 8000);
+  }catch(e){ console.warn('niet-opgeslagen werk niet leesbaar: ' + e.message); }
+}
+// The newest one that is not what is being worked on right now.
+function barEntry(){
+  const entry = openedEntry();
+  const others = S.unsaved.filter(u => !(S.dirty && entry && sameOpened(u, entry)));
+  return {u:others[others.length - 1], more:others.length - 1};
+}
+function updateUnsavedBar(){
+  const {u, more} = barEntry();
+  $('#unsavedBar').classList.toggle('hide', !u);
+  if(u) $('#unsavedTxt').textContent =
+    `Niet opgeslagen: ${u.name}${u.offset ? ' · ' + u.offset : ''}${more > 0 ? ` (+${more})` : ''}`;
+}
+// After cues are loaded: is this the file "Terug" was tapped for?
+function maybeRestore(){
+  const u = S.restore, entry = openedEntry();
+  if(!u || !entry || !sameOpened(u, entry)) return;
+  S.restore = null;
+  if(u.fingerprint !== fingerprint()){
+    toast('Het bestand is intussen veranderd; je wijzigingen zijn niet teruggezet', 'err', 8000);
+    return;
+  }
+  if(u.lang){ S.subLangChoice = u.lang; updateMkvBar(); }
+  S.ops = u.ops.map(o => ({...o}));
+  u.load = openingId();
+  applyOps(); render();
+  toast('Niet-opgeslagen wijzigingen teruggezet', 'ok');
+}
+async function goBack(){
+  const u = barEntry().u;
+  if(!u) return;
+  S.restore = u;
+  if(S.file !== u.video){
+    const dir = u.video.slice(0, u.video.lastIndexOf('/')) || '/';
+    if(S.mode !== 'local') await setMode('local', dir); else await browse(dir);
+    const e = entries.find(x => x.path === u.video);
+    if(!e){ S.restore = null; toast('De video staat er niet meer', 'err'); return; }
+    openEntry(e);
+  }
+  if(u.opened.kind === 'srt'){
+    if(!S.subsMeta[u.opened.path]){ S.restore = null; toast('Die ondertitel staat er niet meer', 'err'); return; }
+    $('#subSel').value = u.opened.path;
+    await loadSub(u.opened.path);
+    return;
+  }
+  await loadEmbeddedTracks(u.video);
+  const t = u.opened.key ? S.embTracks.find(x => x.key === u.opened.key && x.own === u.opened.own)
+                         : S.embTracks.find(x => x.id === u.opened.id);
+  if(!t){ S.restore = null; toast('Dat spoor staat er niet meer', 'err'); return; }
+  $('#subSel').value = 'emb:' + t.id;
+  await loadSub('emb:' + t.id);
 }
 
 // ---------------------------------------------------------------- MKV: omzetknop / ingest
@@ -1425,7 +1769,9 @@ function updateConvertBar(){
   // - dat is precies het bestand dat straks ingebouwd wordt, dezelfde
   // eenduidigheid als bij het bewerken van een ingebed spoor hierboven.
   const eligible = S.mode === 'local' && !!S.opened && S.subOrigin === 'file'
-                  && !!S.subPath && !!S.subMeta;
+                  && !!S.subPath && !!S.subMeta
+                  // SYNC and SYNCED are work files of this page; Save embeds them.
+                  && !['sync', 'synced'].includes(S.subMeta.role);
   bar.classList.toggle('hide', !eligible);
   if(!eligible) return;
 
@@ -1500,7 +1846,7 @@ async function doConvert(){
   $('#convTxt').textContent = 'omzetten'; $('#convPct').textContent = '0%';
   $('#convFill').style.width = '0%';
   const startedAt = performance.now();
-  // Vastleggen vóór het antwoord binnen is - zelfde reden als doMkvSave():
+  // Vastleggen vóór het antwoord binnen is - zelfde reden als doSave():
   // als de gebruiker ondertussen een ander bestand opent, zet resetFileState()
   // S.opened/S.subPath al op het nieuwe bestand.
   const videoPath = S.opened, srtPath = S.subPath;
@@ -1683,7 +2029,7 @@ function buildMenu(){
   const eb = tile('', () => { CFG.embed = !CFG.embed; saveSettings(); paintMenu(); }, 'inbedden bij opslaan aan of uit');
   eb.classList.add('wide'); eb.id = 'tileEmbed';
   const labE = document.createElement('div'); labE.className = 'setting';
-  labE.innerHTML = '<div class="lab">Inbedden bij opslaan<small>een opgeslagen losse srt ook als spoor in de MKV zetten (het origineel wordt eerst bewaard)</small></div>';
+  labE.innerHTML = '<div class="lab">Inbedden bij opslaan<small>SYNCED ook als spoor in de MKV zetten, na het kijken (het vervangen spoor wordt eerst bewaard)</small></div>';
   labE.appendChild(eb); box2.appendChild(labE);
   const mb = tile('', () => { CFG.method = METHODS[(METHODS.indexOf(CFG.method) + 1) % METHODS.length]; saveSettings(); paintMenu(); }, 'methode van herladen');
   mb.classList.add('wide'); mb.id = 'tileMethod';
@@ -1735,10 +2081,11 @@ const isEnglish = code => /^(eng|en)$/i.test(code || '');
 
 // Welke taal heeft de ondertitel die nu bewerkt wordt? null = onbekend.
 function alignLang(){
-  if(S.subOrigin === 'embedded') return S.subLangChoice ? S.subLangChoice.code : (S.trackInfo && S.trackInfo.language) || null;
+  if(S.subLangChoice) return S.subLangChoice.code;
+  if(S.subOrigin === 'embedded') return (S.trackInfo && S.trackInfo.language) || null;
   return (S.subMeta && S.subMeta.language) || null;
 }
-function alignVideo(){ return S.subOrigin === 'embedded' ? S.mkvPath : S.videoPath; }
+function alignVideo(){ return S.file; }
 // Welke ondertitel de server van schijf moet lezen: het spoor in de MKV of de losse srt.
 function alignSub(){ return S.subOrigin === 'embedded' ? {track_id: S.trackId} : {sub_path: S.subPath}; }
 // Waarom de knop grijs is, in gewone woorden; '' als hij mag.
@@ -1799,7 +2146,7 @@ function alignTick(A, j){
   const total = j.total || 0, done = j.done || 0;
   let txt = j.place_label || j.phase || 'uitlijnen';
   // De hele-aflevering-route levert pas aan het eind cues; dan telt alleen de voortgang in de audio.
-  // While the audio is being prepared the percentage follows the audio, not the cues.
+  // Tijdens het voorbereiden van de audio volgt het percentage de audio, niet de cues.
   if(j.phase === 'audio voorbereiden') txt = 'audio voorbereiden';
   else if(j.global_progress) txt = `${j.place_label ? j.place_label + ' · ' : ''}${j.phase || 'hele aflevering wordt uitgeschreven'}`;
   else if(total) txt += ` · ${done} van ${total} cues`;
@@ -1814,7 +2161,8 @@ function alignFinish(A, j){
   A.job = j; A.rows = j.rows || [];
   A.cues = j.cues || [];             // het origineel van schijf, waar de rijen bij horen
   const prog = $('#alignProg');
-  const where = j.place_label ? ` · ${j.place_label}` : '';
+  const where = (j.place_label ? ` · ${j.place_label}` : '')
+    + (A.source === 'sync' ? ' · uitgelijnd vanaf SYNC: geen eenduidig origineel' : '');
   if(j.state === 'done'){
     setAlignProg(100, 'klaar' + where);
     prog.classList.add('done');
@@ -1954,7 +2302,7 @@ function takeAlign(){
   const cues = A.cues.map(c => ({...c}));
   changes.forEach(r => { cues[r.i].start = r.start; cues[r.i].end = r.end; });
   S.ops.push({type:'replace', cues});
-  applyOps(); render();
+  applyOps(); changed();
   const n = changes.length;
   alignReset();
   toast(`${n} ondertitels overgenomen — sla op om het te bewaren`, 'ok', 3500);
@@ -1995,7 +2343,7 @@ function refreshMessage(r, device){
 // server ververst en controleert via de ondertitel-URL dat de opgeslagen tijden er echt staan.
 async function refreshItem(kind, savedPath, hint){
   const sess = S.session;
-  const video = kind === 'mkv' ? savedPath : S.videoPath;
+  const video = kind === 'mkv' ? savedPath : S.file;
   const expect = S.base.map(c => [Math.round(c.start), Math.round(c.end)]);
   if(!video || !expect.length){
     toast('Opgeslagen, maar Jellyfin is niet ververst: geen video bij deze ondertitel', 'err', 6000);
@@ -2018,13 +2366,14 @@ async function refreshItem(kind, savedPath, hint){
   }
 }
 
+// Returns what the user has already seen of it: 'ok' (player reloaded), 'err' (a red message is
+// up) or 'none' (there was no player to reload).
 async function refreshPlayer(kind, savedPath, hint){
-  const itemOk = await refreshItem(kind, savedPath, hint);
-  if(!CFG.refresh) return;
   const sess = S.session;
-  if(S.mode !== 'tv' || !sess || !sess.item_id){ return; }
+  const itemOk = await refreshItem(kind, savedPath, hint);
   // Jellyfin toont de oude tijden nog: de speler nu herladen zou die oude tijden terughalen.
-  if(!itemOk) return;
+  if(!itemOk) return 'err';
+  if(!CFG.refresh || S.mode !== 'tv' || !sess || !sess.item_id) return 'none';
   toast('Speler bijwerken…', '', 15000);
   try{
     const r = await api('/api/player/refresh', {method:'POST', headers:{'Content-Type':'application/json'},
@@ -2032,12 +2381,14 @@ async function refreshPlayer(kind, savedPath, hint){
         track_hint:hint || null, method:CFG.method})});
     if(r.reason === 'not_seen'){
       toast('Opgeslagen, maar Jellyfin zag hem niet – speel opnieuw af', 'err', 6000);
-      return;
+      return 'err';
     }
     const m = refreshMessage(r, sess.device);
     toast(m.msg, m.kind, m.kind === 'err' ? 8000 : 4000);
+    return m.kind === 'err' ? 'err' : r.skipped ? 'none' : 'ok';
   }catch(e){
     toast('Opgeslagen, maar de speler bijwerken lukte niet: ' + e.message, 'err', 6000);
+    return 'err';
   }
 }
 
@@ -2082,6 +2433,7 @@ async function poll(){
       // waarschuwing is alleen nog een melding, geen voorwaarde.
       if(S.dirty) toast('Andere aflevering \u2014 niet-opgeslagen wijzigingen','err');
       resetFileState();
+      S.file = d.video_path || null;
       fillSubs(d.subtitles);
       // Zelfde volgorde-afspraak als openEntry(): pas na fillSubs, en async
       // zodat een trage -J de rest van poll() niet blokkeert.
@@ -2166,6 +2518,7 @@ function openEntry(e){
   // ook #audio en een eventuele #progRow van het vorige bestand op (zie de
   // toelichting daar), dus die twee regels hoeven hier niet meer apart.
   resetFileState();
+  S.file = e.path;
   fillSubs(e.subtitles);
   // Ná fillSubs, niet ervoor: sporen ophalen is een aparte, tragere
   // mkvmerge -J-aanroep en mag de al bekende losse .srt's niet ophouden
@@ -2276,18 +2629,26 @@ $('#bPrepareAudio').onclick = () => {
 };
 $('#mTv').onclick = ()=> setMode('tv');
 $('#mLocal').onclick = ()=> setMode('local');
-function setMode(m){
+function setMode(m, path){
   S.mode = m;
   $('#mTv').setAttribute('aria-pressed', m==='tv');
   $('#mLocal').setAttribute('aria-pressed', m==='local');
   $('#tvBar').classList.toggle('hide', m!=='tv');
   $('#localBar').classList.toggle('hide', m!=='local');
   $('#bReload').disabled = m!=='tv';
-  if(m==='local'){ $('#dot').className='dot'; browse($('#browsePath').value); }
-  else { $('#audio').pause(); poll(); }
+  let listed = null;
+  if(m==='local'){ $('#dot').className='dot'; listed = browse(path || $('#browsePath').value); }
+  else {
+    $('#audio').pause();
+    // Something else was opened locally: list what the TV plays again. Not otherwise, since that
+    // would throw unsaved changes away.
+    if(S.file !== S.videoPath) lastItem = null;
+    poll();
+  }
   // De knop hoort uitsluitend bij de lokale modus (blueprint: verborgen, niet
   // stuk, als de handeling hier niets kan doen).
   updateAudioButton();
+  return listed;
 }
 
 $('#sHere').onclick = ()=> setScope('here');
@@ -2313,59 +2674,22 @@ $('#browseGo').onclick = ()=> browse($('#browsePath').value);
 $('#browsePath').onkeydown = e => { if(e.key==='Enter') browse(e.target.value); };
 
 $('#bSave').onclick = async ()=>{
-  // Los pad, ongewijzigd: het bestaande /api/subtitle/save-pad met .orig-backup.
-  if(S.subOrigin !== 'embedded'){
-    if(!S.subPath || !S.dirty) return;
-    $('#bSave').disabled = true;
-    try{
-      const video = CFG.embed ? S.videoPath : null;
-      const d = await api('/api/subtitle/save',{method:'POST',
-        headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({path:S.subPath, video_path: video || null, embed: CFG.embed, cues:S.cues.map(c=>({
-          start:Math.round(c.start), end:Math.round(c.end), text:c.text}))})});
-      // A srt from a Subs folder was saved next to the video: edit that copy from now on.
-      if(d.adopted_from) S.subPath = d.saved;
-      // Wat op schijf staat is nu de nieuwe basis.
-      S.base = S.cues.map(c=>({...c, start:Math.round(c.start), end:Math.round(c.end)}));
-      S.ops = []; applyOps();
-      toast(`Opgeslagen \u00b7 backup ${d.backup.split('/').pop()}`,'ok');
-      render();
-      if(d.embed && d.embed.job){
-        // Het spoor in de MKV wordt vervangen: de speler wordt pas herladen als dat klaar is, want
-        // tot dan wordt het bestand nog herschreven.
-        followEmbed(d.embed.job, video || d.video, S.subPath);
-      } else {
-        if(d.embed && d.embed.error) toast(d.embed.error, 'err', 7000);
-        refreshPlayer('srt', S.subPath, null);
-      }
-    }catch(e){ toast(e.message,'err'); $('#bSave').disabled = false; }
-    return;
+  if(S.saving || $('#bSave').disabled) return;
+  if(staleOpen() && !S.staleOk){
+    if(!S.staleStage){ askStale(); return; }
+    S.staleOk = true; S.staleStage = 0;
   }
-
-  // Ingebed spoor: twee tikken (drie bij ASS/SSA), zie updateSaveButton().
-  // Geen confirm()-venster en geen invoerveld - op de Nest Hub is tikken het
-  // enige dat er is (blueprint \u00a75).
-  if(!S.trackInfo || !S.dirty) return;
-  const maxStage = S.trackInfo.editable === 'convert' ? 2 : 1;
-  clearTimeout(S.mkvSaveTimer);
-  if(S.mkvSaveStage < maxStage){
-    S.mkvSaveStage++;
-    updateSaveButton();
-    // Na tien seconden zonder de volgende tik valt de knop terug naar het
-    // begin (blueprint \u00a75: "Na tien seconden zonder tweede tik valt hij
-    // terug"). Een tik n\u00e1 die timeout mag dus nooit meer alsnog starten -
-    // vandaar dat dit dezelfde stage-teller reset die de trage-tik-klik
-    // hieronder ook zou zien.
-    S.mkvSaveTimer = setTimeout(()=>{ S.mkvSaveStage = 0; updateSaveButton(); }, 10000);
-    return;
-  }
-  // Laatste tik: de stage-teller gaat DIRECT terug naar 0, zodat een trage
-  // dubbelklik die na deze regel nog een keer binnenkomt niet per ongeluk
-  // een tweede mux start op basis van een niet meer geldige "we zijn al op
-  // de laatste stage"-toestand.
-  S.mkvSaveStage = 0;
-  clearTimeout(S.mkvSaveTimer);
-  await doMkvSave();
+  const ass = needsAss();
+  if(ass && S.assStage < 2){ armAss(S.assStage + 1); return; }
+  // Counter back at once: a slow double tap starts no second save (S.saving).
+  S.assStage = 0; clearTimeout(S.assTimer);
+  await doSave(ass);
+};
+$('#bUnsavedBack').onclick = goBack;
+$('#bUnsavedDrop').onclick = () => {
+  const {u} = barEntry();
+  S.restore = null;
+  if(u){ dropUnsaved(u); render(); }
 };
 
 $('#bReload').onclick = async ()=>{
@@ -2398,8 +2722,8 @@ window.onbeforeunload = e => { if(S.dirty) return e.returnValue = 'Niet-opgeslag
 
 setInterval(poll, 1000);
 setInterval(render, 120);
-loadSettings(); buildMenu();
-fillFps(); poll(); render();
+loadSettings(); loadUnsaved(); buildMenu();
+fillFps(); poll(); loadQueue(); render();
 </script>
 </body>
 </html>
