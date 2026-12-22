@@ -139,6 +139,7 @@ exit
 ```bash
 cd /opt/subtitle-sync
 cp subtitle-sync.service.example       /etc/systemd/system/subtitle-sync.service
+cp deploy/subtitle-align-failed@.service.example /etc/systemd/system/subtitle-align-failed@.service   # message when it gives up; adjust it too
 cp subtitle-sync-clean.service.example /etc/systemd/system/subtitle-sync-clean.service
 cp subtitle-sync-clean.timer.example   /etc/systemd/system/subtitle-sync-clean.timer
 nano /etc/systemd/system/subtitle-sync.service    # User, Group, ReadWritePaths

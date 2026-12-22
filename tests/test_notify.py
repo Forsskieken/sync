@@ -145,6 +145,10 @@ class Notify(unittest.TestCase):
         self.assertEqual(len(self.hook.got), 2)
         run("failed", "subtitle-sync-align.service")
         self.assertIn("op desktop-test", self.hook.got[2]["summary"])
+        run("failed", "subtitle-sync.service")                       # the web service itself
+        self.assertEqual(len(self.hook.got), 4)
+        self.assertIn("op desktop-test", self.hook.got[3]["summary"])
+        self.assertIn("systemctl start subtitle-sync", self.hook.got[3]["summary"])
         self.assertEqual(run("failed", "evil.service").returncode, 2)
 
     def test_a_unit_that_systemd_restarts_is_not_reported(self):

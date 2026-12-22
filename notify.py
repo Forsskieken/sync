@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """notify - messages to Home Assistant through a webhook, shared by convert.py,
-the web service and the OnFailure units of the alignment workers.
+the web service and the OnFailure units of the web service and the alignment workers.
 
 Two kinds of message:
   notify_ha(summary, ok)         always sends (the one-off summary of convert.py run)
@@ -17,7 +17,7 @@ must not turn into a message per request either.
 As a command (used by the systemd units):
   notify.py once KEY "text"      notify_once
   notify.py clear KEY            clear
-  notify.py failed [--user] UNIT the message for a worker unit that systemd gave up on
+  notify.py failed [--user] UNIT the message for a unit that systemd gave up on
                                  (called by subtitle-align-failed@.service, OnFailure=);
                                  --user for a user unit
   notify.py recovered UNIT       the unit started fine again: the next failure is news again
@@ -157,6 +157,10 @@ UNIT_MESSAGES = {
         "Spraakuitlijning op {here} staat uit na herhaalde fouten. Eerst: op {here} "
         "`journalctl -u subtitle-sync-align -n 50 --no-pager`, daarna "
         "`sudo systemctl reset-failed subtitle-sync-align`",
+    "subtitle-sync.service":
+        "De sync-pagina op {here} staat stil na herhaalde fouten en start niet meer vanzelf. Eerst: op {here} "
+        "`journalctl -u subtitle-sync -n 50 --no-pager`, daarna "
+        "`sudo systemctl reset-failed subtitle-sync; sudo systemctl start subtitle-sync`",
 }
 
 

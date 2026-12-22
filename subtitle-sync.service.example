@@ -9,6 +9,9 @@ Wants=network-online.target
 # after which systemd gives up and the unit stays failed instead of looping.
 StartLimitIntervalSec=300
 StartLimitBurst=5
+# Giving up must not be silent: one message to Home Assistant (needs HA_WEBHOOK_URL in the
+# env file and deploy/subtitle-align-failed@.service.example installed; without them, drop it).
+OnFailure=subtitle-align-failed@%n.service
 
 [Service]
 Type=simple
@@ -27,7 +30,12 @@ ExecStart=/opt/subtitle-sync/.venv/bin/uvicorn app:app --host 127.0.0.1 --port 8
 # below to reach it from a phone. Anyone on the network can then rewrite
 # subtitles under ALLOWED_ROOTS without a password.
 #ExecStart=/opt/subtitle-sync/.venv/bin/uvicorn app:app --host 0.0.0.0 --port 8099
+# A start re-arms the message. The system python3, not .venv: a broken .venv is one of the
+# faults to report. "-": a failing flag must not stop the service.
+ExecStartPost=-/usr/bin/python3 /opt/subtitle-sync/notify.py recovered %n
 Restart=on-failure
+# Not lower: the failure handler runs after every crash, and more than 5 runs in 10 s make
+# systemd refuse the last one, the one that sends the message (measured with 1 s).
 RestartSec=5
 
 # The whole filesystem is read-only except the directories named below, so a
