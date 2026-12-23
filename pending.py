@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """pending - the queue that puts SYNCED into the MKV, once nobody is playing the video.
 
+Only a tap on "Inbedden" puts something in it (saving does not). Such an item is marked
+"now": it does not sit out the grace time, since the tap already stopped the playback and the
+user is waiting. Items without the mark (from before there was a button) wait as they did.
+This module never stops a player: that is done once, by the request of that tap, so that a
+restart or a retry can never stop anything.
+
 One item per video and subtitle key, as a JSON file under $STATE_DIRECTORY/pending/ (not
 under CACHE_DIR: that one is emptied every night). No cues in it: the SYNCED file next to
 the video is the content.
@@ -45,6 +51,8 @@ _KEY_RE = re.compile(r"^([a-z]{3})\|([01])\|([01])$")
 _MAX_ATTEMPTS = 3               # for errors nobody foresaw
 _KEEP_S = 14 * 86400            # a finished item whose SYNCED is gone is forgotten after this
 _IDLE_WAIT_S = 3600             # nothing open: only the housekeeping needs a round
+_SETTLE_S = 5                   # "now" items: a player that stopped a moment ago may still have the file open
+_NOW_WAIT_S = 3                 # and the user is watching the page, so look often
 _RUNNING_WAIT_S = 2             # a mux takes seconds; do not leave "done" lying for half a minute
 _RENOTIFY_S = 3600              # Home Assistant was down when a failure had to be reported
 _MAX_DISK_WAIT_S = 900          # state folder unwritable: soon enough to resume, quiet in the journal
@@ -140,6 +148,12 @@ def _complete(item: dict) -> dict:
     for field in ("free_since", "started", "finished"):
         if not isinstance(item.get(field), (int, float, type(None))):
             item.pop(field, None)
+    for field in ("now", "stop_failed"):
+        if not isinstance(item.get(field), bool):
+            item.pop(field, None)
+    tv = item.get("tv")
+    if not (isinstance(tv, list) and all(isinstance(s, str) and player.ID_RE.match(s) for s in tv)):
+        item.pop("tv", None)
     return {**base, **item}
 
 
@@ -176,7 +190,7 @@ def _quarantine(path: Path, item_id: str, why: str) -> dict:
     """A damaged item is put aside and nothing in it is acted on."""
     bad = path.with_suffix(".bad")
     log.error("pending %s: %s is not a valid queue item (%s); moved to %s, nothing is embedded. "
-              "Open the episode on the page and save again.", item_id[:8], path.name, why, bad.name)
+              "Open the episode on the page and tap Inbedden again.", item_id[:8], path.name, why, bad.name)
     try:
         os.replace(path, bad)
     except OSError as e:
@@ -198,7 +212,8 @@ def _fresh(item_id: str, video: str, key: str, synced_path: str, sha256: Optiona
             "created": now, "updated": now, "waiting_since": now, "waiting_for": None,
             "waiting_reason": None, "seen_playing": False, "free_since": None, "attempts": 0,
             "job": None, "started": None, "error": None, "name": Path(video).stem, "track_name": None,
-            "replaced": None, "verified": None, "finished": None, "notified": None}
+            "replaced": None, "verified": None, "finished": None, "notified": None,
+            "now": False, "stop_failed": False, "tv": []}
 
 
 # ---------------------------------------------------------------- the outside
@@ -207,9 +222,16 @@ def item_id(video, key: str) -> str:
     return hashlib.sha1(f"{os.path.realpath(video)}\0{key}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
-def enqueue(video: Path, key: str, synced_path: Path, sha256: str, ass_ok: bool = False) -> dict:
+def track_name(old_name: Optional[str], lang3: str) -> str:
+    """What the embedded track will be called, so that the messages can name it beforehand."""
+    return syncfiles.own_track_name(old_name or lang.display(lang3))
+
+
+def enqueue(video: Path, key: str, synced_path: Path, sha256: str, ass_ok: bool = False,
+            now: bool = False, name_of_track: Optional[str] = None) -> dict:
     """Puts SYNCED in the queue, or tells the item there is that it has changed. ass_ok: the
-    user confirmed that the styling of an ASS/SSA track may be lost."""
+    user confirmed that the styling of an ASS/SSA track may be lost. now: asked for with the
+    button, so no grace time (also for an item that was already waiting)."""
     iid = item_id(video, key)
     with _lock:
         item = _load(iid)
@@ -221,12 +243,28 @@ def enqueue(video: Path, key: str, synced_path: Path, sha256: str, ass_ok: bool 
         # not the user saves again. A running item only learns the new content; the worker
         # sees the difference after the mux.
         item.update(sha256=sha256, synced_path=str(synced_path), ass_ok=item["ass_ok"] or ass_ok)
+        if now:
+            # free_since again from scratch: it may be from before the playback that is about
+            # to be stopped.
+            item.update(now=True, stop_failed=False, free_since=None, track_name=name_of_track)
         _save(item)
     # saved again: a failure of this new attempt is news again
     for flag in (f"embed-{iid[:8]}", f"embed-gone-{iid[:8]}"):
         notify.clear(flag)
     _wake.set()
     return item
+
+
+def stopped(iid: str, ok: bool, tv: List[str]) -> None:
+    """What came of stopping the players: tv are the sessions that were stopped and can show a
+    message. Kept in the item, so that "done" reaches them after a restart too."""
+    with _lock:
+        item = _load(iid)
+        if item is None or item["state"] not in _OPEN:
+            return
+        item.update(stop_failed=not ok, tv=tv)
+        _save(item)
+    _wake.set()
 
 
 def list_items(since_hours: float = 24) -> List[dict]:
@@ -237,11 +275,15 @@ def list_items(since_hours: float = 24) -> List[dict]:
             if item["state"] not in _OPEN and now - (item["finished"] or 0) > since_hours * 3600:
                 continue
             eta = None
-            if item["state"] == WAITING and item["free_since"] is not None and item["seen_playing"]:
+            if (item["state"] == WAITING and item["free_since"] is not None and item["seen_playing"]
+                    and not item["now"]):
                 eta = max(0, round(grace_s() - (now - item["free_since"])))
+            # age_s: the page shows "done" for a few seconds only, and its own clock may differ
+            age = None if item["finished"] is None else max(0, round(now - item["finished"]))
             out.append({**{k: item[k] for k in ("id", "video", "key", "name", "state", "error", "track_name",
                                                 "replaced", "verified", "finished", "waiting_for",
-                                                "waiting_reason", "job", "created")}, "eta_s": eta})
+                                                "waiting_reason", "job", "created", "now", "stop_failed")},
+                        "eta_s": eta, "age_s": age})
     return sorted(out, key=lambda i: i["created"])
 
 
@@ -256,6 +298,8 @@ def status_for(video: Path, key: str, synced_sha: Optional[str]) -> Optional[dic
         if synced_sha and item["embedded_sha256"] == synced_sha:
             return {"status": "in_mkv", "error": None}
         return None             # changed after it was embedded and not queued again
+    if item["state"] in (FAILED, CANCELLED) and item["sha256"] and synced_sha and item["sha256"] != synced_sha:
+        return None             # that was about an earlier save
     return {"status": item["state"], "error": item["error"]}
 
 
@@ -279,6 +323,31 @@ def _short(text, limit: int = 200) -> str:
 
 def _here() -> str:
     return os.environ.get("ALIGN_LOCAL_LABEL", "").strip()[:40] or "this machine"
+
+
+TV_STARTED = "De ondertitel wordt in de aflevering geplaatst. Kies straks de versie '{}'."
+_TV_DONE = "Klaar. Start de aflevering opnieuw en kies '{}'."
+# Jellyfin did not show the new track yet: do not promise that it can be chosen already.
+_TV_DONE_UNSEEN = "Klaar. Jellyfin toont '{}' mogelijk pas na een scan van de bibliotheek."
+_TV_FAILED = "De ondertitel kon niet geplaatst worden; de aflevering is ongewijzigd."
+
+
+def _tell(iid: str, text: str) -> None:
+    """One last message to the sessions that were stopped for this item."""
+    with _lock:
+        item = _load(iid)
+        if item is None or not item["tv"]:
+            return
+        sessions = item["tv"]
+        item["tv"] = []
+        _save(item)
+    jf = _cfg["jellyfin"]
+    if jf is None:
+        return
+    try:
+        asyncio.run(player.show_message(jf, sessions, text))
+    except Exception as e:  # noqa: BLE001 - a message must never change the outcome of the work
+        log.warning("pending %s: message to the player not shown (%s)", iid[:8], type(e).__name__)
 
 
 def _report(item: dict) -> None:
@@ -326,10 +395,12 @@ def _fail(iid: str, reason: str, catastrophic: bool = False) -> None:
         return
     outcome = ("THE VIDEO IS NOT IN ITS PLACE, see the .syncold and .syncpart files next to it"
                if catastrophic else
-               "the MKV is untouched, SYNCED stays next to the video. Open the episode on the page and save again")
+               "the MKV is untouched, SYNCED stays next to the video. Open the episode on the page and tap Inbedden again")
     log.error("pending %s: embedding %s failed (%s); %s; nothing retried.",
               iid[:8], Path(item["synced_path"]).name, _short(reason, 500), outcome)
     shutil.rmtree(_work_dir(iid), ignore_errors=True)
+    if not catastrophic:        # "unchanged" would not be true then
+        _tell(iid, _TV_FAILED)
     _report(item)
 
 
@@ -404,10 +475,13 @@ def _wait(item: dict) -> None:
     now = clock()
     if item["free_since"] is None:
         item = _update(iid, free_since=now, waiting_reason=None, waiting_for=None)
-        if item["seen_playing"]:
+        if item["seen_playing"] and not item["now"]:
             log.info("pending %s: free since %s, embedding after %g s", iid[:8],
                      time.strftime("%H:%M", time.localtime(now)), grace_s())
-    if item["seen_playing"] and now - item["free_since"] < grace_s():
+    if item["now"]:
+        if now - item["free_since"] < _SETTLE_S:
+            return
+    elif item["seen_playing"] and now - item["free_since"] < grace_s():
         return
     _start(iid, video)
 
@@ -436,6 +510,7 @@ def _start(iid: str, video: Path) -> None:
         if not synced.exists():
             _update(iid, state=CANCELLED, finished=clock(), error="SYNCED is met de hand verwijderd")
             log.info("pending %s: SYNCED removed by hand, nothing to embed", iid[:8])
+            _tell(iid, _TV_FAILED)
             return
         # A copy under the same name (language and flags are read from it), so that a save
         # during the mux cannot change what goes in.
@@ -470,7 +545,7 @@ def _start(iid: str, video: Path) -> None:
     # would be muxed a second time.
     _started[iid] = {"job": job["id"], "started": clock(), "embedding_sha256": hashlib.sha256(data).hexdigest(),
                      "replaced": old["id"] if old else "added",
-                     "track_name": syncfiles.own_track_name((old and old["name"]) or lang.display(key.lang3))}
+                     "track_name": track_name(old and old["name"], key.lang3)}
     try:
         _update(iid, **_started[iid])
     except OSError as e:
@@ -522,7 +597,9 @@ def _follow(item: dict) -> None:
         if job.get("in_use"):
             log.warning("mkv guard: refused to replace %s, %s; original untouched, stays pending %s",
                         Path(item["video"]).name, job["error"], iid[:8])
-            _back_to_waiting(iid, seen_playing=True, free_since=None)
+            # Someone started watching again: that playback is left alone, and the item
+            # waits the ordinary way.
+            _back_to_waiting(iid, seen_playing=True, free_since=None, now=False, stop_failed=False)
         elif job.get("catastrophic"):
             _fail(iid, job["error"], catastrophic=True)
         elif _wait_for_share(item):
@@ -561,6 +638,8 @@ def _follow(item: dict) -> None:
              "verified" if verified else "not verified")
     notify.clear(f"embed-{iid[:8]}")
     shutil.rmtree(_work_dir(iid), ignore_errors=True)
+    unseen = _cfg["jellyfin"] is not None and not verified
+    _tell(iid, (_TV_DONE_UNSEEN if unseen else _TV_DONE).format(item["track_name"]))
 
 
 def _advance(iid: str) -> None:
@@ -675,6 +754,8 @@ def _round() -> float:
     states = {i["state"] for i in items}
     if RUNNING in states:
         return _RUNNING_WAIT_S
+    if any(i["state"] == WAITING and i["now"] and i["waiting_reason"] != MISSING for i in items):
+        return min(_NOW_WAIT_S, check_s())
     if WAITING in states or any(i["state"] == FAILED and i["notified"] is not True for i in items):
         return check_s()
     return _IDLE_WAIT_S
@@ -690,6 +771,11 @@ def recover() -> None:
             if item["state"] == RUNNING:
                 log.info("pending %s: was running when the service stopped; waiting again", iid[:8])
                 item.update(state=WAITING, job=None)
+                _save(item)
+            if item["state"] == WAITING and item["now"] and not item["stop_failed"]:
+                # The request that was to stop the players may have died with the service,
+                # and nothing will stop them now: the page must not claim otherwise.
+                item["stop_failed"] = True
                 _save(item)
             if item["state"] == WAITING:
                 parents.add(Path(item["video"]).parent)

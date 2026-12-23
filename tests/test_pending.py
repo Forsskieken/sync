@@ -280,7 +280,9 @@ class Queue(unittest.TestCase):
         self.assertEqual(key, f"embed-{iid[:8]}")
         self.assertIn(f"journalctl -u subtitle-sync -g {iid[:8]} --no-pager", text)
         self.assertEqual(self.video.read_bytes(), before)
-        self.assertEqual(pending.status_for(self.video, KEY, "x")["status"], "failed")
+        self.assertEqual(pending.status_for(self.video, KEY, self.item()["sha256"])["status"], "failed")
+        # about that save only: another SYNCED content is not marked with it
+        self.assertIsNone(pending.status_for(self.video, KEY, "x"))
 
     def test_a_message_that_could_not_be_sent_is_tried_again(self):
         self.save(1000)

@@ -290,7 +290,7 @@ class Endpoints(unittest.TestCase):
     # ---- refresh
     def refresh(self, **over):
         body = {"session_id": "5e55100000000001", "item_id": "aaaa1111-2222-3333-4444-555566667777",
-                "saved_path": str(self.video), "kind": "mkv", "method": "auto"}
+                "saved_path": str(self.video), "kind": "mkv", "method": "auto", "manual": True}
         body.update(over)
         return self.client.post("/api/player/refresh", json=body)
 

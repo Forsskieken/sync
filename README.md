@@ -19,11 +19,10 @@ buttons go down to a tenth of a second.
 - **Nudge.** ±1 s, ±½ s, ±0.1 s, from the current cue onward or over the whole
   file. Arrow keys work: ←/→ 0.1 s, ↑/↓ 1 s.
 - **Save** — the result goes to its own file, `X.SYNCED.<lang>.srt`; the
-  original is never written. See *SYNC and SYNCED* below.
-- **The player picks up the saved subtitle by itself** (*Speler bijwerken*): the
-  server is told the file changed and the player that is playing it is made to
-  load it again. See *Live reload* below. The **TV Sync** button does the same
-  on demand.
+  original is never written. Saving never disturbs what is being watched. See
+  *SYNC and SYNCED* below.
+- **TV Sync** makes the player that is playing load the saved subtitle again,
+  only when you tap it. See *Live reload* below.
 - **Framerate conversion.** A 25 fps subtitle against a 23.976 fps film drifts
   further apart the longer it runs; converting rescales the whole file at once.
 - **Audio on request**, not by default: a *Geluid uitpakken* button loads the
@@ -35,8 +34,8 @@ buttons go down to a tenth of a second.
   cue by cue, with a small reading margin. You see before and after, take it
   over, nudge what is left and save. See *Aligning on the speech*.
 - **Nudge subtitles embedded in an MKV**, not just loose `.srt` files: pick a
-  track, fix the timing, and Save puts the result into the container once nobody
-  is watching the file.
+  track, fix the timing, save, and **Inbedden** puts the result into the
+  container. That is the one button that stops the playback of that file.
 - **Convert to MKV.** A video with a loose `.srt` next to it becomes one MKV
   with the subtitle built in, without re-encoding, so the collection ends up
   in one shape.
@@ -258,11 +257,32 @@ bring them back.
   subtitles) are shown but not editable, since there is no OCR; they pass
   through untouched.
 
-### Saving embeds
+### Saving and embedding are two steps
 
-Save writes `SYNCED` at once, has the player load it, and puts the embedding in a
-queue (unless *Embed on save* is off, the video is not an MKV, or two tracks of
-that language exist, in which case the page says so).
+**Opslaan** writes `SYNCED` (and `SYNC` once) and has Jellyfin re-read the item.
+No command goes to any player and nothing is put in the MKV. When something is
+playing the file, the page says that the TV shows the new times only after it is
+started again, or after **TV Sync**.
+
+**Inbedden** puts the saved `SYNCED` into the video. It can be tapped when there
+is a `SYNCED` for the open subtitle, the video is an MKV and nothing is unsaved;
+otherwise the line under the buttons says why not.
+
+1. The request goes into the embedding queue, marked *now* (no grace time).
+2. Every Jellyfin session that plays **this file** gets a Stop. Sessions playing
+   something else are not touched. The server waits up to 20 s until Jellyfin no
+   longer reports them, and the queue waits a few seconds more before it muxes.
+3. A client that accepts `DisplayMessage` is told on screen what happens, which
+   track to pick, and later that it is ready (or that the episode is unchanged).
+4. When a player does not stop, nothing is muxed: the page says to stop it by
+   hand, after which the work goes on by itself. When Jellyfin cannot be reached,
+   it waits too.
+
+Only that tap ever stops a player: the queue itself never does, not after a
+restart and not on a retry. The page shows the progress under the buttons; the
+message that it is ready goes away by itself, a failure stays until *OK*.
+
+Embedding rules:
 
 - The SYNCED track **takes the place of the track of its language** (and
   forced / SDH flag); with no such track it is added. It is named after the track
@@ -279,14 +299,13 @@ that language exist, in which case the page says so).
   start from, it is kept as `...<flags>.unsure.mkvtrack.orig` before it is
   replaced, and the page says that it is not certain to be the original.
 - Replacing an ASS/SSA track always asks for confirmation: its styling is lost.
-- **An MKV that a Jellyfin session is playing is never replaced.** The queue waits
-  until the file has been free for two minutes (no wait if nobody was playing it),
-  and the same check runs inside the mux, before it starts and again just before
-  the file is swapped. When Jellyfin cannot be reached the queue waits too.
-- The page shows each queued item under the buttons: waiting (and for which
-  device), muxing, done (stays until *OK*, or a day), or failed with the reason.
-  *Niet inbedden* cancels one that is still waiting. A failure and an item that
-  waits longer than `PENDING_STUCK_H` hours give one message each on
+- **An MKV that a Jellyfin session is playing is never replaced.** The same check
+  runs inside the mux, before it starts and again just before the file is
+  swapped. Somebody who starts watching again meanwhile is left alone: the item
+  goes back to waiting until the file has been free for `PENDING_GRACE_S`
+  (items from before the button existed wait that way too).
+- *Niet inbedden* cancels an item that is still waiting. A failure and an item
+  that waits longer than `PENDING_STUCK_H` hours give one message each on
   `HA_WEBHOOK_URL`; success gives none.
 - When the folder of the video is missing or empty (share not mounted) the item
   waits without using up an attempt; after `PENDING_STUCK_H` hours there is one
@@ -372,10 +391,9 @@ starts). Before the first track of an MKV is replaced, the original track is kep
 to the video as `<video>.<lang>[.forced][.sdh].mkvtrack.orig`, once; the player's subtitle
 lists ignore `.orig` files.
 
-**Saving embeds.** Saving a loose srt next to an MKV also puts it into the video as a
-track (replacing the track with the same language and flags, otherwise adding one),
-through the same checked, atomic mux as everywhere else; the srt stays. Menu: *Inbedden
-bij opslaan*, or `?embed=0`. AVI and MP4 are not touched (embedding there means
+**Embedding.** *Inbedden* puts the saved srt into the MKV as a track (replacing the track
+with the same language and flags, otherwise adding one), through the same checked, atomic
+mux as everywhere else; the srt stays. AVI and MP4 are not touched (embedding there means
 renaming the video); use the convert button.
 
 **Two methods.** *Per cue* (the default) searches a window around each cue. *Whole
@@ -470,7 +488,7 @@ re-arms it. A switched-off GPU machine is normal and sends nothing.
 
 The ☰ button in the header opens the settings, all as − / + tiles (no typing; it
 has to work on a wall display). They are kept in the browser (`localStorage`) and
-a URL parameter wins over the kept value, e.g. `?lead=300&refresh=0`.
+a URL parameter wins over the kept value, e.g. `?lead=300&method=replay`.
 
 | Setting | URL | Default | Range |
 |---|---|---|---|
@@ -482,30 +500,31 @@ a URL parameter wins over the kept value, e.g. `?lead=300&refresh=0`.
 | Fast switch: silence below which it counts | `fastgap` | 700 ms | 0–2000 |
 | Fast switch: lead of the second cue | `fastlead` | 250 ms | 0–1000 |
 | Search window | `window` | 25 s | 5–60 |
-| Update the player after saving | `refresh` | on | 0/1 |
-| Reload method | `method` | auto | auto, toggle, replay, stop-resume |
-| Embed on save | `embed` | on | 0/1 |
+| Reload method (TV Sync) | `method` | auto | auto, toggle, replay, stop-resume |
 | Alignment method | `alignmethod` | server default | window, global |
 
 The server checks the ranges and answers `400` for anything else.
 
 ### Live reload
 
-Save writes `SYNCED`, so what the player is made to load is that external
-subtitle, also when an embedded track was edited.
+Saving never touches a player; **TV Sync** is the only thing that reloads one.
+After saving, `SYNCED` is what is open, so that external subtitle is what gets
+loaded, also when an embedded track was edited. On an Android TV client the button
+asks for a second tap: starting again remotely closed the app there.
 
 After every save, with or without a player, the page has Jellyfin re-read the item
 and checks that `/Videos/{id}/{source}/Subtitles/{index}/Stream.srt` serves the saved
 cue times (within 50 ms; ffmpeg's extraction from an MKV shifts a cue by a few ms). A replaced file is
 otherwise noticed by Jellyfin only when its file watcher fires, measured at 60 s later, so the
 refresh is repeated every 5 s for up to 75 s. If the old times are still served the page says
-so and leaves the player alone, since reloading it would fetch the old times again.
+so, and TV Sync then leaves the player alone, since reloading it would fetch the old times again.
 
-After a save the page can also have the player load the subtitle again, without you
-stopping anything. What a Jellyfin client does with a command from the server is
+TV Sync has the player load the subtitle again, without you stopping anything. What a Jellyfin client does with a command from the server is
 not documented and differs per client, so the server climbs a ladder and checks
-`GET /Sessions` after each step (same item, the new subtitle index, position
-within ±10 s):
+`GET /Sessions` after each step: same item, the new subtitle index, and a position
+that is at most 10 s ahead of where it should be. It may be further behind (the
+10 s the server waits plus 5 s), since a player that was just started is often
+still loading; calling that a failure stopped playback that was fine.
 
 1. The item is refreshed and the subtitle is looked up again — by path for a
    loose `.srt`, by language/codec/order inside an MKV — because indexes can
@@ -520,9 +539,9 @@ within ±10 s):
    press Resume*.
 
 `method=auto` starts at the method `PLAYER_RELOAD` names for the client (default
-**replay**) and goes on down the ladder. A saved MKV is a new file, so it never
+**replay**) and goes on down the ladder. A replaced MKV is a new file, so it never
 uses toggle. Which method works for which client is measured, not assumed:
-change a subtitle by +2 s, save, and see whether the new times show, per client,
+change a subtitle by +2 s, save, tap TV Sync, and see whether the new times show, per client,
 per kind (`.srt`, MKV) and per method; then set `PLAYER_RELOAD`, e.g.
 `'{"Android TV":"replay","Jellyfin Web":"toggle"}'` (the client names as Jellyfin
 reports them). The server cannot see what a client really shows, only what it
@@ -558,7 +577,7 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `LOG_LEVEL` | `DEBUG`, `INFO` (default), `WARNING`, `ERROR`, `CRITICAL`. `DEBUG` also tells you why a `.srt` next to a video was left out of the list |
 | `SUB_LANG_BUTTONS` | JSON list, which language tiles the page offers first when embedding or replacing a subtitle track. A display preference — it never labels anything by itself. Default `["nld","eng"]` |
 | `HA_WEBHOOK_URL` | Optional. `convert.py run --apply` posts its summary line here when set, and the web service and the workers post one message per fault (refused token, worker switched off, embedding failed or waiting too long); unset means no notification and no error |
-| `PENDING_GRACE_S` | How long a video must be free after playback before the queue muxes it (default 120) |
+| `PENDING_GRACE_S` | How long a video must be free after playback before the queue muxes a waiting item (default 120). Not for one just asked for with *Inbedden* |
 | `PENDING_CHECK_S` | How often the queue looks while something waits (default 30) |
 | `PENDING_STUCK_H` | After this many hours of waiting, one message (default 24) |
 | `ALIGN_METHOD` | `window` (default) or `global`: what the page uses when the menu has no choice |
@@ -603,7 +622,8 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/video/info` | GET | Audio codec and stream details of a video |
 | `/api/subtitle?path=` | GET | The cues as `{start, end, text}` in ms |
 | `/api/sync/begin` | POST | `{video_path, source: {srt_path} or {track_id}, language?}` → makes `SYNC` if it is not there yet: `{sync, created, key, from, synced_name, unsure}`, with `unsure` true when `SYNC` was made from a copy that is not certainly the original. `422 {"code": "language_unknown"}`, `409` when the track is not extracted yet |
-| `/api/sync/save` | POST | `{video_path, source, language?, cues, embed, confirm?, stale_ok?}` → writes `SYNCED`: `{saved, sync, role, key, synced_name, embed}`, with `embed` = `{pending, state, device, replaces}`, `{skipped: "not_mkv"\|"off"\|"two_tracks"}` or `{error}`. `409 {"code": "ass_confirm"}` without `confirm: "ass_loss"` when ASS/SSA styling would be lost. `409 {"code": "stale_confirm"}` without `stale_ok: true` when the opened subtitle file belongs to an earlier version of the video. Nothing is written in either case |
+| `/api/sync/save` | POST | `{video_path, source, language?, cues, stale_ok?}` → writes `SYNCED` and nothing else: `{saved, sync, sync_error, role, key, synced_name, playing, embed}`. `embed` is always `{skipped: "off"}` and an `embed` in the request is ignored with a warning (both for a page that was still open). `409 {"code": "stale_confirm"}` without `stale_ok: true` when the opened subtitle file belongs to an earlier version of the video; nothing is written then |
+| `/api/embed/now` | POST | `{video_path, source, language?, confirm?}` → queues the saved `SYNCED` and stops the sessions that play this file: `{pending, stop: "none"\|"stopped"\|"failed"\|"unknown", device, track_name}`. `409` when there is no `SYNCED`, it belongs to an earlier version, it is embedded or being embedded, or two tracks fit; `409 {"code": "ass_confirm"}` without `confirm: "ass_loss"` when ASS/SSA styling would be lost. Nothing is stopped on a refusal |
 | `/api/pending` | GET | The embedding queue: open items and those of the last day |
 | `/api/pending/cancel` | POST | `{id}` → cancels an item that is waiting |
 | `/api/subtitle/save` | POST | `410 Gone`: an old page; reload it |
@@ -612,7 +632,7 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/audio?key=` | GET | The audio stream |
 | `/api/player/seek` | POST | Move the TV player to a position |
 | `/api/item/refresh` | POST | After a save: refresh the item in Jellyfin (found by `item_id` or by `video_path`) and wait until the subtitle URL serves the saved times (`{item_id?, video_path, saved_path, kind, track_hint?, expect: [[start_ms, end_ms], ...]}`) |
-| `/api/player/refresh` | POST | After a save: refresh the item in Jellyfin and make the playing client load the subtitle again (`{session_id, item_id, saved_path, kind: "srt"\|"mkv", track_hint?, method?}`) |
+| `/api/player/refresh` | POST | TV Sync: refresh the item in Jellyfin and make the playing client load the subtitle again (`{session_id, item_id, saved_path, kind: "srt"\|"mkv", track_hint?, method?, manual: true}`; without `manual` it is refused, so that an old page cannot reload a player by itself) |
 | `/api/align/where` | GET | Where a job would run now and the server's default method: `{place, label, method}` |
 | `/api/align/start` | POST | `{path, sub_path` *or* `track_id, from_ms, lang, scale?, settings?}` (exactly one of `sub_path`/`track_id`; `scale` 0.8–1.25 stretches the original's times, for the frame-rate button; settings include `jump_search_ms` 0 to 600000, `method` window/global, `refine`) → starts aligning from the original on disk, returns `{job, source}`; cues in the request are ignored (logged). `400` for a non-English subtitle, settings out of range or a path outside the media folders, `409` while another job (a mux too) runs |
 | `/api/align/job?id=` | GET | State, place and reason, counts; `rows` (new times and status per cue) when finished or with `rows=1`; `shape` (jumps found and the frame-rate proposal) when finished |

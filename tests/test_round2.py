@@ -131,7 +131,7 @@ class Releases(Base):
     def saved(self):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
-        self.assertEqual(self.save({"track_id": 1}, moved(700), embed=False).status_code, 200)
+        self.assertEqual(self.save({"track_id": 1}, moved(700)).status_code, 200)
 
     def test_our_own_muxes_keep_it_the_same_release(self):
         self.saved()
@@ -169,9 +169,9 @@ class Releases(Base):
         items = self.listed()
         self.assertEqual((items["ep.SYNCED.en.srt"]["stale"], items["ep.SYNC.en.srt"]["stale"]), (True, True))
         source = {"srt_path": str(self.media / "ep.SYNCED.en.srt")}
-        r = self.save(source, moved(800), embed=False)
+        r = self.save(source, moved(800))
         self.assertEqual((r.status_code, r.json()["detail"]), (409, {"code": "stale_confirm"}))
-        r = self.save(source, moved(800), embed=False, stale_ok=True)
+        r = self.save(source, moved(800), stale_ok=True)
         self.assertEqual(r.status_code, 200, r.text)
         self.assertFalse(self.listed()["ep.SYNCED.en.srt"]["stale"])
 

@@ -276,6 +276,7 @@ async def session():
         "playing": True,
         "session_id": s.get("Id"),
         "device": s.get("DeviceName") or s.get("Client"),
+        "client": s.get("Client"),
         "item_id": item.get("Id"),
         "name": name,
         "position_ms": int((state.get("PositionTicks") or 0) / 10_000),
@@ -547,9 +548,15 @@ class SyncBeginBody(BaseModel):
 
 class SyncSaveBody(SyncBeginBody):
     cues: List[Cue]
+    # Only there to be noticed and ignored: a page from before "Inbedden" was a button of its
+    # own may still be open and send true. Refusing it would lose the user's work, and obeying
+    # it would mux after a tap that only said "save".
     embed: bool = False
-    confirm: Optional[str] = None
     stale_ok: bool = False              # saving from a file of an older release, confirmed
+
+
+class EmbedNowBody(SyncBeginBody):
+    confirm: Optional[str] = None       # "ass_loss"
 
 
 class Opened:
@@ -725,6 +732,8 @@ def _timing_change(before: Optional[Path], cues: List[dict]) -> str:
 
 @app.post("/api/sync/save")
 def sync_save(body: SyncSaveBody):
+    """Writes SYNCED (and SYNC when it is missing) and nothing else: no player command and
+    nothing in the embedding queue, so that saving can never disturb what is being watched."""
     opened = _opened(body)
     video, key = opened.video, opened.key
     cues = syncfiles.clamp_to_zero(sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"]))
@@ -735,25 +744,15 @@ def sync_save(body: SyncSaveBody):
         synced = syncfiles.synced_path(video, key)
     except syncfiles.SyncNameError as e:
         raise HTTPException(400, str(e))
-
-    # Decided now and not in the queue, because the user is looking at the page now.
-    is_mkv = video.suffix.lower() == ".mkv"
-    plan = None
-    if is_mkv and body.embed:
-        try:
-            plan = mkv.embed_plan(video, key)
-        except mkv.MkvError as e:
-            raise HTTPException(500, str(e))
     if (opened.kind == "srt" and not body.stale_ok
             and syncfiles.release_state(video, opened.name) == "stale"):
         raise HTTPException(409, {"code": "stale_confirm"})
-    confirmed = body.confirm == "ass_loss"
-    if plan and plan["ass_loss"] and not confirmed:
-        raise HTTPException(409, {"code": "ass_confirm", "track": plan["matches"][0]["id"]})
+    if body.embed:
+        log.warning("save: an old page asked to embed along with saving; ignored, only %s is written "
+                    "(reload the page)", synced.name)
 
     # Safety net: SYNC missing for whatever reason. A SYNC that cannot be made must not hold
-    # the work back: the original itself is not written by this save (a track is kept as
-    # .orig before it is replaced).
+    # the work back: the original itself is not written by this save.
     sync, sync_error = None, None
     try:
         sync = _begin(opened)["sync"]
@@ -761,37 +760,86 @@ def sync_save(body: SyncSaveBody):
         sync_error = str(getattr(e, "detail", e))
         log.warning("save: no SYNC for %s (%s); saving SYNCED anyway", synced.name, sync_error)
     change = _timing_change(synced if synced.is_file() else Path(sync) if sync else None, cues)
-    sha = _write_work_file(video, synced, cues)["sha256"]
+    _write_work_file(video, synced, cues)
     syncfiles.note_release(video, synced.name)
+    log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
+    return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED,
+            "key": syncfiles.key_str(key), "synced_name": synced.name,
+            # only so the page can say that the tv keeps the old times until it loads them again
+            "playing": inuse.playing(video)["state"] == inuse.PLAYING,
+            # a page that was still open reads this field; "off" is what is true for it
+            "embed": {"skipped": "off"}}
 
-    matches = plan["matches"] if plan else []
-    if not is_mkv:
-        embed, what = {"skipped": "not_mkv"}, "nothing to embed (not an MKV)"
-    elif not body.embed:
-        embed, what = {"skipped": "off"}, "nothing to embed (embedding off)"
-    elif len(matches) > 1:
-        ids = [t["id"] for t in matches]
-        embed = {"skipped": "two_tracks", "tracks": ids}
-        what = f"nothing to embed (two matching tracks {', '.join(map(str, ids))})"
-    else:
-        state = inuse.playing(video)
-        replaces = matches[0]["id"] if matches else None
-        try:
-            item = pending.enqueue(video, syncfiles.key_str(key), synced, sha, ass_ok=confirmed)
-        except OSError as e:
-            log.error("save: cannot write the embedding queue (%s); %s is saved but will not be "
-                      "embedded", e, synced.name)
-            embed, what = {"error": "de wachtrij kon niet geschreven worden"}, "not queued"
-        else:
-            embed = {"pending": item["id"], "state": state["state"], "device": state["device"],
-                     "replaces": replaces}
-            when = {inuse.PLAYING: f"playing on {state['device']}: embed queued",
-                    inuse.FREE: "not playing: embedding now",
-                    inuse.UNKNOWN: f"Jellyfin unreachable ({state['detail']}): embed queued"}[state["state"]]
-            what = f"{when} (pending {item['id'][:8]})" + (f", replaces track {replaces}" if replaces is not None else "")
-    log.info("save: %s (opened: %s), %d cues, %s, %s", synced.name, opened, len(cues), change, what)
-    return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED, "key": syncfiles.key_str(key),
-            "synced_name": synced.name, "embed": embed}
+
+# ---------------------------------------------------------------- embed now
+
+def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
+    """Every check, then the item in the queue; nothing is stopped here. In the queue first: a
+    restart between the two then loses nothing, and a full disk stops no playback for nothing."""
+    opened = _opened(body)
+    video, key = opened.video, opened.key
+    if video.suffix.lower() != ".mkv":
+        raise HTTPException(400, f"{video.name} is geen MKV")
+    try:
+        synced = syncfiles.checked_target(video, syncfiles.synced_path(video, key), ALLOWED_ROOTS)
+    except (syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
+        raise HTTPException(400, str(e))
+    if not synced.is_file():
+        raise HTTPException(409, "eerst opslaan: er is nog geen SYNCED voor deze ondertitel")
+    # The queue never embeds these, so say it before anything is stopped. No "tap again" as
+    # with saving: there is nothing a confirmation could change.
+    if syncfiles.release_state(video, synced.name) == "stale":
+        raise HTTPException(409, "SYNCED hoort bij een vorige versie van de video; eerst opnieuw opslaan")
+    try:
+        plan = mkv.embed_plan(video, key)
+    except mkv.MkvError as e:
+        raise HTTPException(500, str(e))
+    matches = plan["matches"]
+    if len(matches) > 1:
+        raise HTTPException(409, "twee sporen van deze taal ({}); niet te zeggen welk vervangen moet worden"
+                            .format(", ".join(str(t["id"]) for t in matches)))
+    confirmed = body.confirm == "ass_loss"
+    if plan["ass_loss"] and not confirmed:
+        raise HTTPException(409, {"code": "ass_confirm", "track": matches[0]["id"]})
+    sha = syncfiles.sha256_file(synced)
+    if sha is None:
+        raise HTTPException(500, f"{synced.name} is niet te lezen")
+    name = pending.track_name(matches[0]["name"] if matches else None, key.lang3)
+    try:
+        status = pending.status_for(video, syncfiles.key_str(key), sha)
+        if status and status["status"] == "in_mkv" and syncfiles.release_state(video, synced.name) == "same":
+            raise HTTPException(409, "zit al in de aflevering")
+        if status and status["status"] == "running":
+            raise HTTPException(409, "wordt al in de aflevering geplaatst")
+        item = pending.enqueue(video, syncfiles.key_str(key), synced, sha, ass_ok=confirmed, now=True,
+                               name_of_track=name)
+    except OSError as e:
+        log.error("embed: cannot use the embedding queue (%s); nothing stopped, nothing embedded", e)
+        raise HTTPException(500, "de wachtrij kon niet geschreven worden")
+    log.info("embed: %s asked for %s (pending %s), %s", synced.name, video.name, item["id"][:8],
+             f"replaces track {matches[0]['id']}" if matches else "as a new track")
+    return video, item
+
+
+@app.post("/api/embed/now")
+async def embed_now(body: EmbedNowBody):
+    """The one route that stops a player, and only because the user tapped "Inbedden"."""
+    video, item = await run_in_threadpool(_queue_now, body)
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    cfg = player.Config(map_path=_resolved_map)
+    result = await player.stop_players(jf, lambda: inuse.players(video), cfg)
+    try:
+        await run_in_threadpool(pending.stopped, item["id"], result["stop"] in ("none", "stopped"),
+                                result["tell"])
+    except OSError as e:
+        # The item is queued already; only the later messages to the tv are lost.
+        log.error("embed: cannot note the stopped sessions (%s)", e)
+    if result["stop"] == "stopped":
+        await player.show_message(jf, result["tell"], pending.TV_STARTED.format(item["track_name"]))
+    log.info("embed: pending %s, stop: %s%s", item["id"][:8], result["stop"],
+             f" ({result['device']})" if result["device"] else "")
+    return {"pending": item["id"], "stop": result["stop"], "device": result["device"],
+            "track_name": item["track_name"]}
 
 
 @app.get("/api/pending")
@@ -1027,6 +1075,7 @@ class RefreshBody(BaseModel):
     kind: Literal["srt", "mkv"]
     track_hint: Optional[dict] = None
     method: Literal["auto", "toggle", "replay", "stop-resume"] = "auto"
+    manual: bool = False        # sent by the TV Sync button
 
 
 def _resolved_map(jf_path: str) -> str:
@@ -1084,10 +1133,13 @@ _refreshing = set()
 
 @app.post("/api/player/refresh")
 async def player_refresh(body: RefreshBody):
-    """Na een geslaagde save: Jellyfin laten zien dat het bestand veranderd is en
-    de speler die het afspeelt de ondertitel opnieuw laten laden. De pagina beslist
-    of dit aangeroepen wordt (zo kan de gebruiker het per keer uitzetten); dit is dezelfde
-    route als de herlaadknop."""
+    """TV Sync: Jellyfin laten zien dat het bestand veranderd is en de speler die het
+    afspeelt de ondertitel opnieuw laten laden. Alleen op een tik op die knop."""
+    if not body.manual:
+        # A page from before this was a tap-only action may still be open and calls this by
+        # itself after saving, which closed the app on an Android TV (measured).
+        log.warning("player refresh: refused for an old page; nothing sent to the player")
+        raise HTTPException(409, "deze pagina is verouderd; herlaad ze")
     for ident in (body.session_id, body.item_id):
         if not player.ID_RE.match(ident):
             raise HTTPException(400, "Ongeldig sessie- of item-id")

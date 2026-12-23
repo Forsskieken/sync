@@ -1977,7 +1977,7 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path, *, track_name_fn=N
                      on_unknown: str = "proceed") -> dict:
     """Puts a saved loose srt into the MKV as a track, as a background task: replaces the
     track with the same (language, forced) key if there is one, else adds one. This is
-    what "every subtitle is embedded when saved" needs; `ingest` alone would skip when a
+    what the "Inbedden" button needs (through the queue); `ingest` alone would skip when a
     track of that language exists, and `replace_subtitle` alone needs a track number.
 
     Only for an MKV: for AVI/MP4 embedding means converting the container and renaming

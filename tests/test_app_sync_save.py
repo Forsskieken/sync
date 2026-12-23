@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""/api/sync/save: only SYNCED is written; the MKV is left to the queue. Also the routes around it."""
+"""/api/sync/save writes SYNCED and disturbs nothing; /api/embed/now is the tap that stops the players of
+that file and queues the embedding. Also the routes around them."""
 import asyncio
+import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -9,12 +12,27 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from sync_app import CUES, SyncApp, appmod, mkv, moved, pending, playing, write_srt_file
 
+import inuse  # noqa: E402
+import player  # noqa: E402
+
+
+_Config = player.Config
+
+
+def quick_config(**kw):
+    return _Config(embed_stop_wait_s=2, **kw)
+
 
 class Save(SyncApp):
     def playing(self):
         self.jf.sessions = playing(self.video)
 
-    def test_embedded_track_while_playing(self):
+    def assert_nothing_disturbed(self):
+        self.assertEqual(self.queue_files(), [])
+        self.assertEqual((self.jf.stops, self.jf.messages), ([], []))
+        self.assertEqual([p for m, p, _ in self.jf.requests if m == "POST"], [])     # no player command at all
+
+    def test_saving_while_playing_writes_synced_and_disturbs_nothing(self):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
         self.begin({"track_id": 1})
@@ -27,16 +45,37 @@ class Save(SyncApp):
         synced = self.media / "ep.SYNCED.en.srt"
         d = r.json()
         self.assertEqual((d["saved"], d["role"], d["key"]), (str(synced), "synced", "eng|0|0"))
-        self.assertEqual((d["embed"]["state"], d["embed"]["device"], d["embed"]["replaces"]), ("playing", "TV", 1))
+        self.assertEqual((d["playing"], d["embed"]), (True, {"skipped": "off"}))
         self.assertEqual(self.cues_of(synced), moved(1000))
-        pending.step()                       # the worker's round: still playing, nothing happens
+        pending.step()
         self.assertEqual(self.video.read_bytes(), before_mkv)
         self.assertEqual(sync.read_bytes(), before_sync)
-        self.assertEqual(len(self.queue_files()), 1)
-        line = logs.output[-1]
-        self.assertIn("save: ep.SYNCED.en.srt (opened: embedded track 1), 6 cues, net +1000 ms from cue 1", line)
-        self.assertIn("playing on TV: embed queued", line)
-        self.assertIn("replaces track 1", line)
+        self.assert_nothing_disturbed()
+        self.assertIn("save: ep.SYNCED.en.srt (opened: embedded track 1), 6 cues, net +1000 ms from cue 1",
+                      logs.output[-1])
+
+    def test_an_old_page_that_asks_to_embed_is_saved_but_not_embedded(self):
+        self.make_video(("eng", "English", CUES))
+        self.extract(1)
+        self.playing()
+        with self.assertLogs("sync", "WARNING") as logs:
+            r = self.save({"track_id": 1}, moved(1000), embed=True, confirm="ass_loss")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn("old page asked to embed", logs.output[0])
+        self.assert_nothing_disturbed()
+
+    def test_ass_styling_is_no_question_for_saving(self):
+        self.make_video(("eng", "English", CUES), codec="ass")
+        self.extract(1)
+        self.assertEqual(self.save({"track_id": 1}, moved(500)).status_code, 200)
+
+    def test_an_old_page_cannot_reload_the_player_by_itself(self):
+        loose = write_srt_file(self.media / "ep.en.srt")
+        with self.assertLogs("sync", "WARNING"):
+            r = self.client.post("/api/player/refresh", json={"session_id": "abc", "item_id": "def",
+                                                              "saved_path": str(loose), "kind": "srt"})
+        self.assertEqual(r.status_code, 409)
+        self.assertEqual(self.jf.requests, [])
 
     def test_a_loose_srt_stays_byte_identical_and_missing_sync_is_made_first(self):
         self.make_video(("dut", "Nederlands", CUES))
@@ -49,45 +88,11 @@ class Save(SyncApp):
         sync, synced = self.media / "ep.SYNC.en.srt", self.media / "ep.SYNCED.en.srt"
         self.assertEqual(self.cues_of(sync), CUES)
         self.assertEqual(self.cues_of(synced), moved(500))
-        self.assertIsNone(r.json()["embed"]["replaces"])
         # a second session: SYNCED is overwritten, SYNC and the original stay
         kept = sync.read_bytes()
         r = self.save({"srt_path": str(synced)}, moved(900))
         self.assertEqual(self.cues_of(synced), moved(900))
         self.assertEqual((sync.read_bytes(), loose.read_bytes()), (kept, before))
-        self.assertEqual(len(self.queue_files()), 1)
-
-    def test_ass_needs_confirmation_before_anything_is_written(self):
-        self.make_video(("eng", "English", CUES), codec="ass")
-        self.extract(1)
-        r = self.save({"track_id": 1}, moved(500))
-        self.assertEqual((r.status_code, r.json()["detail"]), (409, {"code": "ass_confirm", "track": 1}))
-        self.assertEqual(list(self.media.glob("*.srt")), [])
-        r = self.save({"track_id": 1}, moved(500), confirm="yes")
-        self.assertEqual(r.status_code, 409)
-        r = self.save({"track_id": 1}, moved(500), confirm="ass_loss")
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertTrue((self.media / "ep.SYNCED.en.srt").is_file())
-        self.assertIn('"ass_ok": true', self.queue_files()[0].read_text())
-
-    def test_two_fitting_tracks_save_but_do_not_queue(self):
-        self.make_video(("eng", "English", CUES), ("eng", "English Commentary", CUES))
-        self.extract(1)
-        r = self.save({"track_id": 1}, moved(500))
-        self.assertEqual(r.json()["embed"], {"skipped": "two_tracks", "tracks": [1, 2]}, r.text)
-        self.assertTrue((self.media / "ep.SYNCED.en.srt").is_file())
-        self.assertEqual(self.queue_files(), [])
-
-    def test_no_mkv_and_embedding_off(self):
-        film = self.media / "film.mp4"
-        film.write_bytes(b"x")
-        loose = write_srt_file(self.media / "film.en.srt")
-        r = self.save({"srt_path": str(loose)}, moved(500), video=film)
-        self.assertEqual(r.json()["embed"], {"skipped": "not_mkv"}, r.text)
-        self.make_video(("eng", "English", CUES))
-        loose = write_srt_file(self.media / "ep.en.srt")
-        r = self.save({"srt_path": str(loose)}, moved(500), embed=False)
-        self.assertEqual(r.json()["embed"], {"skipped": "off"})
         self.assertEqual(self.queue_files(), [])
 
     def test_bad_cues_are_refused_and_nothing_is_written(self):
@@ -119,8 +124,8 @@ class Save(SyncApp):
     def test_pending_list_and_cancel(self):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
-        self.playing()
-        iid = self.save({"track_id": 1}, moved(500)).json()["embed"]["pending"]
+        self.save({"track_id": 1}, moved(500))
+        iid = self.embed({"track_id": 1}).json()["pending"]
         items = self.client.get("/api/pending").json()["items"]
         self.assertEqual([(i["id"], i["state"], i["name"], i["percent"]) for i in items], [(iid, "waiting", "ep", None)])
         for bad in ("../x", "A" * 16, iid + "0"):
@@ -131,8 +136,12 @@ class Save(SyncApp):
     def test_the_lists_carry_role_name_and_embedding_status(self):
         self.make_video(("eng", "English sync", CUES))
         write_srt_file(self.media / "ep.en.srt")
+        source = {"srt_path": str(self.media / "ep.en.srt")}
+        self.save(source, moved(500))
+        self.jf.obeys_stop = False
         self.playing()
-        self.save({"srt_path": str(self.media / "ep.en.srt")}, moved(500))
+        with mock.patch.object(appmod.player, "Config", quick_config):
+            self.assertEqual(self.embed(source).json()["stop"], "failed")
         subs_ = self.client.get("/api/browse", params={"path": str(self.media)}).json()["videos"][0]["subtitles"]
         got = {s["name"]: (s["role"], s["key"], s.get("embed_status"), s["synced_name"]) for s in subs_}
         self.assertEqual(got, {
@@ -149,10 +158,9 @@ class Save(SyncApp):
         import mkv as m
         m.set_in_use_check(appmod.inuse.playing)
         self.addCleanup(m.set_in_use_check, None)
-        with mock.patch.dict("os.environ", {"PENDING_GRACE_S": "0"}):
+        with mock.patch.object(pending, "_SETTLE_S", 0):
             pending.step()
             job = pending.list_items()[0]["job"]
-            import time
             end = time.monotonic() + 60
             while mkv.get_job(job)["finished"] is None:
                 if time.monotonic() > end:
@@ -180,7 +188,7 @@ class Save(SyncApp):
 
     def test_a_second_reload_of_the_same_session_is_refused(self):
         loose = write_srt_file(self.media / "ep.en.srt")
-        body = appmod.RefreshBody(session_id="abc", item_id="def", saved_path=str(loose), kind="srt")
+        body = appmod.RefreshBody(session_id="abc", item_id="def", saved_path=str(loose), kind="srt", manual=True)
         codes = []
 
         async def slow(*a, **k):
@@ -195,6 +203,213 @@ class Save(SyncApp):
         with mock.patch.object(appmod.player, "refresh", slow):
             asyncio.run(twice())
         self.assertEqual(sorted(codes), [200, 409])
+
+
+class EmbedNow(SyncApp):
+    def setUp(self):
+        super().setUp()
+        mkv.set_in_use_check(inuse.playing)
+        self.addCleanup(mkv.set_in_use_check, None)
+        pending.configure(self.d / "cache", [self.media], player.Jellyfin(self.jf.url, "test-key"),
+                          player.Config(item_retry_s=1, item_timeout_s=1))
+        for target, name, value in ((pending, "_SETTLE_S", 0), (appmod.player, "Config", quick_config)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def saved(self, *tracks, codec="srt"):
+        self.make_video(*(tracks or [("eng", "English", CUES)]), codec=codec)
+        self.extract(1)
+        self.assertEqual(self.save({"track_id": 1}, moved(1000)).status_code, 200)
+        return {"srt_path": str(self.media / "ep.SYNCED.en.srt")}
+
+    def item(self):
+        return json.loads(self.queue_files()[0].read_text())
+
+    def finish(self):
+        pending.step()
+        self.assertEqual(self.item()["state"], "running", self.item())
+        end = time.monotonic() + 60
+        while mkv.get_job(self.item()["job"])["finished"] is None:
+            self.assertLess(time.monotonic(), end, "the mux did not finish within 60 s")
+            time.sleep(0.05)
+        pending.step()
+
+    def texts(self):
+        return [(sid, body["Text"]) for sid, body in self.jf.messages]
+
+    def test_only_the_sessions_that_play_this_file_are_stopped(self):
+        source = self.saved()
+        other = self.media / "other.mkv"
+        other.write_bytes(b"x")
+        self.jf.sessions = (playing(self.video, sid="s1") + playing(other, sid="s2")
+                            + playing(self.video, sid="s3", messages=False) + [{"Id": "abcd"}])
+        ids = [s["Id"] for s in self.jf.sessions]
+        r = self.embed(source)
+        self.assertEqual((r.status_code, r.json()["stop"], r.json()["track_name"]), (200, "stopped", "English SYNCED"), r.text)
+        self.assertEqual(sorted(self.jf.stops), sorted([ids[0], ids[2]]))
+        self.assertIn("NowPlayingItem", self.jf.sessions[1])
+        # only the one that can show a message gets one, with a time limit
+        self.assertEqual(self.texts(), [(ids[0], "De ondertitel wordt in de aflevering geplaatst. "
+                                                 "Kies straks de versie 'English SYNCED'.")])
+        self.assertEqual(self.jf.messages[0][1]["TimeoutMs"], 12000)
+        self.assertEqual((self.item()["now"], self.item()["tv"]), (True, [ids[0]]))
+        self.finish()
+        self.assertEqual(self.item()["state"], "done")
+        self.assertEqual([t["name"] for t in mkv.identify(self.video)["tracks"] if t["type"] == "subtitles"],
+                         ["English SYNCED"])
+        # the stand-in Jellyfin does not know the file, so no promise that it can be chosen already
+        self.assertEqual(self.texts()[1:], [(ids[0], "Klaar. Jellyfin toont 'English SYNCED' mogelijk pas na een "
+                                                     "scan van de bibliotheek.")])
+        self.assertEqual(len(self.jf.stops), 2)          # the queue itself stops nothing
+
+    def test_verified_gives_the_plain_ready_message(self):
+        source = self.saved()
+        self.jf.sessions = playing(self.video)
+        self.assertEqual(self.embed(source).status_code, 200)
+        with mock.patch.object(pending, "_refresh_jellyfin", lambda *a: True):
+            self.finish()
+        self.assertEqual(self.texts()[-1][1], "Klaar. Start de aflevering opnieuw en kies 'English SYNCED'.")
+
+    def test_nothing_playing_stops_nothing(self):
+        source = self.saved()
+        r = self.embed(source)
+        self.assertEqual(r.json()["stop"], "none", r.text)
+        self.finish()
+        self.assertEqual((self.item()["state"], self.jf.stops, self.jf.messages), ("done", [], []))
+
+    def test_a_player_that_does_not_stop_gets_nothing_muxed_until_it_stops_by_itself(self):
+        source = self.saved()
+        before = self.video.read_bytes()
+        self.jf.obeys_stop = False
+        self.jf.sessions = playing(self.video)
+        r = self.embed(source)
+        self.assertEqual(r.json()["stop"], "failed", r.text)
+        pending.step()
+        self.assertEqual((self.item()["state"], self.item()["stop_failed"]), ("waiting", True))
+        self.assertEqual(self.video.read_bytes(), before)
+        self.assertEqual(self.jf.messages, [])
+        listed = self.client.get("/api/pending").json()["items"][0]
+        self.assertEqual((listed["now"], listed["stop_failed"], listed["waiting_reason"]), (True, True, "playing"))
+        self.jf.sessions = []                            # the user stops it: no two minutes of grace
+        self.finish()
+        self.assertEqual(self.item()["state"], "done")
+        self.assertEqual(len(self.jf.stops), 1)
+
+    def test_jellyfin_away_muxes_nothing(self):
+        source = self.saved()
+        before = self.video.read_bytes()
+        with mock.patch.dict("os.environ", {"JELLYFIN_URL": "http://127.0.0.1:1"}):
+            r = self.embed(source)
+            self.assertEqual(r.json()["stop"], "unknown", r.text)
+            pending.step()
+        self.assertEqual((self.item()["state"], self.item()["waiting_reason"], self.item()["stop_failed"]),
+                         ("waiting", "unknown", True))
+        self.assertEqual(self.video.read_bytes(), before)
+
+    def test_watching_again_during_the_mux_leaves_that_playback_alone(self):
+        source = self.saved()
+        before = self.video.read_bytes()
+        self.assertEqual(self.embed(source).status_code, 200)
+        answers = iter([{"state": "free", "device": None, "detail": "not playing"}])
+        on_tv = {"state": "playing", "device": "TV", "detail": "playing on TV"}
+        mkv.set_in_use_check(lambda v: next(answers, on_tv))
+        self.finish()
+        item = self.item()
+        self.assertEqual((item["state"], item["now"], item["seen_playing"]), ("waiting", False, True))
+        self.assertEqual((self.video.read_bytes(), self.jf.stops), (before, []))
+
+    def test_a_restart_halfway_still_embeds_and_still_tells_the_tv(self):
+        source = self.saved()
+        self.jf.sessions = playing(self.video)
+        self.assertEqual(self.embed(source).status_code, 200)
+        pending.step()                                   # starts the mux ...
+        end = time.monotonic() + 60
+        while mkv.get_job(self.item()["job"])["finished"] is None:
+            self.assertLess(time.monotonic(), end)
+            time.sleep(0.05)
+        pending.recover()                                # ... and the service stops before it noted that
+        self.assertEqual((self.item()["state"], self.item()["now"]), ("waiting", True))
+        self.finish()
+        self.assertEqual(self.item()["state"], "done")
+        self.assertEqual(len(self.jf.messages), 2)
+        self.assertEqual(len(self.jf.stops), 1)          # no second Stop after the restart
+
+    def test_a_restart_before_the_stop_keeps_the_request(self):
+        source = self.saved()
+        self.jf.sessions = playing(self.video)
+        with mock.patch.object(appmod.player, "stop_players", side_effect=RuntimeError("killed")):
+            with self.assertRaises(RuntimeError):
+                self.embed(source)
+        pending.recover()
+        pending.step()
+        self.assertEqual((self.item()["state"], self.jf.stops), ("waiting", []))
+        self.assertTrue(self.item()["stop_failed"])      # so the page says to stop it by hand
+        self.jf.sessions = []
+        self.finish()
+        self.assertEqual(self.item()["state"], "done")
+
+    def test_a_failure_says_that_the_episode_is_unchanged(self):
+        source = self.saved()
+        self.jf.sessions = playing(self.video)
+        self.assertEqual(self.embed(source).status_code, 200)
+        (self.media / "ep.SYNCED.en.srt").write_text("broken", encoding="utf-8")
+        with self.assertLogs("pending", "ERROR"):
+            pending.step()
+        self.assertEqual(self.item()["state"], "failed")
+        self.assertEqual(self.texts()[-1][1],
+                         "De ondertitel kon niet geplaatst worden; de aflevering is ongewijzigd.")
+        # a later save is not marked with that old failure
+        self.assertEqual(self.save(source, moved(2000)).status_code, 200)
+        subs_ = self.client.get("/api/browse", params={"path": str(self.media)}).json()["videos"][0]["subtitles"]
+        self.assertIsNone({s["name"]: s.get("embed_status") for s in subs_}["ep.SYNCED.en.srt"])
+
+    def test_an_item_from_before_the_button_still_waits_the_grace_time(self):
+        self.saved()
+        synced = self.media / "ep.SYNCED.en.srt"
+        old = pending.enqueue(self.video, "eng|0|0", synced, appmod.syncfiles.sha256_file(synced))
+        path = self.queue_files()[0]
+        stored = json.loads(path.read_text())
+        for field in ("now", "stop_failed", "tv"):
+            del stored[field]                            # as the previous version wrote it
+        stored["seen_playing"] = True
+        path.write_text(json.dumps(stored))
+        pending.step()
+        self.assertEqual((self.item()["state"], old["id"]), ("waiting", self.item()["id"]))
+        self.assertEqual(pending.list_items()[0]["now"], False)
+        self.assertGreater(pending.list_items()[0]["eta_s"], 100)
+
+    def test_refusals_stop_nothing(self):
+        self.make_video(("eng", "English", CUES), codec="ass")
+        self.extract(1)
+        self.jf.sessions = playing(self.video)
+        r = self.embed({"track_id": 1})
+        self.assertEqual(r.status_code, 409)             # nothing saved yet
+        self.assertIn("eerst opslaan", r.json()["detail"])
+        self.save({"track_id": 1}, moved(1000))
+        r = self.embed({"track_id": 1})
+        self.assertEqual((r.status_code, r.json()["detail"]), (409, {"code": "ass_confirm", "track": 1}))
+        self.assertEqual(self.embed({"track_id": 1}, confirm="yes").status_code, 409)
+        with mock.patch.object(appmod.syncfiles, "release_state", lambda *a: "stale"):
+            r = self.embed({"track_id": 1}, confirm="ass_loss")
+        self.assertIn("vorige versie", r.json()["detail"])
+        self.assertEqual(self.embed({"track_id": 1}, confirm="ass_loss", video_path="/etc/passwd").status_code, 403)
+        self.assertEqual((self.jf.stops, self.queue_files()), ([], []))
+        self.assertEqual(self.embed({"track_id": 1}, confirm="ass_loss").status_code, 200)
+        self.assertTrue(self.item()["ass_ok"])
+
+    def test_two_fitting_tracks_and_already_embedded_are_refused(self):
+        source = self.saved(("eng", "English", CUES), ("eng", "English Commentary", CUES))
+        r = self.embed(source)
+        self.assertEqual(r.status_code, 409)
+        self.assertIn("twee sporen", r.json()["detail"])
+        self.saved()                                     # one English track, saved for this video
+        self.assertEqual(self.embed(source).status_code, 200)
+        self.finish()
+        self.jf.sessions = playing(self.video)
+        r = self.embed(source)
+        self.assertEqual((r.status_code, r.json()["detail"]), (409, "zit al in de aflevering"))
+        self.assertEqual(self.jf.stops, [])
 
 
 class AlignSource(SyncApp):

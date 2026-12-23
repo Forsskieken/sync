@@ -41,6 +41,15 @@ def _unknown(detail: str) -> dict:
 def playing(video) -> dict:
     """{"state": "playing"|"free"|"unknown", "device", "detail"}. Never raises for trouble
     with Jellyfin: "unknown" is an answer, and the caller decides what it means."""
+    r = players(video)
+    r.pop("sessions", None)
+    return r
+
+
+def players(video) -> dict:
+    """Like playing(), plus "sessions": every Jellyfin session that plays this file, as
+    Jellyfin gave it. The "Inbedden" tap stops exactly these, so the one rule for "plays
+    this file" lives here."""
     url = os.environ.get("JELLYFIN_URL", "http://jellyfin.example.net:8096").rstrip("/")
     key = os.environ.get("JELLYFIN_API_KEY", "")
     if not key:
@@ -53,11 +62,14 @@ def playing(video) -> dict:
         if not isinstance(sessions, list):
             raise ValueError("answer is not a list")
         wanted = Path(video).resolve()
+        found = []
         for s in sessions:
             path = (s.get("NowPlayingItem") or {}).get("Path")
             if path and Path(_map_path(path, path_map)).resolve() == wanted:
-                device = _clean(s.get("DeviceName"))
-                return {"state": PLAYING, "device": device, "detail": f"playing on {device}"}
+                found.append(s)
+        if found:
+            device = _clean(found[0].get("DeviceName"))
+            return {"state": PLAYING, "device": device, "detail": f"playing on {device}", "sessions": found}
     except (httpx.HTTPError, ValueError, OSError, AttributeError, TypeError) as e:
         # type name only: an httpx message carries the URL, and nothing here needs it
         return _unknown(type(e).__name__)

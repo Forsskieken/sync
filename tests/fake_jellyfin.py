@@ -12,6 +12,9 @@ class FakeJellyfin:
         self.calls = 0              # /Sessions requests so far
         self.requests = []          # (method, path, headers)
         self.items = []             # [{"Id", "Path", "MediaStreams", "MediaSources"}]
+        self.stops = []             # session ids that were told to stop
+        self.messages = []          # (session id, body) of DisplayMessage
+        self.obeys_stop = True      # False: the client ignores Stop
         self.subtitle_text = lambda: ""
         outer = self
 
@@ -41,7 +44,17 @@ class FakeJellyfin:
                     self.end_headers()
 
             def do_POST(self):
-                outer.requests.append(("POST", urlsplit(self.path).path, dict(self.headers)))
+                path = urlsplit(self.path).path
+                outer.requests.append(("POST", path, dict(self.headers)))
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                parts = path.strip("/").split("/")
+                if parts[0] == "Sessions" and parts[-1] == "Stop":
+                    outer.stops.append(parts[1])
+                    for s in outer.sessions if outer.obeys_stop and isinstance(outer.sessions, list) else []:
+                        if s.get("Id") == parts[1]:
+                            s.pop("NowPlayingItem", None)
+                elif parts[0] == "Sessions" and parts[-1] == "Message":
+                    outer.messages.append((parts[1], json.loads(body)))
                 self.send_response(204)
                 self.end_headers()
 
@@ -60,6 +73,8 @@ class FakeJellyfin:
         self.server.server_close()
 
 
-def playing(path, device="TV", paused=False):
-    return [{"Id": "s1", "DeviceName": device, "UserName": "someone",
+def playing(path, device="TV", paused=False, sid="s1", messages=True):
+    # ids as Jellyfin makes them are hexadecimal; anything else is refused before it goes in a URL
+    return [{"Id": "5" + sid.encode().hex(), "DeviceName": device, "UserName": "someone",
+             "SupportedCommands": ["DisplayMessage"] if messages else [],
              "NowPlayingItem": {"Path": str(path), "Id": "item1"}, "PlayState": {"IsPaused": paused}}]

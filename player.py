@@ -111,6 +111,8 @@ class Config:
     stream_wait_s: float = 15.0     # how long the server gets to see the subtitle
     position_tolerance_ms: int = 10_000
     stop_wait_s: float = 10.0
+    embed_stop_wait_s: float = 20.0  # how long "Inbedden" waits for the players of that file to be gone
+    loading_margin_ms: int = 5000    # on top of verify_s: how far a reloading player may lag, see _verify
     item_timeout_s: float = 75.0    # longer than the 60 s of Jellyfin's file watcher, see refresh_item
     item_retry_s: float = 5.0       # a new Refresh this often until the times are right
     time_tol_ms: int = 50
@@ -342,6 +344,60 @@ async def _do_stop_resume(jf, req, snap, s, index, cfg) -> bool:
 _DO = {"toggle": _do_toggle, "replay": _do_replay, "stop-resume": _do_stop_resume}
 
 
+# ---- "Inbedden": stop the players of one file, and tell them why
+
+MESSAGE_MS = 12_000     # long enough to read two sentences from the couch, then it goes by itself
+
+
+async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> dict:
+    """Stops the sessions that play one file and waits until Jellyfin no longer says so.
+
+    `look` is inuse.players bound to that file: nothing that plays something else is ever in
+    its answer, and it is asked right before the Stop. Returns {"stop": "none"|"stopped"|
+    "failed"|"unknown", "device", "tell": [ids that can show a message]}."""
+    r = await asyncio.to_thread(look)
+    if r["state"] != "playing":
+        return {"stop": "none" if r["state"] == "free" else "unknown", "device": None, "tell": []}
+    device, targets, tell = r["device"], set(), []
+    for s in r["sessions"]:
+        sid = str(s.get("Id") or "")
+        if not ID_RE.match(sid):
+            log.warning("embed: a session with an unusable id plays the file; it cannot be stopped")
+            return {"stop": "failed", "device": device, "tell": []}
+        targets.add(sid)
+        if _supports(s, "DisplayMessage"):
+            tell.append(sid)
+    try:
+        for sid in targets:
+            await jf.call("POST", f"/Sessions/{sid}/Playing/Stop")
+    except PlayerError as e:
+        log.warning("embed: stop on %s failed: %s", device, e)
+        return {"stop": "failed", "device": device, "tell": []}
+    waited = 0.0
+    while waited < cfg.embed_stop_wait_s:
+        await jf.sleep(1)
+        waited += 1
+        r = await asyncio.to_thread(look)
+        # "unknown" is not "stopped": keep asking
+        if r["state"] == "free" or (r["state"] == "playing"
+                                    and not targets & {str(s.get("Id")) for s in r["sessions"]}):
+            return {"stop": "stopped", "device": device, "tell": tell}
+    log.warning("embed: %s still plays the file %d s after Stop", device, int(waited))
+    return {"stop": "failed", "device": device, "tell": []}
+
+
+async def show_message(jf: Jellyfin, session_ids: List[str], text: str) -> None:
+    """Best effort: a message that does not arrive changes nothing about the work."""
+    for sid in session_ids:
+        if not ID_RE.match(sid):
+            continue
+        try:
+            await jf.call("POST", f"/Sessions/{sid}/Message",
+                          body={"Header": "Ondertitel", "Text": text, "TimeoutMs": MESSAGE_MS})
+        except PlayerError as e:
+            log.warning("message to session %s not shown: %s", sid[:8], e)
+
+
 def start_method(client: str, req: Request, cfg: Config) -> str:
     """Where on the ladder to begin: what was asked, else what PLAYER_RELOAD says
     for this client, else replay. An mkv is replaced as a new file (new inode), and
@@ -437,8 +493,14 @@ def _verify(now: Optional[dict], req: Request, idx: int, before: dict, cfg: Conf
         return False, "other_item"
     if cur["index"] != idx:
         return False, f"index_is_{cur['index']}"
-    # The picture went on while we waited, unless it is paused; a step back (1-2 s) is well inside the tolerance.
+    # The picture went on while we waited, unless it is paused.
     expected = before["position_ms"] + (0 if cur["paused"] else int(cfg.verify_s * 1000))
-    if abs(cur["position_ms"] - expected) > cfg.position_tolerance_ms:
-        return False, f"position_off_{abs(cur['position_ms'] - expected) // 1000}s"
+    off = cur["position_ms"] - expected
+    # Behind and ahead are not the same thing. A player that was told to start again is often
+    # still loading and has not moved on: measured about 10 s behind in Jellyfin Web, which a
+    # symmetric limit called a failure and then stopped the playback that was fine. So it may
+    # lag the whole waiting time plus a margin, but not be at the start of a long video or
+    # far ahead.
+    if off > cfg.position_tolerance_ms or -off > cfg.verify_s * 1000 + cfg.loading_margin_ms:
+        return False, f"position_off_{abs(off) // 1000}s"
     return True, "ok"

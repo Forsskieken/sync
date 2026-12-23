@@ -242,6 +242,36 @@ class Refresh(unittest.IsolatedAsyncioTestCase):
         res = await player.refresh(f.jf(), req(), cfg(reload_by_client={"android tv": "replay"}))
         self.assertNotEqual(res["method_used"], "replay")
 
+    def after_replay(self, ticks_ms):
+        """A client that reports this position once it was told to play again."""
+        f = FakeJF()
+        orig = f.handler
+
+        def moved_to(request):
+            r = orig(request)
+            if request.url.path.endswith("/Playing") and request.method == "POST":
+                f.position_ticks = ticks_ms * 10_000
+            return r
+        f.handler = moved_to
+        return f
+
+    async def test_a_player_that_is_still_loading_counts_as_success(self):
+        # measured: about 10 s behind where it should be after verify_s of waiting
+        c = cfg(reload_by_client={"android tv": "replay"})
+        c.verify_s = 10.0
+        for behind_of_start in (598_000, 599_000, 610_000):
+            f = self.after_replay(behind_of_start)
+            res = await player.refresh(f.jf(), req(), c)
+            self.assertEqual((res["method_used"], res["verified"]), ("replay", True), behind_of_start)
+            self.assertFalse([x for x in f.calls if x[1].endswith("/Stop")])
+
+    async def test_the_start_of_the_video_or_far_ahead_is_still_a_failure(self):
+        c = cfg(reload_by_client={"android tv": "replay"})
+        c.verify_s = 10.0
+        for wrong in (0, 10_000, 590_000, 700_000):
+            res = await player.refresh(self.after_replay(wrong).jf(), req(), c)
+            self.assertNotEqual(res["method_used"], "replay", wrong)
+
     async def test_mkv_never_toggles_and_finds_the_stream_by_hint(self):
         f = FakeJF()
         f.streams = [{"Type": "Subtitle", "Index": 3, "IsExternal": False, "Language": "nld", "Codec": "subrip"},

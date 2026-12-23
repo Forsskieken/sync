@@ -87,8 +87,14 @@ class SyncApp(unittest.TestCase):
     def begin(self, source, **kw):
         return self.post("begin", source, **kw)
 
-    def save(self, source, cues, embed=True, **kw):
-        return self.post("save", source, cues=cues, embed=embed, **kw)
+    def save(self, source, cues, **kw):
+        return self.post("save", source, cues=cues, **kw)
+
+    def embed(self, source, language=None, **extra):
+        body = {"video_path": str(self.video), "source": source, **extra}
+        if language:
+            body["language"] = language
+        return self.client.post("/api/embed/now", json=body)
 
     def cues_of(self, path):
         return subs.parse_srt(subs.read_text(Path(path)))

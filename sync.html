@@ -87,7 +87,14 @@ button.nudge i{font:400 9px/1 var(--mono);font-style:normal;
 button.nudge:active{background:#2A2A3C;border-color:var(--cyan)}
 button.nudge.minus{color:var(--cyan)}
 button.nudge.plus{color:var(--yellow)}
-.grid.four{grid-template-columns:repeat(4,1fr)}
+/* The five main buttons: one row, and two rows (3 + 2) where one would squeeze the words. */
+.grid.main{grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:6px}
+.grid.main .act{padding:4px 2px;line-height:1.2}
+@media (max-width:360px){
+  .grid.main{grid-template-columns:repeat(6,1fr)}
+  .grid.main .act{grid-column:span 2}
+  .grid.main .act:nth-child(n+4){grid-column:span 3}
+}
 button.act{
   background:var(--raised);border:1px solid var(--line);border-radius:8px;
   color:var(--text);font:600 13px/1 var(--sans);min-height:48px;cursor:pointer;
@@ -195,6 +202,7 @@ audio{width:100%;margin-top:8px}
 .qrow span{flex:1;overflow-wrap:anywhere}
 .qrow .act{flex:none;padding:0 12px;min-height:40px}
 .qrow.done{border-color:var(--green);color:var(--green)}
+.qrow.busy{border-color:var(--cyan);color:var(--cyan)}
 .qrow.failed{border-color:var(--red);color:var(--red)}
 .qrow.unsaved{border-color:var(--yellow)}
 
@@ -354,14 +362,20 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   </div>
 </section>
 
-<!-- The four main buttons. Taking back a single step is left to Ctrl+Z on a keyboard; on the
+<!-- The five main buttons. Taking back a single step is left to Ctrl+Z on a keyboard; on the
      phone a wrong tap is put right with the opposite one, or everything with Herstel. -->
-<div class="grid four" style="margin-bottom:10px">
+<div class="grid main">
   <button class="act" id="bAlign" disabled>Spraak sync</button>
   <button class="act" id="bReset" disabled>Herstel</button>
   <button class="act" id="bReload">TV Sync</button>
   <button class="act primary" id="bSave" disabled>Opslaan</button>
+  <button class="act" id="bEmbed" disabled>Inbedden</button>
 </div>
+<!-- What Inbedden will do or why it is grey, and the sentence of a button that wants a second
+     tap: the buttons are too narrow to hold one. -->
+<div class="saveLine" id="btnLine"></div>
+<!-- Right under the button that was tapped: what the embedding is doing. -->
+<div id="queue"></div>
 
 <!-- Language, only when the subtitle that is open has none: Save needs it for the file name
      and Spraak sync to know that it is English. -->
@@ -442,7 +456,6 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
 </div>
 
 <div class="saveLine hide" id="saveLine"></div>
-<div id="queue"></div>
 
 <details>
   <summary>Cues <span id="cueCount"></span></summary>
@@ -490,7 +503,9 @@ const S = {
   // null = taal van het oude spoor blijft staan (blueprint §3b: "er wordt niets
   // afgeleid en niets geraden"); {code, display} pas na een tik op een tegel.
   subLangChoice:null,
-  assStage:0, assTimer:null, assForced:false,   // the three taps for ASS/SSA
+  assStage:0, assTimer:null, assForced:false,   // the three taps for ASS/SSA (Inbedden)
+  embedding:false,       // the Inbedden request is running
+  reloadArm:null,        // TV Sync on an Android TV waits for its second tap
   staleStage:0, staleOk:false,   // the extra tap for a file of an older release
   saving:false,          // Save and the reload after it are running
   begun:false,           // SYNC has been asked for the opened file
@@ -1321,28 +1336,35 @@ const matching = () => S.subTracks.filter(t => t.editable !== false && t.key ===
 function needsAss(){
   if(S.assForced) return true;
   const m = matching();
-  return CFG.embed && isMkvFile() && m.length === 1 && !!m[0].ass;
+  return m.length === 1 && !!m[0].ass;
 }
 function twoTracksText(ids){
   const name = (S.subLangChoice && S.subLangChoice.display) ||
     (S.subOrigin === 'embedded' ? S.trackInfo && S.trackInfo.language_display : S.subMeta && S.subMeta.display) || '';
-  return `niet in de MKV: twee ${name} sporen (${ids.join(', ')})`;
-}
-function saveLineText(){
-  const head = `Opslaan schrijft: ${syncedName() || 'een SYNCED-bestand'}`;
-  if(!isMkvFile()) return head + ' · geen MKV';
-  if(!CFG.embed) return head + ' · inbedden staat uit';
-  if(!S.tracksLoaded) return head + ' · daarna in de MKV';
-  const m = matching();
-  if(m.length > 1) return head + ' · ' + twoTracksText(m.map(t => t.id));
-  if(!m.length) return head + ' · daarna in de MKV, als nieuw spoor';
-  return head + ` · daarna in de MKV, vervangt spoor ${m[0].id}` + (m[0].name ? ` '${m[0].name}'` : '');
+  return `twee ${name} sporen (${ids.join(', ')})`;
 }
 
-// Opening SYNCED and saving it again without changes is how a failed or cancelled embedding
-// is done after all.
-const canRetryEmbed = () => S.subOrigin === 'file' && !!S.subMeta && S.subMeta.role === 'synced' &&
-  CFG.embed && isMkvFile() && !['in_mkv', 'waiting', 'running'].includes(S.subMeta.embed_status);
+// The SYNCED file of what is open: that is what Inbedden puts in the video.
+function syncedEntry(){
+  const key = currentKey();
+  if(S.subOrigin === 'file' && S.subMeta && S.subMeta.role === 'synced' && S.subMeta.key === key) return S.subMeta;
+  return Object.values(S.subsMeta).find(s => s.role === 'synced' && s.key === key) || null;
+}
+// Why Inbedden is grey, or '' when it can be tapped.
+function embedBlock(){
+  if(!isMkvFile()) return 'geen MKV';
+  if(!currentKey()) return 'kies eerst een taal';
+  if(S.dirty) return 'eerst opslaan';
+  const e = syncedEntry();
+  if(!e) return 'eerst opslaan';
+  if(e.stale) return `SYNCED ${STALE_TXT}`;
+  if(e.embed_status === 'in_mkv') return 'zit al in de aflevering';
+  // A waiting item from before, or one whose stop failed, may be tapped again.
+  if(S.queue.some(it => it.video === S.file && it.key === currentKey() && isPlacing(it)))
+    return 'wordt al in de aflevering geplaatst';
+  if(matching().length > 1) return twoTracksText(matching().map(t => t.id));
+  return '';
+}
 
 // The shift of the first cue that moved, for the button.
 function offsetText(){
@@ -1359,21 +1381,34 @@ function resetSaveStage(){
   updateSaveButton();
 }
 
+// All five buttons' labels that change, and the lines that go with them.
 function updateSaveButton(){
-  const btn = $('#bSave'), line = $('#saveLine');
+  const btn = $('#bSave'), emb = $('#bEmbed'), line = $('#saveLine'), hint = $('#btnLine');
   const open = hasOpened() && !!S.file && S.cues.length > 0;
   const key = open ? currentKey() : null;
   line.classList.toggle('hide', !open);
-  if(open) line.textContent = key ? saveLineText() : 'Kies eerst een taal';
-  if(S.saving){ btn.textContent = 'Bezig…'; btn.disabled = true; return; }
-  if(!open || !(S.dirty || canRetryEmbed())){ btn.textContent = 'Opslaan'; btn.disabled = true; return; }
-  if(!key){ btn.textContent = 'kies eerst een taal'; btn.disabled = true; return; }
-  btn.disabled = false;
+  if(open) line.textContent = key ? `Opslaan schrijft: ${syncedName() || 'een SYNCED-bestand'}` : 'Kies eerst een taal';
+
   const off = offsetText();
-  btn.textContent = S.staleStage === 1 ? 'Hoort bij een vorige versie van de video — tik nog eens'
+  btn.textContent = S.saving ? 'Bezig…' : !open ? 'Opslaan' : S.dirty && !key ? 'kies eerst een taal'
+    : S.staleStage === 1 ? 'Tik nog eens'
+    : off && S.dirty ? `Opslaan · ${off}` : 'Opslaan';
+  btn.disabled = S.saving || !open || !S.dirty || !key;
+
+  const why = !open ? '' : S.saving || S.embedding ? 'even wachten' : embedBlock();
+  emb.disabled = !open || !!why;
+  emb.textContent = S.embedding ? 'Bezig…' : S.assStage === 1 ? 'Tik nog eens' : S.assStage === 2 ? 'Zeker?' : 'Inbedden';
+  $('#bReload').textContent = S.reloadArm ? 'Tik nog eens' : 'TV Sync';
+
+  const playing = !!S.session && S.videoPath === S.file;
+  hint.textContent = S.reloadArm ? 'Op Android TV kan dit de app afsluiten. Tik nog eens om door te gaan'
+    : !open ? ''
+    : S.staleStage === 1 ? 'Hoort bij een vorige versie van de video — tik nog eens op Opslaan'
     : S.assStage === 1 ? 'ASS-opmaak gaat verloren in de MKV — tik nog eens'
-    : S.assStage === 2 ? 'Zeker? tik nog eens'
-    : off ? `Opslaan · ${off}` : 'Opslaan';
+    : S.assStage === 2 ? 'ASS-opmaak gaat voorgoed verloren. Zeker? tik nog eens'
+    : why ? `Inbedden: ${why}`
+    : playing ? 'Inbedden stopt het kijken en zet SYNCED in de aflevering'
+    : 'Inbedden zet SYNCED in de aflevering; speelt ze, dan stopt het kijken';
 }
 
 const baseName = path => path.split('/').pop();
@@ -1416,22 +1451,10 @@ function changed(){
   render();
 }
 
-function embedToast(embed, tvReloaded){
-  const head = 'SYNCED opgeslagen' + (tvReloaded ? ' · tv herladen' : '');
-  if(embed.error) return {msg:`${head} · niet in de MKV: ${embed.error}`, kind:'err'};
-  if(embed.skipped === 'not_mkv') return {msg:head + ' · geen MKV', kind:'ok'};
-  if(embed.skipped === 'off') return {msg:head + ' · inbedden staat uit', kind:'ok'};
-  if(embed.skipped === 'two_tracks') return {msg:head + ' · ' + twoTracksText(embed.tracks), kind:'err'};
-  const when = {playing:'in de MKV na het kijken', free:'wordt nu in de MKV gezet',
-    unknown:'in de MKV zodra Jellyfin bereikbaar is'}[embed.state] || 'in de MKV';
-  return {msg:`${head} · ${when}`, kind:'ok'};
-}
-
-async function doSave(confirmAss){
+async function doSave(){
   const token = S._fileToken, selected = S._selToken, done = S.ops.length;
   const sent = S.cues.map(c => ({start:Math.round(c.start), end:Math.round(c.end), text:c.text}));
-  const body = {...requestBody(), cues: sent, embed: CFG.embed};
-  if(confirmAss) body.confirm = 'ass_loss';
+  const body = {...requestBody(), cues: sent};
   if(S.staleOk) body.stale_ok = true;
   const entry = openedEntry(), sentOps = JSON.stringify(S.ops);
   S.saving = true; updateSaveButton();
@@ -1442,11 +1465,7 @@ async function doSave(confirmAss){
     if(entry) dropSent(entry, sentOps, done, d, sent, stillOpen ? openingId() : '');
     // Confirmed for this one save only: the video may be replaced again later.
     if(stillOpen) S.staleOk = false;
-    loadQueue();
-    // When the answer arrives the queue has not looked yet whether something plays: without this
-    // second request the strip says "waiting for the MKV" for up to 30 s instead of which device.
-    if(d.embed.pending) setTimeout(loadQueue, 3000);
-    if(token !== S._fileToken || selected !== S._selToken){
+    if(!stillOpen){
       toast(`${baseName(d.saved)} opgeslagen`, 'ok'); return;
     }
     const noSync = d.sync_error ? ` · geen SYNC gemaakt: ${d.sync_error}` : '';
@@ -1455,8 +1474,8 @@ async function doSave(confirmAss){
     const [code] = d.key.split('|');
     S.subMeta = {path:d.saved, name:baseName(d.saved), role:'synced', key:d.key, synced_name:d.synced_name,
       language:code, display:(S.subLangChoice && S.subLangChoice.display) || old.language_display || old.display,
-      forced:old.forced, hearing_impaired:old.hearing_impaired,
-      embed_status: d.embed.pending ? 'waiting' : d.embed.skipped === 'not_mkv' ? 'not_mkv' : null};
+      forced:old.forced, hearing_impaired:old.hearing_impaired, embed_status:null};
+    S.subsMeta[d.saved] = S.subMeta;
     S.subOrigin = 'file'; S.subPath = d.saved; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
     S.syncedName = d.synced_name; S.assForced = false; S.begun = true;
     S.base = sent; S.ops = S.ops.slice(done); applyOps();
@@ -1468,28 +1487,49 @@ async function doSave(confirmAss){
     $('#subSel').value = d.saved;
     updateMkvBar(); render();
     refreshList();
-    const player = await refreshPlayer('srt', d.saved, null);
-    // Do not push a red message about Jellyfin or the player away at once.
-    if(player !== 'err'){
-      const m = embedToast(d.embed, player === 'ok');
-      toast(m.msg + noSync, noSync ? 'err' : m.kind, noSync ? 8000 : 5000);
-    } else if(d.embed.error || d.embed.skipped === 'two_tracks'){
-      const m = embedToast(d.embed, false);
-      toast(m.msg + noSync, m.kind, 8000);
-    }
+    // Jellyfin re-reads the file; the player is left alone.
+    const itemOk = await refreshItem('srt', d.saved, null);
+    const later = d.playing ? ' · de tv toont de nieuwe tijden pas na opnieuw starten of TV Sync' : '';
+    // Do not push a red message about Jellyfin away at once.
+    if(itemOk) toast('SYNCED opgeslagen' + later + noSync, noSync ? 'err' : 'ok', noSync || later ? 8000 : 3000);
+    else if(noSync) toast('SYNCED opgeslagen' + noSync, 'err', 8000);
   }catch(e){
     if(e.detail && e.detail.code === 'stale_confirm'){
       // The list did not say so yet. Not for a file that was left meanwhile: the next tap
       // would then confirm for another file.
       if(token === S._fileToken && selected === S._selToken) askStale();
       else toast(`Niet opgeslagen: het vorige bestand ${STALE_TXT}`, 'err', 8000);
-    } else if(e.detail && e.detail.code === 'ass_confirm'){
-      // The page did not know (track list not in yet): the sequence starts here.
-      S.assForced = true; armAss(1);
     } else toast(e.message, 'err', 8000);
   }finally{
     S.saving = false; updateSaveButton();
   }
+}
+
+// The one action that stops playback. The server does the stopping; the strip below shows the rest.
+async function doEmbed(confirmAss){
+  const token = S._fileToken, selected = S._selToken;
+  const body = requestBody();
+  if(confirmAss) body.confirm = 'ass_loss';
+  S.embedding = true; updateSaveButton();
+  // The server takes up to 20 s to get the players stopped; show the strip meanwhile.
+  const early = setTimeout(loadQueue, 1000);
+  try{
+    const d = await api('/api/embed/now', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)});
+    // so that loadQueue sees a change and reads the list again, however fast the work was
+    S.queueStates[d.pending] = 'waiting';
+    if(d.stop === 'failed') toast('Stoppen lukte niet; stop de aflevering zelf, dan gaat het vanzelf verder', 'err', 8000);
+    else if(d.stop === 'unknown') toast('Jellyfin is onbereikbaar; het inbedden wacht tot dat weer lukt', 'err', 8000);
+  }catch(e){
+    if(e.detail && e.detail.code === 'ass_confirm'){
+      // The page did not know (track list not in yet): the sequence starts here.
+      if(token === S._fileToken && selected === S._selToken){ S.assForced = true; armAss(1); }
+    } else toast(e.message, 'err', 8000);
+  }finally{
+    clearTimeout(early);
+    S.embedding = false; updateSaveButton();
+  }
+  await loadQueue();
 }
 
 const staleOpen = () => S.subOrigin === 'file' && !!S.subMeta && !!S.subMeta.stale;
@@ -1508,37 +1548,71 @@ function armAss(stage){
 }
 
 // ---------------------------------------------------------------- queue (embedding)
-const SEEN = 'sync.seenDone';
-function readSeen(){
-  try{ const v = JSON.parse(localStorage.getItem(SEEN) || '[]'); return Array.isArray(v) ? v : []; }
-  catch(e){ return []; }
+// A failure stays until OK; "Klaar" goes by itself after DONE_SHOW_MS. Both are remembered in
+// the browser, so that a reload does not bring them back.
+const SEEN = 'sync.seenDone', SHOWN = 'sync.doneShown';
+const DONE_SHOW_MS = 10000;
+const DONE_FRESH_S = 600;   // older than this when first seen: no news any more, the list says it
+function readStored(key, fallback){
+  try{ const v = JSON.parse(localStorage.getItem(key) || 'null'); return v && typeof v === 'object' ? v : fallback; }
+  catch(e){ return fallback; }
 }
+function writeStored(key, value){
+  try{ localStorage.setItem(key, JSON.stringify(value)); }catch(e){ /* private mode: only for this page */ }
+}
+const readSeen = () => { const v = readStored(SEEN, []); return Array.isArray(v) ? v : []; };
+const doneShown = readStored(SHOWN, {});       // seenKey -> when this browser first showed it
+let doneTimer = null;
 // With the finish time: a later save reuses the same id.
 const seenKey = it => `${it.id}:${it.finished}`;
 const episode = name => (name.match(/S\d+E\d+/i) || [name])[0];
-const clockText = ts => new Date(ts * 1000).toLocaleTimeString('nl-BE', {hour:'2-digit', minute:'2-digit'});
+
+// How much longer "Klaar" stays, in ms.
+function doneLeft(it){
+  const key = seenKey(it);
+  if(!(key in doneShown)){
+    if(it.age_s > DONE_FRESH_S) return 0;
+    doneShown[key] = Date.now();
+    Object.keys(doneShown).slice(0, -50).forEach(k => delete doneShown[k]);
+    writeStored(SHOWN, doneShown);
+  }
+  return Math.max(0, doneShown[key] + DONE_SHOW_MS - Date.now());
+}
+
+const PLACING = 'De ondertitel wordt in de aflevering geplaatst…';
+// stop_failed only says that nobody is going to stop the player any more; it matters while it plays.
+const stuckPlaying = it => it.now && it.stop_failed && it.waiting_reason === 'playing';
+const isPlacing = it => it.state === 'running' || (it.state === 'waiting' && it.now && !stuckPlaying(it)
+  && it.waiting_reason !== 'missing' && it.waiting_reason !== 'unknown');
 
 function queueText(it){
-  const saved = 'SYNCED opgeslagen · ';
-  if(it.state === 'running') return `In de MKV zetten…${it.percent === null ? '' : ` ${it.percent} %`}`;
-  if(it.state === 'done') return `Klaar ${clockText(it.finished)} · ` + (it.verified
-    ? `SYNCED zit in de MKV als '${it.track_name}'` : 'in de MKV, Jellyfin nog niet bijgewerkt');
-  if(it.state === 'failed') return `Niet in de MKV gezet: ${it.error}`;
-  if(it.waiting_reason === 'playing') return saved + `wacht tot ${it.waiting_for} stopt`;
-  if(it.waiting_reason === 'unknown') return saved + 'wacht: Jellyfin onbereikbaar';
-  if(it.waiting_reason === 'missing') return saved + 'wacht: de map van de video is niet bereikbaar';
-  if(it.eta_s !== null) return saved + `in de MKV over ${Math.max(1, Math.ceil(it.eta_s / 60))} min`;
-  return saved + 'wacht op de MKV';
+  if(it.state === 'running') return PLACING + (it.percent === null ? '' : ` ${it.percent} %`);
+  if(it.state === 'done') return `Klaar: kies '${it.track_name}'` + (it.verified ? '' : ' (Jellyfin toont het pas na een scan)');
+  if(it.state === 'failed') return `De ondertitel kon niet geplaatst worden: ${it.error}`;
+  if(it.waiting_reason === 'missing') return 'Inbedden wacht: de map van de video is niet bereikbaar';
+  if(it.waiting_reason === 'unknown') return 'Inbedden wacht: Jellyfin onbereikbaar';
+  if(it.now){
+    return stuckPlaying(it) ? 'Stoppen lukte niet; stop de aflevering zelf, dan gaat het vanzelf verder' : PLACING;
+  }
+  if(it.waiting_reason === 'playing') return `Inbedden wacht tot ${it.waiting_for} stopt`;
+  if(it.eta_s !== null) return `In de aflevering over ${Math.max(1, Math.ceil(it.eta_s / 60))} min`;
+  return 'Inbedden wacht';
 }
 
 function renderQueue(){
   const box = $('#queue');
   box.innerHTML = '';
+  clearTimeout(doneTimer);
   const seen = readSeen();
   S.queue.forEach(it => {
-    if(it.state === 'cancelled' || (['done','failed'].includes(it.state) && seen.includes(seenKey(it)))) return;
+    if(it.state === 'cancelled' || (it.state === 'failed' && seen.includes(seenKey(it)))) return;
+    if(it.state === 'done'){
+      const left = doneLeft(it);
+      if(!left) return;
+      clearTimeout(doneTimer); doneTimer = setTimeout(renderQueue, left + 50);
+    }
     const row = document.createElement('div');
-    row.className = 'qrow ' + it.state;
+    row.className = 'qrow ' + it.state + (isPlacing(it) ? ' busy' : '');
     const txt = document.createElement('span');
     txt.textContent = `${episode(it.name)} — ${queueText(it)}`;
     row.appendChild(txt);
@@ -1547,8 +1621,8 @@ function renderQueue(){
       b.className = 'act'; b.textContent = label; b.onclick = onTap; row.appendChild(b);
     };
     if(it.state === 'waiting') button(S.cancelArm && S.cancelArm.id === it.id ? 'Zeker niet?' : 'Niet inbedden', () => cancelTap(it.id));
-    if(it.state === 'done' || it.state === 'failed') button('OK', () => {
-      try{ localStorage.setItem(SEEN, JSON.stringify([...readSeen(), seenKey(it)].slice(-50))); }catch(e){ /* private mode */ }
+    if(it.state === 'failed') button('OK', () => {
+      writeStored(SEEN, [...readSeen(), seenKey(it)].slice(-50));
       renderQueue();
     });
     box.appendChild(row);
@@ -1577,14 +1651,14 @@ async function loadQueue(){
     S.queue = d.items || [];
     S.queue.forEach(it => {
       const before = S.queueStates[it.id];
-      if((before === 'waiting' || before === 'running') && (it.state === 'done' || it.state === 'failed')){
-        if(it.state === 'done') toast(`${episode(it.name)}: SYNCED zit nu in de MKV`, 'ok', 5000);
-        if(it.video === S.file) refreshList();
-      }
+      if((before === 'waiting' || before === 'running') && (it.state === 'done' || it.state === 'failed')
+          && it.video === S.file) refreshList();
       S.queueStates[it.id] = it.state;
     });
     renderQueue();
-    if(S.queue.some(it => it.state === 'running')) again = 5000;
+    updateSaveButton();       // Inbedden depends on what the queue is doing
+    if(S.queue.some(isPlacing)) again = 2000;
+    else if(S.queue.some(it => it.state === 'waiting' && it.now)) again = 3000;   // gone on as soon as it can
     else if(!S.queue.some(it => it.state === 'waiting')) again = 0;
   }catch(e){ console.warn('wachtrij niet opgehaald: ' + e.message); }
   if(again){ clearTimeout(S.queueTimer); S.queueTimer = setTimeout(loadQueue, again); }
@@ -1980,10 +2054,6 @@ function loadSettings(){
   });
   const jq = intOf(q.get('jump')), js = intOf(stored.jump_min);
   CFG.jump_min = JUMP_CHOICES.includes(jq) ? jq : (JUMP_CHOICES.includes(js) ? js : JUMP_DEFAULT);
-  const r = q.get('refresh');
-  CFG.refresh = r === '0' ? false : r === '1' ? true : (typeof stored.refresh === 'boolean' ? stored.refresh : true);
-  const em = q.get('embed');
-  CFG.embed = em === '0' ? false : em === '1' ? true : (typeof stored.embed === 'boolean' ? stored.embed : true);
   const am = q.get('alignmethod');
   CFG.align_method = ALIGN_METHODS.includes(am) && am ? am : (ALIGN_METHODS.includes(stored.align_method) ? stored.align_method : null);
   const m = q.get('method');
@@ -2037,21 +2107,10 @@ function buildMenu(){
   const labJ = document.createElement('div'); labJ.className = 'setting';
   labJ.innerHTML = '<div class="lab">Sprong zoeken tot<small>tik om te wisselen; hoever de spraak gezocht wordt als de ondertitel plots minuten opschuift (reclame)</small></div>';
   labJ.appendChild(jb); box.appendChild(labJ);
-  const rv = document.createElement('span'); rv.className = 'v'; rv.id = 'set_refresh';
-  const rb = tile('', () => { CFG.refresh = !CFG.refresh; saveSettings(); paintMenu(); }, 'speler bijwerken aan of uit');
-  rb.classList.add('wide'); rb.id = 'tileRefresh';
-  const lab = document.createElement('div'); lab.className = 'setting';
-  lab.innerHTML = '<div class="lab">Speler bijwerken<small>na opslaan de ondertitel opnieuw laten laden</small></div>';
-  lab.appendChild(rb); box2.appendChild(lab);
-  const eb = tile('', () => { CFG.embed = !CFG.embed; saveSettings(); paintMenu(); }, 'inbedden bij opslaan aan of uit');
-  eb.classList.add('wide'); eb.id = 'tileEmbed';
-  const labE = document.createElement('div'); labE.className = 'setting';
-  labE.innerHTML = '<div class="lab">Inbedden bij opslaan<small>SYNCED ook als spoor in de MKV zetten, na het kijken (het vervangen spoor wordt eerst bewaard)</small></div>';
-  labE.appendChild(eb); box2.appendChild(labE);
   const mb = tile('', () => { CFG.method = METHODS[(METHODS.indexOf(CFG.method) + 1) % METHODS.length]; saveSettings(); paintMenu(); }, 'methode van herladen');
   mb.classList.add('wide'); mb.id = 'tileMethod';
   const lab2 = document.createElement('div'); lab2.className = 'setting';
-  lab2.innerHTML = '<div class="lab">Methode<small>tik om te wisselen; automatisch probeert de volgende als de eerste niet werkt</small></div>';
+  lab2.innerHTML = '<div class="lab">Methode<small>hoe TV Sync herlaadt; tik om te wisselen; automatisch probeert de volgende als de eerste niet werkt</small></div>';
   lab2.appendChild(mb); box2.appendChild(lab2);
   const ab = tile('', () => { CFG.align_method = ALIGN_METHODS[(ALIGN_METHODS.indexOf(CFG.align_method) + 1) % ALIGN_METHODS.length]; saveSettings(); paintMenu(); }, 'uitlijnmethode');
   ab.classList.add('wide'); ab.id = 'tileAlignMethod';
@@ -2068,13 +2127,11 @@ function paintMenu(){
     el.textContent = `${CFG[d.k]} ${d.unit}`;
     el.classList.toggle('dflt', CFG[d.k] === d.def);
   });
-  const rb = $('#tileRefresh'), mb = $('#tileMethod'), jb = $('#tileJump'), eb = $('#tileEmbed');
-  if(eb) eb.textContent = CFG.embed ? 'aan' : 'uit';
+  const mb = $('#tileMethod'), jb = $('#tileJump');
   const ab = $('#tileAlignMethod');
   if(ab) ab.textContent = CFG.align_method ? ALIGN_METHOD_TXT[CFG.align_method]
     : `standaard${S.serverAlignMethod ? ' (' + ALIGN_METHOD_TXT[S.serverAlignMethod] + ')' : ''}`;
   if(jb) jb.textContent = CFG.jump_min ? `${CFG.jump_min} min` : 'uit';
-  if(rb) rb.textContent = CFG.refresh ? 'aan' : 'uit';
   if(mb) mb.textContent = METHOD_TXT[CFG.method];
 }
 $('#bMenu').onclick = () => {
@@ -2083,7 +2140,7 @@ $('#bMenu').onclick = () => {
 };
 $('#bMenuDefault').onclick = () => {
   SETTINGS.forEach(d => CFG[d.k] = d.def);
-  CFG.refresh = true; CFG.embed = true; CFG.align_method = null; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
+  CFG.align_method = null; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
   saveSettings(); paintMenu();
 };
 
@@ -2345,9 +2402,9 @@ const hms = ms => { const t = tc(ms); return t.startsWith('00:') ? t.slice(3, 8)
 
 function refreshMessage(r, device){
   const who = device ? ` op ${device}` : '';
-  if(!r.ok) return {msg:'Opgeslagen, maar de speler nam de ondertitel niet over — speel opnieuw af', kind:'err'};
-  if(r.skipped === 'other_item') return {msg:'Opgeslagen — je kijkt intussen iets anders, de speler is niet verder aangeraakt', kind:'ok'};
-  if(r.skipped === 'session_not_playing') return {msg:'Opgeslagen — de weergave is intussen gestopt, de speler is niet verder aangeraakt', kind:'ok'};
+  if(!r.ok) return {msg:'De speler nam de ondertitel niet over — speel opnieuw af', kind:'err'};
+  if(r.skipped === 'other_item') return {msg:'Je kijkt intussen iets anders, de speler is niet verder aangeraakt', kind:'ok'};
+  if(r.skipped === 'session_not_playing') return {msg:'De weergave is intussen gestopt, de speler is niet verder aangeraakt', kind:'ok'};
   if(r.method_used === 'stop-resume' && !r.verified){
     return {msg:`Gestopt op ${hms(r.position_ms)} — druk op Hervatten; de nieuwe ondertitel wordt geladen`, kind:'err'};
   }
@@ -2355,9 +2412,9 @@ function refreshMessage(r, device){
   return {msg:`Ondertitel ververst${who} (${how}${r.method_used === 'toggle' ? '' : ' ' + hms(r.position_ms)})`, kind:'ok'};
 }
 
-// Eerst het item bij Jellyfin: dat gebeurt na ELKE opslag, ook zonder speler of met "speler bijwerken"
-// uit. Een vervangen bestand zag Jellyfin anders pas na ongeveer 60 s (zie player.refresh_item); de
-// server ververst en controleert via de ondertitel-URL dat de opgeslagen tijden er echt staan.
+// Het item bij Jellyfin: na elke opslag, en voor TV Sync. Een vervangen bestand zag Jellyfin anders
+// pas na ongeveer 60 s (zie player.refresh_item); de server ververst en controleert via de
+// ondertitel-URL dat de opgeslagen tijden er echt staan.
 async function refreshItem(kind, savedPath, hint){
   const sess = S.session;
   const video = kind === 'mkv' ? savedPath : S.file;
@@ -2383,29 +2440,24 @@ async function refreshItem(kind, savedPath, hint){
   }
 }
 
-// Returns what the user has already seen of it: 'ok' (player reloaded), 'err' (a red message is
-// up) or 'none' (there was no player to reload).
+// TV Sync only: saving never touches the player.
 async function refreshPlayer(kind, savedPath, hint){
   const sess = S.session;
-  const itemOk = await refreshItem(kind, savedPath, hint);
   // Jellyfin toont de oude tijden nog: de speler nu herladen zou die oude tijden terughalen.
-  if(!itemOk) return 'err';
-  if(!CFG.refresh || S.mode !== 'tv' || !sess || !sess.item_id) return 'none';
+  if(!await refreshItem(kind, savedPath, hint) || S.mode !== 'tv' || !sess || !sess.item_id) return;
   toast('Speler bijwerken…', '', 15000);
   try{
     const r = await api('/api/player/refresh', {method:'POST', headers:{'Content-Type':'application/json'},
       body:JSON.stringify({session_id:sess.session_id, item_id:sess.item_id, saved_path:savedPath, kind,
-        track_hint:hint || null, method:CFG.method})});
+        track_hint:hint || null, method:CFG.method, manual:true})});
     if(r.reason === 'not_seen'){
-      toast('Opgeslagen, maar Jellyfin zag hem niet – speel opnieuw af', 'err', 6000);
-      return 'err';
+      toast('Jellyfin zag de ondertitel niet – speel opnieuw af', 'err', 6000);
+      return;
     }
     const m = refreshMessage(r, sess.device);
     toast(m.msg, m.kind, m.kind === 'err' ? 8000 : 4000);
-    return m.kind === 'err' ? 'err' : r.skipped ? 'none' : 'ok';
   }catch(e){
-    toast('Opgeslagen, maar de speler bijwerken lukte niet: ' + e.message, 'err', 6000);
-    return 'err';
+    toast('De speler bijwerken lukte niet: ' + e.message, 'err', 6000);
   }
 }
 
@@ -2695,11 +2747,15 @@ $('#bSave').onclick = async ()=>{
   // on the page does not.
   if(S.staleStage){ S.staleOk = true; S.staleStage = 0; }
   else if(staleOpen() && !S.staleOk){ askStale(); return; }
+  await doSave();
+};
+$('#bEmbed').onclick = async ()=>{
+  if(S.embedding || $('#bEmbed').disabled) return;
   const ass = needsAss();
   if(ass && S.assStage < 2){ armAss(S.assStage + 1); return; }
-  // Counter back at once: a slow double tap starts no second save (S.saving).
+  // Counter back at once: a slow double tap starts no second request (S.embedding).
   S.assStage = 0; clearTimeout(S.assTimer);
-  await doSave(ass);
+  await doEmbed(ass);
 };
 $('#bUnsavedBack').onclick = goBack;
 $('#bUnsavedDrop').onclick = () => {
@@ -2708,17 +2764,19 @@ $('#bUnsavedDrop').onclick = () => {
   if(u){ dropUnsaved(u); render(); }
 };
 
+const disarmReload = () => { if(S.reloadArm){ clearTimeout(S.reloadArm); S.reloadArm = null; updateSaveButton(); } };
 $('#bReload').onclick = async ()=>{
   if(!S.session){ toast('Geen sessie','err'); return; }
   if(S.dirty){ toast('Sla eerst op','err'); return; }
-  // Dezelfde weg als na het opslaan, ook als "speler bijwerken" uit staat: wie op
-  // de knop tikt, wil het nu.
-  const was = CFG.refresh; CFG.refresh = true;
-  try{
-    if(S.subOrigin === 'embedded' && S.mkvPath) await refreshPlayer('mkv', S.mkvPath, mkvTrackHint());
-    else if(S.subPath) await refreshPlayer('srt', S.subPath, null);
-    else toast('Kies eerst een ondertitel','err');
-  } finally { CFG.refresh = was; }
+  // Measured: starting again remotely closed the app on an Android TV three times out of three.
+  if(/android ?tv/i.test(S.session.client || '') && !S.reloadArm){
+    S.reloadArm = setTimeout(disarmReload, 10000);
+    updateSaveButton(); return;
+  }
+  disarmReload();
+  if(S.subOrigin === 'embedded' && S.mkvPath) await refreshPlayer('mkv', S.mkvPath, mkvTrackHint());
+  else if(S.subPath) await refreshPlayer('srt', S.subPath, null);
+  else toast('Kies eerst een ondertitel','err');
 };
 
 document.onkeydown = e => {
