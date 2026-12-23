@@ -4,6 +4,10 @@
     SYNC    a copy of the original subtitle, made when work starts, never written again
     SYNCED  the result, written by Save
 
+Jellyfin picks up external subtitles by their extension, so a work file that must not show in
+its list carries HIDDEN_SUFFIX behind its name: SYNC from the start, SYNCED once its cues are
+in the video. It is the same file to everything here, and the visible one wins.
+
 Pure Python: no HTTP, no Jellyfin. Imported by app.py, pending.py, subs.py and convert.py.
 """
 
@@ -52,6 +56,9 @@ _PART_MAX_AGE_S = 6 * 3600      # same age as mkv.py uses for its own left-over 
 # Only our own temporary files: hidden, ".srt.part-" and eight hex digits.
 _PART = re.compile(r"^\..*\.srt\.part-[0-9a-f]{8}$")
 _TOKEN = re.compile(r"[^.\-_ ]+")
+HIDDEN_SUFFIX = ".bak"
+# Only names of the shape _work_path gives: a user's own "film.en.srt.bak" is never ours.
+_WORK_NAME = re.compile(r"\.(?:SYNC|SYNCED)\.[a-z]{2,3}(?:\.forced)?(?:\.sdh)?\.srt(?:\.bak)?$")
 
 Key = namedtuple("Key", "lang3 forced sdh")
 
@@ -68,9 +75,35 @@ def key_str(key: Key) -> str:
     return f"{key.lang3}|{int(key.forced)}|{int(key.sdh)}"
 
 
+def visible_name(name: str) -> str:
+    return name.removesuffix(HIDDEN_SUFFIX)
+
+
+def hidden_path(path: Path) -> Path:
+    return path.with_name(visible_name(path.name) + HIDDEN_SUFFIX)
+
+
+def is_hidden_work_name(name: str) -> bool:
+    return name.endswith(HIDDEN_SUFFIX) and bool(_WORK_NAME.search(name))
+
+
+def current(path: Path) -> Path:
+    """The file a work file path stands for now: the visible one when it is there (it is the
+    newer one), else the hidden one. Any other path, and one with neither, as the visible name.
+    A caller that reads the result checks it like any other path: it may be a symlink."""
+    if not _WORK_NAME.search(path.name):
+        return path
+    shown = path.with_name(visible_name(path.name))
+    if shown.exists() or shown.is_symlink():
+        return shown
+    hidden = hidden_path(shown)
+    return hidden if hidden.is_file() else shown
+
+
 def role_of(video_stem: str, srt_name: str) -> str:
     """"sync", "synced" or "original". A work file only under the exact name this tool
     writes: a downloaded "Film.en.sync.srt" is an original like any other."""
+    srt_name = visible_name(srt_name)
     if not srt_name.startswith(video_stem):
         return ORIGINAL
     parts = {p.lower() for p in _TOKEN.findall(srt_name[len(video_stem):-len(".srt")])}
@@ -86,7 +119,7 @@ def role_of(video_stem: str, srt_name: str) -> str:
 
 
 def key_of_srt(video_stem: str, srt_name: str) -> Optional[Key]:
-    d = lang.detect_srt(video_stem, srt_name)
+    d = lang.detect_srt(video_stem, visible_name(srt_name))
     if not d["match"] or not d["language"]:
         return None
     return Key(d["language"], bool(d["forced"]), bool(d["hearing_impaired"]))
@@ -192,7 +225,7 @@ def sha256_file(path: Path) -> Optional[str]:
 
 def _part_name(name: str) -> str:
     # The temporary name is longer than the final one; cut the stem so it still fits.
-    stem = os.fsencode(name.removesuffix(".srt"))[:_NAME_MAX - len(".") - len(".srt.part-") - 8]
+    stem = os.fsencode(visible_name(name).removesuffix(".srt"))[:_NAME_MAX - len(".") - len(".srt.part-") - 8]
     return f".{stem.decode('utf-8', 'ignore')}.srt.part-{uuid.uuid4().hex[:8]}"
 
 
@@ -228,6 +261,32 @@ def write(video: Path, path: Path, cues: List[dict], *, create_only: bool = Fals
             tmp.unlink(missing_ok=True)
         _sync_dir(target.parent)
     return {"sha256": hashlib.sha256(data).hexdigest(), "created": not existed}
+
+
+def hide(video: Path, path: Path, *, sha256: Optional[str] = None,
+         roots: Optional[List[Path]] = None) -> bool:
+    """Renames a visible work file to its hidden name. False when there is nothing to hide, or
+    when sha256 is given and the file holds something else by now. Compared and renamed under
+    the lock that write() takes: a save can never end up hidden by this.
+
+    Without sha256 (SYNC) a hidden file with other text is not replaced, since one of the two
+    would be lost: SyncPathError. With sha256 (SYNCED) it is: what it holds was in the video
+    before. Also raises OSError."""
+    target = checked_target(video, path, roots)
+    with _lock_for(target):
+        if not target.is_file():
+            return False
+        hidden = checked_target(video, hidden_path(target), roots)
+        if sha256 is not None:
+            if sha256_file(target) != sha256:
+                return False
+        elif hidden.exists():
+            theirs = sha256_file(hidden)
+            if theirs is None or theirs != sha256_file(target):
+                raise SyncPathError(f"{hidden.name} is there with other text; both kept")
+        os.replace(target, hidden)
+        _sync_dir(target.parent)
+    return True
 
 
 def _sync_dir(directory: Path) -> None:
@@ -371,7 +430,7 @@ def note_release(video: Path, name: str) -> None:
     # note from before would call it stale and the queue would refuse good work.
     identity = release_id(video)
     try:
-        _note(video, name, identity)
+        _note(video, visible_name(name), identity)
     except OSError as e:
         log.error("cannot note which release %s belongs to (%s)", name, e)
 
@@ -380,20 +439,20 @@ def note_unsure(video: Path, name: str, unsure: bool) -> None:
     """Whether the SYNC file `name` was made from a copy that is not certainly the original.
     Noted when it is made: what lies next to the video later does not tell. Never fails."""
     try:
-        _note(video, "unsure:" + name, unsure)
+        _note(video, "unsure:" + visible_name(name), unsure)
     except OSError as e:
         log.error("cannot note what %s was made from (%s)", name, e)
 
 
 def unsure_note(video: Path, name: str) -> Optional[bool]:
     """None when it was never noted."""
-    return _records(video).get("unsure:" + name)
+    return _records(video).get("unsure:" + visible_name(name))
 
 
 def release_state(video: Path, name: str) -> str:
     """"same", "stale" (it belongs to another release) or "unknown" (never noted, or the
     video cannot be identified now)."""
-    noted = _records(video).get(name)
+    noted = _records(video).get(visible_name(name))
     identity = release_id(video) if noted else None
     if identity is None:
         return "unknown"
@@ -403,10 +462,9 @@ def release_state(video: Path, name: str) -> str:
 def has_original_copy(video: Path, key: Key) -> bool:
     """Whether something next to the video can be taken for the original of this key: a kept
     track, SYNC or a loose subtitle. What is known to be of another release does not count."""
-    current = mkv.orig_path(video, key.lang3, key.forced, key.sdh)
-    names = [current]
+    names = [mkv.orig_path(video, key.lang3, key.forced, key.sdh)]
     try:
-        names.append(sync_path(video, key))
+        names.append(current(sync_path(video, key)))
     except SyncNameError:
         pass
     if any(p.is_file() and release_state(video, p.name) != "stale" for p in names):
@@ -474,7 +532,7 @@ def files_for(video: Path, key: Key, tracks: Optional[List[dict]] = None, prefer
            "ambiguous": found if len(found) > 1 else []}
     for role, make in (("sync", sync_path), ("synced", synced_path)):
         try:
-            path = make(video, key)
+            path = current(make(video, key))
         except SyncNameError:
             continue
         if path.is_file():

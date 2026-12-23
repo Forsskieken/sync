@@ -288,9 +288,17 @@ async def session():
     }
 
 
+def _work_file(path: str) -> Path:
+    """safe_path, following a SYNC or SYNCED that was hidden, or written anew, since the page
+    listed it."""
+    f = safe_path(path)
+    now = syncfiles.current(f)
+    return f if now == f else safe_path(str(now))
+
+
 @app.get("/api/subtitle")
 def subtitle(path: str):
-    f = safe_path(path)
+    f = _work_file(path)
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {path}")
     # Het pad meegeven zodat de WARN-regel over weggegooide blokken zegt om
@@ -474,14 +482,15 @@ def mkv_job(id: str):
     return job
 
 
-def _srt_path(path: str) -> Path:
+def _srt_path(path: str, hidden_ok: bool = False) -> Path:
     """safe_path plus de extensiecontrole voor een losse ondertitel - dezelfde
     soort controle als _video_path() hierboven, maar dan voor de srt-kant van
     /api/mkv/ingest (blueprint §4, §5)."""
     f = safe_path(path)
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {path}")
-    if f.suffix.lower() != ".srt":
+    # hidden_ok: a hidden SYNC or SYNCED can be opened, but never goes to the convert button.
+    if f.suffix.lower() != ".srt" and not (hidden_ok and syncfiles.is_hidden_work_name(f.name)):
         raise HTTPException(400, f"Geen .srt-bestand: {path}")
     return f
 
@@ -592,12 +601,12 @@ def _opened(body: SyncBeginBody) -> Opened:
         if override is None or override == "und":
             raise HTTPException(400, "Onbekende taalcode")
     if body.source.srt_path is not None:
-        srt = _srt_path(body.source.srt_path)
-        given = Path(body.source.srt_path)
+        given = syncfiles.current(Path(body.source.srt_path))
+        srt = _srt_path(str(given), hidden_ok=True)
         # Belongs to this video: next to it under its stem, or in a Subs folder that
         # adopt_target maps to it.
-        judged_as = given.name
-        if not (given.parent.resolve() == video.parent and lang.detect_srt(video.stem, given.name)["match"]):
+        judged_as = syncfiles.visible_name(given.name)
+        if not (given.parent.resolve() == video.parent and lang.detect_srt(video.stem, judged_as)["match"]):
             target = adopt_target(srt)
             if target is None or target.parent != video.parent or not target.name.startswith(video.stem + "."):
                 raise HTTPException(400, f"{given.name} hoort niet bij {video.name}")
@@ -688,11 +697,14 @@ def _write_work_file(video: Path, path: Path, cues: List[dict], create_only: boo
 
 
 def _begin(opened: Opened) -> dict:
-    """Makes SYNC if it is not there yet. An existing SYNC is never touched."""
+    """Makes SYNC if it is not there yet, under its hidden name: nobody is meant to watch it.
+    An existing SYNC is never touched, also a visible one from before."""
     try:
-        sync = syncfiles.sync_path(opened.video, opened.key)
+        sync = syncfiles.current(syncfiles.sync_path(opened.video, opened.key))
     except syncfiles.SyncNameError as e:
         raise HTTPException(400, str(e))
+    if not (sync.exists() or sync.is_symlink()):
+        sync = syncfiles.hidden_path(sync)
     out = {"sync": str(sync), "created": False, "key": syncfiles.key_str(opened.key), "from": None}
     if not (sync.is_file() and not sync.is_symlink()):
         cues, origin = _original_cues(opened)
@@ -759,7 +771,8 @@ def sync_save(body: SyncSaveBody):
     except (HTTPException, OSError) as e:
         sync_error = str(getattr(e, "detail", e))
         log.warning("save: no SYNC for %s (%s); saving SYNCED anyway", synced.name, sync_error)
-    change = _timing_change(synced if synced.is_file() else Path(sync) if sync else None, cues)
+    before = syncfiles.current(synced)
+    change = _timing_change(before if before.is_file() else Path(sync) if sync else None, cues)
     _write_work_file(video, synced, cues)
     syncfiles.note_release(video, synced.name)
     log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
@@ -782,9 +795,11 @@ def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
         raise HTTPException(400, f"{video.name} is geen MKV")
     try:
         synced = syncfiles.checked_target(video, syncfiles.synced_path(video, key), ALLOWED_ROOTS)
+        # the queue keeps the visible name; the content may be in the hidden file
+        content = syncfiles.checked_target(video, syncfiles.current(synced), ALLOWED_ROOTS)
     except (syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
         raise HTTPException(400, str(e))
-    if not synced.is_file():
+    if not content.is_file():
         raise HTTPException(409, "eerst opslaan: er is nog geen SYNCED voor deze ondertitel")
     # The queue never embeds these, so say it before anything is stopped. No "tap again" as
     # with saving: there is nothing a confirmation could change.
@@ -801,7 +816,7 @@ def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
     confirmed = body.confirm == "ass_loss"
     if plan["ass_loss"] and not confirmed:
         raise HTTPException(409, {"code": "ass_confirm", "track": matches[0]["id"]})
-    sha = syncfiles.sha256_file(synced)
+    sha = syncfiles.sha256_file(content)
     if sha is None:
         raise HTTPException(500, f"{synced.name} is niet te lezen")
     name = pending.track_name(matches[0]["name"] if matches else None, key.lang3)
@@ -1289,7 +1304,7 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]
     if (sub_path is None) == (track_id is None):
         raise HTTPException(400, "Geef precies een ondertitel op: sub_path (losse srt) of track_id (spoor in de MKV)")
     if sub_path is not None:
-        srt = _srt_path(sub_path)
+        srt = _srt_path(str(syncfiles.current(Path(sub_path))), hidden_ok=True)
         if syncfiles.role_of(video.stem, srt.name) != syncfiles.ORIGINAL:
             found = _align_work_file(video, srt)
             if found:
@@ -1316,7 +1331,7 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]
         if orig:
             kind = "orig" if orig.name.endswith((ORIG_SUFFIX, ".mkvtrack.orig")) else "srt"
             return orig, kind, parse_srt(read_text(orig), source=str(orig)), None
-        sync = syncfiles.sync_path(video, key) if key else None
+        sync = syncfiles.current(syncfiles.sync_path(video, key)) if key else None
         sync = _checked_orig(sync) if sync else None
         if sync:
             return sync, "sync", parse_srt(read_text(sync), source=str(sync)), None

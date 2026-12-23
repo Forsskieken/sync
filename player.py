@@ -161,11 +161,16 @@ def _streams_of(item: dict) -> List[dict]:
     return item.get("MediaStreams") or (sources[0].get("MediaStreams") if sources else []) or []
 
 
-async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int]:
-    """Refresh the item, then wait (at most stream_wait_s) until its subtitle is listed."""
-    await jf.call("POST", f"/Items/{req.item_id}/Refresh",
+async def refresh_metadata(jf: Jellyfin, item_id: str) -> None:
+    """Has Jellyfin look at the files of the item again, without waiting for the outcome."""
+    await jf.call("POST", f"/Items/{item_id}/Refresh",
                   params={"metadataRefreshMode": "Default", "imageRefreshMode": "None",
                           "replaceAllMetadata": "false", "replaceAllImages": "false"})
+
+
+async def _stream_index(jf: Jellyfin, req: Request, cfg: Config) -> Optional[int]:
+    """Refresh the item, then wait (at most stream_wait_s) until its subtitle is listed."""
+    await refresh_metadata(jf, req.item_id)
     waited = 0.0
     while True:
         idx = await asyncio.to_thread(find_index, _streams_of(await _item(jf, req.item_id)), req, cfg.map_path)
@@ -227,9 +232,7 @@ async def refresh_item(jf: Jellyfin, req: Request, cfg: Config, expect: List[tup
     waited, attempt, seen_stream, last = 0.0, 0, False, "nog niets gezien"
     while True:
         attempt += 1
-        await jf.call("POST", f"/Items/{req.item_id}/Refresh",
-                      params={"metadataRefreshMode": "Default", "imageRefreshMode": "None",
-                              "replaceAllMetadata": "false", "replaceAllImages": "false"})
+        await refresh_metadata(jf, req.item_id)
         for _ in range(int(cfg.item_retry_s)):
             await jf.sleep(1)
             waited += 1

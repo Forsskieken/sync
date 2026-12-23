@@ -9,7 +9,8 @@ restart or a retry can never stop anything.
 
 One item per video and subtitle key, as a JSON file under $STATE_DIRECTORY/pending/ (not
 under CACHE_DIR: that one is emptied every night). No cues in it: the SYNCED file next to
-the video is the content.
+the video is the content. synced_path is always its visible name; after a checked embedding
+the file is renamed to the hidden one (syncfiles.current finds either).
 
     waiting -> running -> done
                        -> failed     (not retried; one message)
@@ -503,18 +504,21 @@ def _start(iid: str, video: Path) -> None:
             # Not "cancelled": an unmounted share looks like this too. Counts as an attempt.
             raise OSError(f"{video.name} is er niet")
         synced = syncfiles.checked_target(video, Path(item["synced_path"]), _cfg["roots"])
+        content = syncfiles.current(synced)
         lang3, forced, sdh = _KEY_RE.match(item["key"]).groups()
         if lang.normalize(lang3) != lang3:
             raise mkv.MkvError("onbekende taalcode in de wachtrij")
         key = syncfiles.Key(lang3, forced == "1", sdh == "1")
-        if not synced.exists():
+        # A hidden SYNCED only counts when it is what was asked for: removing the visible one
+        # by hand must not bring back an older version.
+        if not content.exists() or (content != synced and syncfiles.sha256_file(content) != item["sha256"]):
             _update(iid, state=CANCELLED, finished=clock(), error="SYNCED is met de hand verwijderd")
             log.info("pending %s: SYNCED removed by hand, nothing to embed", iid[:8])
             _tell(iid, _TV_FAILED)
             return
         # A copy under the same name (language and flags are read from it), so that a save
         # during the mux cannot change what goes in.
-        data = synced.read_bytes()
+        data = syncfiles.checked_target(video, content, _cfg["roots"]).read_bytes()
         work = _work_dir(iid)
         shutil.rmtree(work, ignore_errors=True)
         _private_dir(work.parent)
@@ -583,6 +587,38 @@ def _refresh_jellyfin(iid: str, video: Path, lang3: str, srt: Path) -> bool:
     return bool(result.get("ok"))
 
 
+def _hide_work_files(iid: str, video: Path, item: dict) -> None:
+    """The new track is in the video and checked, so the loose SYNCED would only show twice in
+    Jellyfin, and SYNC was never meant to be watched. Both are kept, under a name Jellyfin does
+    not list. Never fails: the embedding has succeeded whatever happens here."""
+    lang3, forced, sdh = _KEY_RE.match(item["key"]).groups()
+    synced = Path(item["synced_path"])
+    hidden = 0
+    for name, path, sha in (
+            ("SYNC", lambda: syncfiles.sync_path(video, syncfiles.Key(lang3, forced == "1", sdh == "1")), None),
+            # "" matches no file: without a noted content SYNCED is left alone
+            ("SYNCED", lambda: synced, item["embedded_sha256"] or "")):
+        try:
+            hidden += syncfiles.hide(video, path(), sha256=sha, roots=_cfg["roots"])
+        except (OSError, syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
+            log.warning("pending %s: embedded, but the loose %s of %s could not be hidden from Jellyfin (%s); "
+                        "it stays next to the video and in Jellyfin's list", iid[:8], name, video.name, e)
+    jf, cfg = _cfg["jellyfin"], _cfg["player"]
+    if not hidden or jf is None:
+        return
+
+    async def forget():
+        jellyfin_item = await player.item_id_for_video(jf, str(video), cfg)
+        if jellyfin_item:
+            await player.refresh_metadata(jf, jellyfin_item)
+
+    try:
+        asyncio.run(forget())
+    except Exception as e:  # noqa: BLE001 - only the list in Jellyfin is late; its next scan does the same
+        log.warning("pending %s: Jellyfin not told that loose subtitles of %s are gone (%s); it will see "
+                    "that at its next scan", iid[:8], video.name, type(e).__name__)
+
+
 def _follow(item: dict) -> None:
     iid = item["id"]
     if not item["job"] and iid in _started:
@@ -632,6 +668,9 @@ def _follow(item: dict) -> None:
             _back_to_waiting(iid)
             return
         item = _update(iid, state=DONE, finished=clock(), verified=verified, error=None, attempts=0, job=None)
+    # Not retried after a restart that comes right here: the files then merely stay visible.
+    if verified:
+        _hide_work_files(iid, video, item)
     log.info('pending %s: done, track "%s" in %s, mux %d s, waited %d min, jellyfin %s', iid[:8],
              item["track_name"], video.name, item["finished"] - (item["started"] or item["finished"]),
              ((item["started"] or item["finished"]) - item["waiting_since"]) / 60,
@@ -691,7 +730,7 @@ def _expire(items: List[dict]) -> None:
             continue
         synced = Path(item["synced_path"])
         # only when its folder is there: an unmounted share must not empty the queue
-        if item["synced_path"] and (synced.exists() or not synced.parent.is_dir()):
+        if item["synced_path"] and (syncfiles.current(synced).exists() or not synced.parent.is_dir()):
             continue
         with _lock:
             (_dir() / f"{item['id']}.json").unlink(missing_ok=True)

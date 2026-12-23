@@ -41,7 +41,7 @@ class Times(SyncApp):
         many = [{"start": 100 * n, "end": 100 * n + 90, "text": "y" * 600 if n == 0 else "y"} for n in range(5001)]
         srt = write_srt_file(self.media / "ep.en.srt", many)
         self.assertEqual(self.save({"srt_path": str(srt)}, many).status_code, 200)
-        self.assertTrue((self.media / "ep.SYNC.en.srt").is_file())
+        self.assertTrue((self.media / "ep.SYNC.en.srt.bak").is_file())
         job = {}
         with mock.patch.object(mkv, "submit_task", lambda kind, f, cache, work: job.update(work=work) or {"id": "j"}):
             r = self.client.post("/api/align/start", json={"path": str(self.video), "lang": "eng",
@@ -61,7 +61,7 @@ class SyncSource(SyncApp):
         write_srt_file(self.media / "ep.en.srt", moved(5000))
         self.extract(1)
         self.assertEqual(self.begin({"track_id": 1}).status_code, 200)
-        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt"), moved(100))
+        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt.bak"), moved(100))
 
     def test_sync_from_our_own_named_track_is_marked_not_certain(self):
         self.make_video(("eng", "English SYNCED", moved(100)))
@@ -76,7 +76,7 @@ class SyncSource(SyncApp):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIsNone(r.json()["sync"])
         self.assertIn("geen SYNC", r.json()["sync_error"])
-        self.assertFalse((self.media / "ep.SYNC.en.srt").exists())
+        self.assertFalse((self.media / "ep.SYNC.en.srt.bak").exists())
         self.assert_near(self.cues_of(synced), moved(700))
 
     def test_an_unreadable_original_does_not_hold_back_the_save(self):
@@ -85,13 +85,13 @@ class SyncSource(SyncApp):
         srt.write_text("not a subtitle", encoding="utf-8")
         r = self.save({"srt_path": str(srt)}, CUES)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertFalse((self.media / "ep.SYNC.en.srt").exists())
+        self.assertFalse((self.media / "ep.SYNC.en.srt.bak").exists())
 
     def test_a_foreign_sync_file_is_an_original(self):
         self.video.write_bytes(b"x")
         foreign = write_srt_file(self.media / "ep.en.sync.srt")
         self.assertEqual(self.begin({"srt_path": str(foreign)}).status_code, 200)
-        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt"), CUES)
+        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt.bak"), CUES)
 
 
 class Listing(SyncApp):

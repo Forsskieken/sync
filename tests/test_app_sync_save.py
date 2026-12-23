@@ -36,7 +36,7 @@ class Save(SyncApp):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
         self.begin({"track_id": 1})
-        sync = self.media / "ep.SYNC.en.srt"
+        sync = self.media / "ep.SYNC.en.srt.bak"
         before_sync, before_mkv = sync.read_bytes(), self.video.read_bytes()
         self.playing()
         with self.assertLogs("sync", "INFO") as logs:
@@ -85,7 +85,7 @@ class Save(SyncApp):
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(loose.read_bytes(), before)
         self.assertFalse((self.media / "ep.en.srt.orig").exists())
-        sync, synced = self.media / "ep.SYNC.en.srt", self.media / "ep.SYNCED.en.srt"
+        sync, synced = self.media / "ep.SYNC.en.srt.bak", self.media / "ep.SYNCED.en.srt"
         self.assertEqual(self.cues_of(sync), CUES)
         self.assertEqual(self.cues_of(synced), moved(500))
         # a second session: SYNCED is overwritten, SYNC and the original stay
@@ -145,7 +145,7 @@ class Save(SyncApp):
         subs_ = self.client.get("/api/browse", params={"path": str(self.media)}).json()["videos"][0]["subtitles"]
         got = {s["name"]: (s["role"], s["key"], s.get("embed_status"), s["synced_name"]) for s in subs_}
         self.assertEqual(got, {
-            "ep.SYNC.en.srt": ("sync", "eng|0|0", None, "ep.SYNCED.en.srt"),
+            "ep.SYNC.en.srt.bak": ("sync", "eng|0|0", None, "ep.SYNCED.en.srt"),
             "ep.SYNCED.en.srt": ("synced", "eng|0|0", "waiting", "ep.SYNCED.en.srt"),
             "ep.en.srt": ("original", "eng|0|0", None, "ep.SYNCED.en.srt")})
         session = self.client.get("/api/session").json()

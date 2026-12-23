@@ -146,6 +146,8 @@ def _handler(session):
                             "synced_name": Path(SYNCED).name, "playing": self.server.playing,
                             "embed": {"skipped": "off"}})
             elif p == "/api/embed/now":
+                if self.server.after_embed:
+                    self.server.subs, self.server.saved = self.server.after_embed, False
                 if self.server.ass_refusals and not self.server.posts[-1][1].get("confirm"):
                     self.server.ass_refusals -= 1
                     b = json.dumps({"detail": {"code": "ass_confirm", "track": 2}}).encode()
@@ -218,7 +220,7 @@ class SyncHtml(unittest.TestCase):
 
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, item_answer=None,
                  subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0, client=None,
-                 stop="stopped", playing=True, budget=None):
+                 stop="stopped", playing=True, budget=None, after_embed=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         session = SESSION if client is None else {**SESSION, "client": client}
@@ -231,6 +233,7 @@ class SyncHtml(unittest.TestCase):
         srv.stale_refusals = stale_refusals
         srv.pending = list(pending or [[]])
         srv.idle = idle
+        srv.after_embed = after_embed       # the list from the tap on Inbedden on
         srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
                                                 "position_ms": 2000, "verified": True}
@@ -1017,6 +1020,46 @@ class SyncHtml(unittest.TestCase):
         x = r["extra"]
         self.assertEqual([m for m in x["said"] if "is vervangen" in m], [])
         self.assertEqual((x["kept"], x["ops"]), ([[SYNCED, 1]], 1))
+
+    # ---- SYNC and SYNCED hidden from Jellyfin
+
+    HIDDEN = SYNCED + ".bak"
+    HIDDEN_SUBS = [entry(SRT, "original"), entry(SYNC + ".bak", "sync"),
+                   entry(SYNCED + ".bak", "synced", embed_status="in_mkv")]
+
+    def test_a_hidden_synced_is_listed_opened_and_saved_again(self):
+        r = self.run_page("setTimeout(()=>{window.__a={path:S.subPath,opt:document.querySelector('#subSel')"
+                          ".selectedOptions[0].textContent,grey:document.querySelector('#bEmbed').disabled,"
+                          "hint:document.querySelector('#btnLine').textContent};%s},2500);"
+                          "setTimeout(()=>document.querySelector('#bSave').click(),3500);" % self.NUDGE,
+                          wait=7000, subs=self.HIDDEN_SUBS, extra="({a:__a,after:S.subPath})")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"]["a"], {"path": self.HIDDEN, "opt": "Engels · SYNCED — in de MKV", "grey": True,
+                                           "hint": "Inbedden: zit al in de aflevering"})
+        self.assertEqual(self.bodies("/api/sync/save")[0]["source"], {"srt_path": self.HIDDEN})
+        self.assertEqual(r["extra"]["after"], SYNCED)          # the new, visible one
+
+    def test_the_open_file_follows_when_it_gets_hidden(self):
+        r = self.run_page(
+            "setTimeout(()=>document.querySelector('#bEmbed').click(),2500);setTimeout(()=>refreshList(),3500);"
+            "setTimeout(()=>{window.__a={path:S.subPath,sel:document.querySelector('#subSel').value,"
+            "grey:document.querySelector('#bEmbed').disabled};%s},5000);" % self.NUDGE,
+            wait=6500, subs=[entry(SYNCED, "synced", embed_status=None)], after_embed=self.HIDDEN_SUBS,
+            extra="__a")
+        self.assertEqual(r["errs"], [])
+        self.assertEqual(r["extra"], {"path": self.HIDDEN, "sel": self.HIDDEN, "grey": True})
+
+    def test_tv_sync_on_a_hidden_synced_says_where_it_is(self):
+        r = self.run_page("setTimeout(()=>{%s},2500);" % self.SYNC_TAP, wait=5000, subs=self.HIDDEN_SUBS,
+                          extra=self.TOAST)
+        self.assertEqual(r["errs"], [])
+        self.assertIn("zit in de aflevering", json.dumps(r["extra"]))
+        self.assertEqual([p for p, _ in self.posts if "refresh" in p], [])
+
+    def test_unsaved_work_stays_with_a_file_that_got_hidden(self):
+        r = self.run_page(extra="sameOpened({video:'v',opened:{kind:'srt',path:'/m/a.SYNCED.en.srt'}},"
+                                "{video:'v',opened:{kind:'srt',path:'/m/a.SYNCED.en.srt.bak'}})")
+        self.assertIs(r["extra"], True)
 
 
 if __name__ == "__main__":

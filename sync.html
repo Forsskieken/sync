@@ -993,6 +993,12 @@ function srtText(s, subs){
 }
 
 // Puts the loose .srt files in the list without loading one.
+// A SYNC or SYNCED can be hidden from Jellyfin (".bak" behind the name) or written anew while
+// this page has it open. To the user that is the same file.
+const plainPath = p => p.replace(/\.srt\.bak$/, '.srt');
+const isHidden = p => p !== plainPath(p);
+const listedPath = p => Object.keys(S.subsMeta).find(x => plainPath(x) === plainPath(p));
+
 function setSubOptions(subs){
   const sel = $('#subSel');
   [...sel.querySelectorAll('option:not([data-emb])')].forEach(o => o.remove());
@@ -1056,6 +1062,7 @@ async function refreshList(){
       const chosen = $('#subSel').value;
       setSubOptions(subs);
       if(S.subOrigin === 'file' && S.subPath){
+        S.subPath = listedPath(S.subPath) || S.subPath;
         S.subMeta = S.subsMeta[S.subPath] || S.subMeta;
         $('#subSel').value = S.subPath;
       } else $('#subSel').value = chosen;
@@ -1682,7 +1689,7 @@ function openedEntry(){
 }
 function sameOpened(a, b){
   if(a.video !== b.video || a.opened.kind !== b.opened.kind) return false;
-  if(a.opened.kind === 'srt') return a.opened.path === b.opened.path;
+  if(a.opened.kind === 'srt') return plainPath(a.opened.path) === plainPath(b.opened.path);
   return a.opened.key ? a.opened.key === b.opened.key && a.opened.own === b.opened.own : a.opened.id === b.opened.id;
 }
 function writeUnsaved(list){
@@ -1775,9 +1782,10 @@ async function goBack(){
     openEntry(e);
   }
   if(u.opened.kind === 'srt'){
-    if(!S.subsMeta[u.opened.path]){ S.restore = null; toast('Die ondertitel staat er niet meer', 'err'); return; }
-    $('#subSel').value = u.opened.path;
-    await loadSub(u.opened.path);
+    const path = listedPath(u.opened.path);
+    if(!path){ S.restore = null; toast('Die ondertitel staat er niet meer', 'err'); return; }
+    $('#subSel').value = path;
+    await loadSub(path);
     return;
   }
   await loadEmbeddedTracks(u.video);
@@ -2768,6 +2776,12 @@ const disarmReload = () => { if(S.reloadArm){ clearTimeout(S.reloadArm); S.reloa
 $('#bReload').onclick = async ()=>{
   if(!S.session){ toast('Geen sessie','err'); return; }
   if(S.dirty){ toast('Sla eerst op','err'); return; }
+  // Jellyfin does not list a hidden file, so there is nothing it could reload.
+  if(S.subOrigin === 'file' && S.subPath && isHidden(S.subPath)){
+    toast(S.subMeta && S.subMeta.role === 'synced' ? 'Deze SYNCED zit in de aflevering: kies op de speler dat spoor'
+      : 'Deze kopie toont Jellyfin niet: kies op de speler een ander spoor', 'err', 8000);
+    return;
+  }
   // Measured: starting again remotely closed the app on an Android TV three times out of three.
   if(/android ?tv/i.test(S.session.client || '') && !S.reloadArm){
     S.reloadArm = setTimeout(disarmReload, 10000);

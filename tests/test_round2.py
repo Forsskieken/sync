@@ -85,8 +85,8 @@ class OwnName(Base):
         r = self.begin({"track_id": 1})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertTrue(r.json()["unsure"])
-        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt"), CUES)
-        self.assertTrue(self.listed()["ep.SYNC.en.srt"]["unsure"])
+        self.assert_near(self.cues_of(self.media / "ep.SYNC.en.srt.bak"), CUES)
+        self.assertTrue(self.listed()["ep.SYNC.en.srt.bak"]["unsure"])
         track = self.client.get("/api/mkv/tracks", params={"path": str(self.video)}).json()["tracks"][-1]
         self.assertTrue(track["unsure"])
 
@@ -102,7 +102,7 @@ class UnsureSync(Base):
         self.sync = self.media / "ep.SYNC.en.srt"
 
     def said(self):
-        return self.listed()[self.sync.name]["unsure"]
+        return self.listed().get(self.sync.name, self.listed().get(self.sync.name + ".bak"))["unsure"]
 
     def test_sync_from_the_unsure_copy_stays_marked(self):
         tid = next(t["id"] for t in mkv.identify(self.video)["tracks"] if t["type"] == "subtitles")
@@ -139,7 +139,7 @@ class Releases(Base):
         mkv.ingest(self.video, other, appmod.CACHE_DIR)              # the convert button
         self.replace(moved(700))
         items = self.listed()
-        self.assertEqual((items["ep.SYNCED.en.srt"]["stale"], items["ep.SYNC.en.srt"]["stale"]), (False, False))
+        self.assertEqual((items["ep.SYNCED.en.srt"]["stale"], items["ep.SYNC.en.srt.bak"]["stale"]), (False, False))
 
     def test_a_picture_from_another_program_stays_the_same_release(self):
         """The first mux puts the picture first and rewrites the key frames of HEVC."""
@@ -167,7 +167,7 @@ class Releases(Base):
         self.saved()
         self.new_release()
         items = self.listed()
-        self.assertEqual((items["ep.SYNCED.en.srt"]["stale"], items["ep.SYNC.en.srt"]["stale"]), (True, True))
+        self.assertEqual((items["ep.SYNCED.en.srt"]["stale"], items["ep.SYNC.en.srt.bak"]["stale"]), (True, True))
         source = {"srt_path": str(self.media / "ep.SYNCED.en.srt")}
         r = self.save(source, moved(800))
         self.assertEqual((r.status_code, r.json()["detail"]), (409, {"code": "stale_confirm"}))

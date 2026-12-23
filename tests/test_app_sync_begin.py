@@ -15,11 +15,11 @@ class Begin(SyncApp):
         with self.assertLogs("sync", "INFO") as logs:
             r = self.begin({"track_id": 1})
         self.assertEqual(r.status_code, 200, r.text)
-        sync = self.media / "ep.SYNC.en.srt"
+        sync = self.media / "ep.SYNC.en.srt.bak"
         self.assertEqual((r.json()["sync"], r.json()["created"], r.json()["key"], r.json()["synced_name"]),
                          (str(sync), True, "eng|0|0", "ep.SYNCED.en.srt"))
         self.assert_near(self.cues_of(sync), CUES)
-        self.assertIn("begin: ep.SYNC.en.srt created from embedded track 1 (6 cues)", logs.output[0])
+        self.assertIn("begin: ep.SYNC.en.srt.bak created from embedded track 1 (6 cues)", logs.output[0])
         before = (sync.read_bytes(), sync.stat().st_mtime_ns)
         r = self.begin({"track_id": 1})
         self.assertEqual(r.json()["created"], False)
@@ -48,7 +48,7 @@ class Begin(SyncApp):
         loose = write_srt_file(self.media / "ep.en.srt", cues, "cp1252")
         r = self.begin({"srt_path": str(loose)})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual((self.media / "ep.SYNC.en.srt").read_bytes().decode("utf-8").splitlines()[2], cues[0]["text"])
+        self.assertEqual((self.media / "ep.SYNC.en.srt.bak").read_bytes().decode("utf-8").splitlines()[2], cues[0]["text"])
 
     def test_the_backup_of_an_earlier_save_is_the_original(self):
         self.video.write_bytes(b"x")
@@ -60,7 +60,7 @@ class Begin(SyncApp):
         self.video.write_bytes(b"x")
         inside = write_srt_file(self.media / "Subs" / "ep" / "2_English.srt")
         r = self.begin({"srt_path": str(inside)})
-        self.assertEqual(r.json()["sync"], str(self.media / "ep.SYNC.en.srt"), r.text)
+        self.assertEqual(r.json()["sync"], str(self.media / "ep.SYNC.en.srt.bak"), r.text)
 
     def test_a_synced_file_that_is_open_copies_the_original_not_itself(self):
         self.video.write_bytes(b"x")
@@ -74,7 +74,7 @@ class Begin(SyncApp):
         r = self.begin({"track_id": 1})
         self.assertEqual((r.status_code, r.json()["detail"]), (422, {"code": "language_unknown"}))
         r = self.begin({"track_id": 1}, language="eng")
-        self.assertEqual(r.json()["sync"], str(self.media / "ep.SYNC.en.srt"), r.text)
+        self.assertEqual(r.json()["sync"], str(self.media / "ep.SYNC.en.srt.bak"), r.text)
 
     def test_a_loose_srt_without_language_needs_one(self):
         self.video.write_bytes(b"x")

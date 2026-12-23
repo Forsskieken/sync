@@ -217,8 +217,23 @@ forced / hearing-impaired flag):
 
 | File | What it is |
 |---|---|
-| `X.SYNC.en.srt` | A copy of the original, made when work starts: when an embedded track is extracted, or at the first change to a loose `.srt`. Never written again |
+| `X.SYNC.en.srt.bak` | A copy of the original, made when work starts: when an embedded track is extracted, or at the first change to a loose `.srt`. Never written again |
 | `X.SYNCED.en.srt` | What **Save** writes. There is one per language; a later save overwrites it |
+
+Jellyfin lists external subtitles by their extension, so a file with `.bak`
+behind its name stays out of the player's list while the tool treats it as the
+same file:
+
+- `SYNC` is written under that name from the start. One from before, without
+  `.bak`, stays the `SYNC` as it is and is renamed at the next checked embedding.
+- `SYNCED` is visible after **Save**, so that you can watch it before embedding.
+  Once **Inbedden** has put it in the video and Jellyfin served the new track
+  with the saved times, it is renamed to `X.SYNCED.en.srt.bak`, and Jellyfin is
+  told to look again. The page still lists it, as *SYNCED — in de MKV*; saving
+  from it writes a new visible `SYNCED`. With both there, the visible one counts.
+- When the embedding fails, is cancelled or could not be checked, or the file
+  changed meanwhile, nothing is renamed. A rename that fails is only logged: the
+  embedding stands. Nor is it retried when the service restarts right between the embedding and the rename: the files then stay visible.
 
 The tool notes (in its state directory) which video each `SYNC` and `SYNCED`
 belongs to; its own muxes do not change that. After a new release under the same
@@ -228,7 +243,7 @@ before this was noted it makes no claim: an embedded one then reads *niet zeker
 of het in de MKV zit*.
 
 Only these exact names count: a downloaded `X.en.sync.srt` is an ordinary subtitle.
-An existing `SYNC` is never overwritten, so after a new release under the same file
+The text of an existing `SYNC` is never changed, so after a new release under the same file
 name it still holds the text of the old one (delete it to get a new copy).
 
 `SYNC` is only made from an original, never from text that was already changed. When
@@ -304,6 +319,9 @@ Embedding rules:
   swapped. Somebody who starts watching again meanwhile is left alone: the item
   goes back to waiting until the file has been free for `PENDING_GRACE_S`
   (items from before the button existed wait that way too).
+- After an embedding that was checked, the loose `SYNC` and `SYNCED` are hidden
+  from Jellyfin (see *SYNC and SYNCED*). **TV Sync** on a hidden file only says
+  to pick the embedded track on the player.
 - *Niet inbedden* cancels an item that is still waiting. A failure and an item
   that waits longer than `PENDING_STUCK_H` hours give one message each on
   `HA_WEBHOOK_URL`; success gives none.
