@@ -23,10 +23,11 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, StrictBool
 
 import align_job
 import align_rules
+import autosub
 import inuse
 import lang
 import mkv
@@ -51,7 +52,7 @@ _want = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 # daarom op WARNING staan - waarschuwingen en fouten uit bibliotheken wil je wél
 # zien, alleen hun gebabbel niet.
 _OWN = ("sync", "subs", "paths", "lang", "mkv", "convert", "notify", "align",
-        "syncfiles", "inuse", "pending")
+        "syncfiles", "inuse", "pending", "autosub")
 logging.basicConfig(level=logging.WARNING,
                     format="%(levelname)s %(name)s %(message)s")
 for _name in _OWN:
@@ -171,6 +172,7 @@ async def _lifespan(_app):
     # Here and not at import: tests import this module without wanting a worker thread or a
     # guard that asks a Jellyfin that is not there.
     mkv.set_in_use_check(inuse.playing)
+    autosub.report_interrupted()
     pending.start_worker(CACHE_DIR, ALLOWED_ROOTS, player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY),
                          player.Config(reload_by_client=PLAYER_RELOAD, map_path=_resolved_map))
     yield
@@ -376,8 +378,11 @@ def _with_sync_info(video: Path, items: List[dict]) -> List[dict]:
             continue
         key = _key_from_str(item["key"])
         item["synced_name"] = _synced_name(video, key)
-        if item["role"] in (syncfiles.SYNC, syncfiles.SYNCED):
+        if item["role"] in (syncfiles.SYNC, syncfiles.SYNCED, syncfiles.AUTO):
             item["stale"] = syncfiles.release_state(video, item["name"]) == "stale"
+        if item["role"] == syncfiles.SYNCED:
+            # the page opens this one by itself when there is no single subtitle to open
+            item["from_auto"] = syncfiles.is_from_auto(video, item["name"])
         if item["role"] == syncfiles.SYNC:
             item["unsure"] = _sync_unsure(video, item["name"], key)
         if item["role"] == syncfiles.SYNCED:
@@ -637,7 +642,7 @@ def _original_cues(opened: Opened) -> Tuple[List[dict], str]:
     own = opened.kind == "track" and syncfiles.is_own_track(
         next(t for t in opened.tracks if t["id"] == opened.track_id))
     track_id = opened.track_id
-    if opened.kind == "srt" and syncfiles.role_of(video.stem, opened.name) == syncfiles.ORIGINAL:
+    if opened.kind == "srt" and syncfiles.role_of(video.stem, opened.name) in (syncfiles.ORIGINAL, syncfiles.AUTO):
         backup = _checked_orig(opened.srt.with_name(opened.srt.name + ORIG_SUFFIX))
         path = backup or opened.srt
     elif opened.kind == "track" and not own:
@@ -775,6 +780,15 @@ def sync_save(body: SyncSaveBody):
     change = _timing_change(before if before.is_file() else Path(sync) if sync else None, cues)
     _write_work_file(video, synced, cues)
     syncfiles.note_release(video, synced.name)
+    # Saving from SYNCED, loose or embedded, keeps what is noted about it; from anything else
+    # it is decided anew.
+    if opened.kind == "srt":
+        role = syncfiles.role_of(video.stem, opened.name)
+    else:
+        own = syncfiles.is_own_track(next(t for t in opened.tracks if t["id"] == opened.track_id))
+        role = syncfiles.SYNCED if own else None
+    if role != syncfiles.SYNCED:
+        syncfiles.note_from_auto(video, synced.name, role == syncfiles.AUTO)
     log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
     return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED,
             "key": syncfiles.key_str(key), "synced_name": synced.name,
@@ -927,21 +941,27 @@ def _fps(val: str) -> Optional[float]:
 
 @app.get("/api/video/info")
 def video_info(path: str):
-    """Framerate van het videospoor - vult het doelveld van de omzetting in."""
+    """Framerate van het videospoor - vult het doelveld van de omzetting in - en de duur,
+    waaraan de pagina ziet dat een ondertitel veel te weinig regels heeft."""
     src = safe_path(path)
     if not src.is_file():
         raise HTTPException(404, f"Niet gevonden: {path}")
     r = subprocess.run([
         "ffprobe", "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=r_frame_rate,avg_frame_rate",
+        "-show_entries", "stream=r_frame_rate,avg_frame_rate:format=duration",
         "-of", "json", str(src)
     ], capture_output=True, text=True)
     if r.returncode != 0:
         raise HTTPException(500, f"ffprobe faalde op {src.name}")
-    streams = (json.loads(r.stdout or "{}").get("streams") or [{}])
+    found = json.loads(r.stdout or "{}")
+    streams = (found.get("streams") or [{}])
     s = streams[0] if streams else {}
     fps = _fps(s.get("avg_frame_rate", "")) or _fps(s.get("r_frame_rate", ""))
-    return {"fps": fps}
+    try:
+        duration_ms = round(float((found.get("format") or {}).get("duration") or 0) * 1000) or None
+    except ValueError:      # ffprobe writes "N/A" when the container does not say
+        duration_ms = None
+    return {"fps": fps, "duration_ms": duration_ms}
 
 
 # key -> {state, percent, codec, copy, error, duration_ms}
@@ -1305,7 +1325,7 @@ def _align_source(video: Path, sub_path: Optional[str], track_id: Optional[int]
         raise HTTPException(400, "Geef precies een ondertitel op: sub_path (losse srt) of track_id (spoor in de MKV)")
     if sub_path is not None:
         srt = _srt_path(str(syncfiles.current(Path(sub_path))), hidden_ok=True)
-        if syncfiles.role_of(video.stem, srt.name) != syncfiles.ORIGINAL:
+        if syncfiles.role_of(video.stem, srt.name) not in (syncfiles.ORIGINAL, syncfiles.AUTO):
             found = _align_work_file(video, srt)
             if found:
                 return found
@@ -1449,3 +1469,110 @@ def align_job_state(id: str, rows: bool = False):
         # The cues the rows belong to: the page shows and takes over these, not its own.
         out["cues"] = job["align_cues"]
     return out
+
+# ---------------------------------------------------------------- ondertitel uit geluid
+
+# The worker ends a CPU job after 3 hours, and a CPU run takes about 1.2 times the duration.
+_AUTO_CPU_MAX_MS = (2 * 60 + 15) * 60 * 1000
+# The status of the last run per video, for the page; kept in memory, so gone after a restart.
+_AUTO_KEEP = 50
+_auto_runs: Dict[str, dict] = {}
+_auto_stops: Dict[str, threading.Event] = {}
+_auto_lock = threading.Lock()
+
+
+class AutosubStartBody(BaseModel):
+    path: str
+    place: Literal["gpu", "cpu"]
+    redo: StrictBool = False
+
+
+class AutosubStopBody(BaseModel):
+    path: str
+
+
+def _first_audio(video: Path) -> Tuple[Optional[str], float]:
+    """(language tag of the first audio track, duration in s), from the file, never the request."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries",
+                        "stream=index:stream_tags=language:format=duration", "-of", "json", str(video)],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise HTTPException(500, f"ffprobe faalde op {video.name}")
+    found = json.loads(r.stdout or "{}")
+    streams = found.get("streams") or []
+    if not streams:
+        raise HTTPException(400, f"Geen audiospoor in {video.name}")
+    try:
+        duration_s = float((found.get("format") or {}).get("duration") or 0)
+    except ValueError:      # "N/A"
+        duration_s = 0.0
+    if not duration_s > 0:
+        raise HTTPException(400, f"De duur van {video.name} is niet te lezen")
+    return (streams[0].get("tags") or {}).get("language"), duration_s
+
+
+@app.post("/api/autosub/start")
+def autosub_start(body: AutosubStartBody):
+    video = _video_path(body.path)
+    tag, duration_s = _first_audio(video)
+    if tag and tag.lower() != "und" and lang.normalize(tag) != "eng":
+        raise HTTPException(400, "Het eerste geluidsspoor is niet Engels")
+    try:
+        target = syncfiles.auto_path(video, autosub.KEY)
+        syncfiles.checked_target(video, target, ALLOWED_ROOTS)
+    except (syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
+        raise HTTPException(400, str(e))
+    if target.exists() and not body.redo:
+        raise HTTPException(409, "Er is al een automatische ondertitel")
+    cpu = body.place == "cpu"
+    if cpu and duration_s * 1000 > _AUTO_CPU_MAX_MS:
+        raise HTTPException(400, "Op CPU kan dit alleen tot 2 uur en 15 minuten")
+    if cpu:
+        place, problem = _local_place(), None
+    else:
+        place, problem = _remote_place()
+    status = {"id": "", "state": "running", "place": align_job.LOCAL if cpu else align_job.REMOTE,
+              "place_label": align_job.local_label() if cpu else align_job.remote_label(), "phase": "starten",
+              "percent": 0, "reason": None, "file": None, "path": None, "cues": None, "jellyfin": None}
+    stop = threading.Event()
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    cfg = player.Config(map_path=_resolved_map)
+
+    def work(job: dict) -> None:
+        status["id"] = job["id"][:32]
+        autosub.run(status, video=video, place=place, place_name=status["place"], problem=problem,
+                    flac=CACHE_DIR / f"{cache_key(video)}.align.flac", duration_s=duration_s, redo=body.redo,
+                    roots=ALLOWED_ROOTS, stop=stop,
+                    refresh=lambda v, saved, cues: autosub.refresh_jellyfin(jf, cfg, v, saved, cues))
+
+    with _auto_lock:
+        try:
+            mkv.submit_task("autosub", video, CACHE_DIR, work)
+        except mkv.MkvBusy:
+            raise HTTPException(409, "Er loopt al een taak")
+        _auto_runs.pop(str(video), None)
+        while len(_auto_runs) >= _AUTO_KEEP:
+            oldest = next(iter(_auto_runs))
+            _auto_runs.pop(oldest)
+            _auto_stops.pop(oldest, None)
+        _auto_runs[str(video)], _auto_stops[str(video)] = status, stop
+    return {"job": dict(status)}
+
+
+@app.get("/api/autosub/job")
+def autosub_job(path: str):
+    video = safe_path(path)
+    with _auto_lock:
+        status = _auto_runs.get(str(video))
+    return dict(status) if status else {"state": None}
+
+
+@app.post("/api/autosub/stop")
+def autosub_stop(body: AutosubStopBody):
+    video = safe_path(body.path)
+    with _auto_lock:
+        status, stop = _auto_runs.get(str(video)), _auto_stops.get(str(video))
+    if not status or status["state"] != "running":
+        raise HTTPException(409, "Er loopt niets voor deze video")
+    stop.set()
+    return {"ok": True}

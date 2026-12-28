@@ -61,6 +61,18 @@ class Bulk(unittest.TestCase):
         for name in ("Film.SYNC.en.srt", "Film.SYNCED.en.srt"):
             self.assertIn("werkbestand van sync", lines[name])
 
+    def test_a_subtitle_made_from_the_audio_is_left_alone_and_leaves_the_original_as_it_was(self):
+        self.srt("Film.en.srt")
+        self.srt("Film.AUTO.en.srt")
+        before = (self.d / "Film.en.srt").read_bytes()
+        out = self.run_cli("scan", str(self.d))
+        self.assertIn("werkbestand van sync", next(l for l in out.splitlines() if " Film.AUTO.en.srt " in l))
+        out = self.run_cli("run", "--apply", "--min-free-gb", "0", str(self.d))
+        self.assertIn("1 ingebouwd, 1 overgeslagen", out)
+        self.assertEqual(self.subtitle_count(), 1)
+        self.assertEqual(((self.d / "Film.en.srt").read_bytes(), (self.d / "Film.AUTO.en.srt").is_file()),
+                         (before, True))
+
     def test_apply_embeds_the_original_only(self):
         for name in ("Film.nl.srt", "Film.SYNCED.en.srt"):
             self.srt(name)

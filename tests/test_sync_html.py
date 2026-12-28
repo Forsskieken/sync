@@ -76,6 +76,15 @@ TRACKS = {
 EMB_CUES = [{"start": 500, "end": 1500, "text": "Ingebed"}]
 
 
+AUTO = "/media/demo/Serie S01E01.AUTO.en.srt"
+
+
+def auto_job(state, **extra):
+    """the answer of /api/autosub/job"""
+    return {"state": state, "place": "remote-gpu", "place_label": "GPU", "phase": "aflevering wordt uitgeschreven",
+            "percent": 40, "reason": None, "path": None, "cues": None, "jellyfin": None, **extra}
+
+
 def _handler(session):
     class H(http.server.BaseHTTPRequestHandler):
         def _send(self, body, ctype="application/json"):
@@ -111,7 +120,13 @@ def _handler(session):
             elif p == "/api/mkv/tracks":
                 self._send(self.server.tracks)
             elif p == "/api/video/info":
-                self._send({"fps": 23.976})
+                self._send({"fps": 23.976, "duration_ms": self.server.duration_ms})
+            elif p == "/api/autosub/job":
+                answers = getattr(self.server, "auto", [{"state": None}])
+                answer = answers.pop(0) if len(answers) > 1 else answers[0]
+                if answer["state"] == "done" and self.server.after_auto:
+                    self.server.subs = self.server.after_auto
+                self._send(answer)
             elif p == "/api/align/job":
                 self._send(self.server.align_job)
             elif p == "/api/align/where":
@@ -129,6 +144,11 @@ def _handler(session):
             if p == "/api/mkv/extract":
                 self._send({"job": {"id": "j1", "state": "done", "percent": 100,
                                     "cues": EMB_CUES}})
+            elif p == "/api/autosub/start":
+                self._send({"job": auto_job("running")})
+            elif p == "/api/autosub/stop":
+                self.server.auto = [auto_job("stopped")]
+                self._send({"ok": True})
             elif p == "/api/align/start":
                 self._send({"job": "a1", "source": "srt"})
             elif p == "/api/sync/begin":
@@ -220,7 +240,8 @@ class SyncHtml(unittest.TestCase):
 
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, item_answer=None,
                  subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0, client=None,
-                 stop="stopped", playing=True, budget=None, after_embed=None):
+                 stop="stopped", playing=True, budget=None, after_embed=None, duration_ms=None, auto=None,
+                 after_auto=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         session = SESSION if client is None else {**SESSION, "client": client}
@@ -233,6 +254,8 @@ class SyncHtml(unittest.TestCase):
         srv.stale_refusals = stale_refusals
         srv.pending = list(pending or [[]])
         srv.idle = idle
+        srv.duration_ms = duration_ms
+        srv.auto, srv.after_auto = list(auto or [{"state": None}]), after_auto
         srv.after_embed = after_embed       # the list from the tap on Inbedden on
         srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
@@ -260,6 +283,123 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["rows"], len(CUES))
         # HTML-tags horen uit de getoonde tekst.
         self.assertEqual(r["first"], "Eerste")
+
+    def test_te_weinig_regels_voor_de_duur_geeft_een_waarschuwing(self):
+        line = "document.querySelector('#fewLine').textContent"
+        r = self.run_page(extra=line, duration_ms=1_754_218)
+        self.assertEqual(r["errs"], [])
+        self.assertIn(f"Maar {len(CUES)} regels voor 29 minuten", r["extra"])
+        # a short clip, and a duration that is not known, say nothing about the subtitle
+        self.assertEqual(self.run_page(extra=line, duration_ms=300_000)["extra"], "")
+        self.assertEqual(self.run_page(extra=line)["extra"], "")
+
+    # ---- a subtitle made from the audio
+    AUTO_BOX = ("(()=>{const q=s=>document.querySelector(s),shown=s=>!!q(s)&&q(s).offsetParent!==null;"
+              "return {box:shown('#bAuto'),main:q('#autoMain').textContent,sub:q('#autoSub').textContent,"
+              "msg:shown('#autoMsg')?q('#autoMsg').textContent:'',cpu:shown('#bAutoCpu')?q('#bAutoCpu').textContent:'',"
+              "bar:shown('#autoProg')?q('#autoTxt').textContent+' '+q('#autoPct').textContent:'',"
+              "few:q('#fewLine').textContent,open:S.subPath,save:!q('#bSave').disabled,dirty:S.dirty,"
+              "embed:embedBlock()}})()")
+    LONG = 1_754_218
+    NL = {"key": "nld|0|0", "language": "dut", "display": "Nederlands"}
+    FR = {"key": "fra|0|0", "language": "fre", "display": "Frans"}
+
+    def button(self, clicks=(), **kw):
+        script = "".join(f"setTimeout(()=>document.querySelector('{sel}').click(),{at});" for at, sel in clicks)
+        r = self.run_page(script, extra=self.AUTO_BOX, **kw)
+        self.assertEqual(r["errs"], [])
+        return r["extra"]
+
+    def started(self):
+        return [body for p, body in self.posts if p == "/api/autosub/start"]
+
+    def test_auto_knop_bij_te_weinig_regels(self):
+        b = self.button(duration_ms=self.LONG)
+        self.assertEqual((b["box"], b["main"], b["sub"]), (True, "Maak ondertitel", "uit het geluid, ongeveer 2 minuten"))
+        self.assertIn("alleen de vreemde taal", b["few"])
+        self.assertNotIn("Zoek een volledige", b["few"])
+        self.assertFalse(self.button(duration_ms=300_000)["box"])
+
+    def test_auto_knop_zonder_engelse_ondertitel(self):
+        others = [entry("/media/demo/a.nl.srt", "original", **self.NL), entry("/media/demo/a.fr.srt", "original", **self.FR)]
+        self.assertTrue(self.button(subs=others)["box"])
+        with_english = [entry(SRT, "original"), entry("/media/demo/a.nl.srt", "original", **self.NL)]
+        self.assertFalse(self.button(subs=with_english)["box"])
+        inside = {**TRACKS, "tracks": [track(2), track(3, language="dut", key="nld|0|0")]}
+        self.assertFalse(self.button(subs=others, tracks=inside)["box"])
+
+    def test_auto_knop_start_toont_voortgang_en_opent_het_resultaat(self):
+        listed = [entry(SRT, "original"), entry(AUTO, "auto")]
+        done = auto_job("done", path=AUTO, cues=420)
+        b = self.button([(2000, "#bAuto")], duration_ms=self.LONG, wait=2700,
+                        auto=[auto_job(None), auto_job("running")])
+        self.assertEqual((b["main"], b["bar"]), ("Stop", "GPU · aflevering wordt uitgeschreven 40%"))
+        self.assertEqual(self.started(), [{"path": VIDEO, "place": "gpu", "redo": False}])
+        b = self.button([(2000, "#bAuto")], duration_ms=self.LONG, wait=8000, auto=[auto_job(None), done],
+                        after_auto=listed)
+        self.assertEqual((b["open"], b["main"]), (AUTO, "Opnieuw maken"))
+
+    def test_auto_knop_vervangt_geen_niet_opgeslagen_werk(self):
+        listed = [entry(SRT, "original"), entry(AUTO, "auto")]
+        b = self.button([(2000, "#bAuto"), (2300, 'button[data-d="1000"]')], duration_ms=self.LONG, wait=8000,
+                        auto=[auto_job(None), auto_job("done", path=AUTO, cues=420)], after_auto=listed)
+        self.assertEqual((b["open"], b["dirty"]), (SRT, True))
+
+    def test_auto_stop(self):
+        b = self.button([(2000, "#bAuto"), (4000, "#bAuto")], duration_ms=self.LONG, wait=7000,
+                        auto=[auto_job(None), auto_job("running")])
+        self.assertEqual((b["msg"], b["main"], b["bar"]), ("gestopt", "Maak ondertitel", ""))
+        self.assertIn(("/api/autosub/stop", {"path": VIDEO}), self.posts)
+
+    def test_auto_bezig_na_herladen(self):
+        b = self.button(duration_ms=self.LONG, auto=[auto_job("running")])
+        self.assertEqual((b["main"], b["bar"][-3:]), ("Stop", "40%"))
+
+    def test_auto_mislukt_biedt_opnieuw_en_cpu_met_tweede_tik(self):
+        failed = [auto_job("failed", reason="GPU bezet: transcriber")]
+        b = self.button(duration_ms=self.LONG, auto=list(failed))
+        self.assertEqual((b["msg"], b["main"], b["cpu"]), ("GPU bezet: transcriber", "Opnieuw proberen", "Op CPU"))
+        b = self.button([(2000, "#bAutoCpu")], duration_ms=self.LONG, auto=list(failed))
+        self.assertEqual((b["msg"], b["cpu"]),
+                         ("Duurt ongeveer 35 minuten en is minder goed. Tik nog eens", "Tik nog eens"))
+        self.assertEqual(self.started(), [])
+        self.button([(2000, "#bAutoCpu"), (2500, "#bAutoCpu")], duration_ms=self.LONG, auto=list(failed))
+        self.assertEqual(self.started(), [{"path": VIDEO, "place": "cpu", "redo": False}])
+        self.button([(2000, "#bAuto")], duration_ms=self.LONG, auto=list(failed))
+        self.assertEqual(self.started(), [{"path": VIDEO, "place": "gpu", "redo": False}])
+
+    def test_auto_bestaat_en_iets_anders_is_open(self):
+        listed = [entry(SRT, "original"), entry(AUTO, "auto")]
+        b = self.button(subs=listed)
+        self.assertEqual((b["open"], b["main"]), (SRT, "Open automatische ondertitel"))
+        b = self.button([(2000, "#bAuto")], subs=listed)
+        self.assertEqual((b["open"], b["main"]), (AUTO, "Opnieuw maken"))
+        self.assertEqual(self.started(), [])
+
+    def test_auto_open_opnieuw_maken_bewaren_en_inbedden(self):
+        only = [entry(AUTO, "auto")]
+        b = self.button(subs=only)
+        self.assertEqual((b["open"], b["main"], b["save"], b["dirty"], b["embed"]),
+                         (AUTO, "Opnieuw maken", True, False, "eerst opslaan"))
+        b = self.button([(2000, "#bAuto")], subs=only)
+        self.assertEqual((b["main"], self.started()), ("Tik nog eens", []))
+        self.button([(2000, "#bAuto"), (2500, "#bAuto")], subs=only)
+        self.assertEqual(self.started(), [{"path": VIDEO, "place": "gpu", "redo": True}])
+        self.button([(2500, "#bSave")], subs=only, wait=5000)
+        self.assertIn("/api/sync/save", [p for p, _ in self.posts])
+
+    def test_auto_welke_vanzelf_opengaat(self):
+        nl = entry("/media/demo/a.nl.srt", "original", **self.NL)
+        made = entry(SYNCED, "synced", from_auto=True)
+        for subs, want in (([nl, entry(AUTO, "auto")], AUTO),
+                           ([nl, entry(AUTO, "auto"), made], SYNCED),
+                           ([entry(SRT, "original"), entry(AUTO, "auto")], SRT),
+                           ([entry(AUTO, "auto"), entry(SYNCED, "synced")], SYNCED)):
+            with self.subTest(want=want, n=len(subs)):
+                self.assertEqual(self.button(subs=subs)["open"], want)
+        names = "[...document.querySelectorAll('#subSel option')].map(o=>o.textContent)"
+        r = self.run_page(extra=names, subs=[entry(AUTO, "auto")])
+        self.assertIn("Engels · AUTO, uit het geluid gemaakt", r["extra"])
 
     def test_verschuiving_staat_rechts_naast_de_tijdcode(self):
         box = ("(()=>{const q=s=>document.querySelector(s).getBoundingClientRect(),t=q('#tc'),o=q('#offVal');"

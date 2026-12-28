@@ -195,6 +195,11 @@ audio{width:100%;margin-top:8px}
 .langTiles .grid{margin-bottom:8px}
 
 /* ---- what Save will do, the queue and unsaved work ---- */
+.few{font:500 12px/1.4 var(--sans);color:var(--yellow);margin-top:8px}
+/* the subtitle from the audio: full width, a second line under the label like the scope buttons */
+#autoBox button{width:100%;margin-top:8px;padding:6px 8px;line-height:1.3}
+#autoBox small{display:block;font-weight:400;font-size:11px;opacity:.7}
+#autoBox small:empty{display:none}
 .saveLine{font:400 11px/1.4 var(--sans);color:var(--dim);text-align:center;margin-bottom:10px;
   overflow-wrap:anywhere}
 .qrow{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--line);
@@ -360,6 +365,17 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
     <div class="lbl"><span id="subProgTxt">uithalen</span><b id="subProgPct">0%</b></div>
     <div class="bar"><div class="fill" id="subProgFill"></div></div>
   </div>
+  <div class="few hide" id="fewLine"></div>
+  <!-- A subtitle made from the audio. Only there when it makes sense (autoView). -->
+  <div class="hide" id="autoBox">
+    <div class="prog hide" id="autoProg" style="margin-top:8px;padding:0;border-bottom:0">
+      <div class="lbl"><span id="autoTxt"></span><b id="autoPct"></b></div>
+      <div class="bar"><div class="fill" id="autoFill"></div></div>
+    </div>
+    <div class="few hide" id="autoMsg"></div>
+    <button class="act" id="bAuto"><span id="autoMain"></span><small id="autoSub"></small></button>
+    <button class="act hide" id="bAutoCpu">Op CPU</button>
+  </div>
 </section>
 
 <!-- The five main buttons. Taking back a single step is left to Ctrl+Z on a keyboard; on the
@@ -485,7 +501,7 @@ const S = {
   // dat kostte elk geopend bestand een ffmpeg-run voor niets.
   audioState:'idle',
   extractCancel:null,            // uithaaltaak van een ingebed spoor
-  videoFps:null,
+  videoFps:null, videoDur:null,
   // --- MKV: ingebed spoor (blueprint §3b/§5) ---
   embTracks:[],        // bewerkbare ondertitelsporen van de HUIDIGE video, uit /api/mkv/tracks
   // ALLE ondertitelsporen (bewerkbaar én beeldspoor), in mkvmerge-volgorde -
@@ -545,6 +561,8 @@ const S = {
   convCancel:null,  // voortgang-poller van doConvert()
   convLangChoice:null,
   convStage:0, convTimer:null,
+  // --- subtitle from the audio: the server's status and the poller, per video ---
+  autoRuns:{}, autoPolls:{}, autoArm:null, autoArmT:null, autoStarting:false,
   align:null,       // lopende of klare uitlijning: {state, cues (van schijf, via de server), rows, job, cancel}
   alignStopT:null,
 };
@@ -742,10 +760,12 @@ function fpsFactor(){
 
 // Zet de doel-framerate op wat de video echt is.
 async function loadFps(path){
-  S.videoFps = null;
+  S.videoFps = null; S.videoDur = null;
   $('#fpsHint').textContent = '';
   try{
     const d = await api('/api/video/info?path=' + encodeURIComponent(path));
+    S.videoDur = d.duration_ms || null;
+    renderFew();
     if(!d.fps) return;
     S.videoFps = d.fps;
     // Rond naar de dichtstbijzijnde bekende waarde, anders past de select niet.
@@ -771,6 +791,18 @@ function livePos(){
 }
 
 // ---------------------------------------------------------------- render
+// Ordinary dialogue gives 10 to 25 cues a minute. Far below that it is most likely a "forced"
+// subtitle: only the lines spoken in another language. Sync moves lines, it cannot add the rest.
+const FEW_PER_MIN = 1, FEW_FROM_MS = 600000;
+const tooFew = () => S.cues.length > 0 && S.videoDur >= FEW_FROM_MS && S.cues.length / (S.videoDur / 60000) < FEW_PER_MIN;
+function renderFew(){
+  const n = S.cues.length, dur = S.videoDur, few = tooFew();
+  const line = $('#fewLine');
+  line.classList.toggle('hide', !few);
+  line.textContent = !few ? '' : `Maar ${n} ${n === 1 ? 'regel' : 'regels'} voor ${Math.round(dur / 60000)} minuten: `
+    + 'waarschijnlijk alleen de vreemde taal.' + (autoView() ? '' : ' Zoek een volledige ondertitel.');
+}
+
 function render(){
   const pos = livePos();
   const t = tc(pos);
@@ -791,6 +823,8 @@ function render(){
   updateSaveButton();
   updateUnsavedBar();
   updateAlignButton();
+  renderFew();
+  renderAuto();
   $('#cueCount').textContent = S.cues.length ? `\u00b7 ${S.cues.length}` : '';
   renderList(ci);
 }
@@ -865,6 +899,7 @@ function resetFileState(){
 
   S.base = []; S.cues = []; S.ops = []; S.dirty = false;
   alignReset();     // een uitlijning van het vorige bestand hoort hier niet meer bij
+  disarmAuto();     // a first tap for the previous video must not count for the next one
   S.subPath = null;
   S.subOrigin = null; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
   S.mkvPath = null; S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = []; S.mkvSize = 0;
@@ -969,7 +1004,7 @@ async function loadSub(value){
 // Losse .srt's (van find_srts, al aanwezig). De ingebedde sporen komen er
 // via addEmbeddedOptions() ASYNCHROON bij zodra /api/mkv/tracks terug is -
 // dat mag deze lijst niet laten wachten (blueprint §5).
-const ROLE_ORDER = {original:0, sync:1, synced:2};
+const ROLE_ORDER = {original:0, auto:1, sync:2, synced:3};
 const EMBED_TXT = {in_mkv:'in de MKV', waiting:'wacht op de MKV', running:'wordt in de MKV gezet',
   failed:'niet in de MKV', cancelled:'niet in de MKV', not_mkv:'geen MKV', unknown:'niet zeker of het in de MKV zit'};
 const STALE_TXT = 'hoort bij een vorige versie van de video';
@@ -980,6 +1015,7 @@ function srtText(s, subs){
   const head = `${s.display}${flags} · `;
   if(s.role === 'sync') return head + 'SYNC — ' + (s.stale ? STALE_TXT
     : s.unsure ? 'niet zeker dat dit het origineel is' : 'kopie van het origineel');
+  if(s.role === 'auto') return head + 'AUTO, uit het geluid gemaakt' + (s.stale ? ` · ${STALE_TXT}` : '');
   if(s.role === 'synced'){
     if(s.stale) return head + 'SYNCED — ' + STALE_TXT;
     let status = EMBED_TXT[s.embed_status] || 'niet in de MKV';
@@ -1025,12 +1061,16 @@ function setSubOptions(subs){
 function fillSubs(subs){
   $('#subSel').innerHTML = '';
   setSubOptions(subs);
-  // One language (key): open it at once, SYNCED if there is one, else the original. Never SYNC
-  // by itself: that is the copy for deliberately starting over.
+  // One language (key): open it at once, SYNCED if there is one, else the original, else the
+  // one made from the audio. Never SYNC by itself: that is the copy for deliberately starting over.
   const keys = new Set(subs.map(s => s.key || s.path));
   // never a file of an older release by itself
-  const pick = keys.size === 1 && (subs.find(s => s.role === 'synced' && !s.stale)
-    || subs.find(s => s.role !== 'sync' && !s.stale));
+  const fresh = role => subs.find(s => s.role === role && !s.stale);
+  const auto = fresh('auto');
+  // With several to choose from, the one from the audio (or what was made of it) still opens:
+  // the others are then the foreign lines or another language.
+  const pick = (keys.size === 1 && (fresh('synced') || fresh('original') || auto))
+    || (auto && (subs.find(s => s.role === 'synced' && !s.stale && s.from_auto && s.key === auto.key) || auto));
   $('#subSel').value = pick ? pick.path : '';
   if(pick) loadSub(pick.path);
 }
@@ -1127,6 +1167,7 @@ async function loadEmbeddedTracks(path){
     // zo'n optie, dan gaat een track-id van het verkeerde bestand of de
     // verkeerde (oude) nummering het commando in.
     addEmbeddedOptions();
+    S.tracksLoaded = true;     // no list is coming: do not hold back what waits for it
     toast(e.message, 'err');
   }
 }
@@ -1361,7 +1402,8 @@ function syncedEntry(){
 function embedBlock(){
   if(!isMkvFile()) return 'geen MKV';
   if(!currentKey()) return 'kies eerst een taal';
-  if(S.dirty) return 'eerst opslaan';
+  // With the subtitle from the audio open, an older SYNCED would go into the video.
+  if(S.dirty || autoOpened()) return 'eerst opslaan';
   const e = syncedEntry();
   if(!e) return 'eerst opslaan';
   if(e.stale) return `SYNCED ${STALE_TXT}`;
@@ -1400,7 +1442,8 @@ function updateSaveButton(){
   btn.textContent = S.saving ? 'Bezig…' : !open ? 'Opslaan' : S.dirty && !key ? 'kies eerst een taal'
     : S.staleStage === 1 ? 'Tik nog eens'
     : off && S.dirty ? `Opslaan · ${off}` : 'Opslaan';
-  btn.disabled = S.saving || !open || !S.dirty || !key;
+  // Also unchanged when the subtitle from the audio is open: Inbedden wants a SYNCED.
+  btn.disabled = S.saving || !open || !(S.dirty || autoOpened()) || !key;
 
   const why = !open ? '' : S.saving || S.embedding ? 'even wachten' : embedBlock();
   emb.disabled = !open || !!why;
@@ -1481,7 +1524,8 @@ async function doSave(){
     const [code] = d.key.split('|');
     S.subMeta = {path:d.saved, name:baseName(d.saved), role:'synced', key:d.key, synced_name:d.synced_name,
       language:code, display:(S.subLangChoice && S.subLangChoice.display) || old.language_display || old.display,
-      forced:old.forced, hearing_impaired:old.hearing_impaired, embed_status:null};
+      forced:old.forced, hearing_impaired:old.hearing_impaired, embed_status:null,
+      from_auto:old.role === 'auto' || !!old.from_auto};
     S.subsMeta[d.saved] = S.subMeta;
     S.subOrigin = 'file'; S.subPath = d.saved; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
     S.syncedName = d.synced_name; S.assForced = false; S.begun = true;
@@ -1795,6 +1839,180 @@ async function goBack(){
   $('#subSel').value = 'emb:' + t.id;
   await loadSub('emb:' + t.id);
 }
+
+// ---------------------------------------------------------------- subtitle from the audio
+const autoItem = () => Object.values(S.subsMeta).find(s => s.role === 'auto') || null;
+const autoOpened = () => S.subOrigin === 'file' && !!S.subMeta && S.subMeta.role === 'auto';
+// An ordinary English subtitle, loose or in the video: not the forced one with the foreign lines.
+const hasEnglish = () => Object.values(S.subsMeta).some(s => (s.key || '').startsWith('eng|0|')
+  && (s.role === 'original' || s.role === 'synced')) || S.subTracks.some(t => t.language === 'eng' && !t.forced);
+
+// What the button is now, or null when it has no business on the page.
+function autoView(){
+  if(!S.file) return null;
+  const run = S.autoRuns[S.file];
+  if(run && run.state === 'running') return 'running';
+  // Not before the tracks are in: it would flash past on every MKV with English inside.
+  if(!S.tracksLoaded) return null;
+  if(run && run.state === 'failed') return 'failed';
+  if(autoOpened()) return 'redo';
+  if(autoItem()) return 'open';
+  return (hasOpened() && S.cues.length ? tooFew() : !hasEnglish()) ? 'make' : null;
+}
+
+// Only written when it changes: render() comes by eight times a second.
+function put(sel, text){
+  const el = $(sel);
+  if(el.textContent !== text) el.textContent = text;
+}
+function renderAuto(){
+  const view = autoView(), run = S.autoRuns[S.file];
+  $('#autoBox').classList.toggle('hide', !view);
+  if(!view) return;
+  const running = view === 'running';
+  $('#autoProg').classList.toggle('hide', !running);
+  if(running){
+    put('#autoTxt', `${run.place_label} · ${run.phase || 'bezig'}`);
+    put('#autoPct', `${run.percent || 0}%`);
+    $('#autoFill').style.width = (run.percent || 0) + '%';
+  }
+  // 1.2 times the duration: measured on the CPU worker (39 min writing out and 9 refining, for 41).
+  const cpu = S.videoDur ? `ongeveer ${Math.round(S.videoDur * 1.2 / 60000)} minuten` : 'ongeveer zo lang als de aflevering';
+  const msg = S.autoArm === 'cpu' ? `Duurt ${cpu} en is minder goed. Tik nog eens`
+    : view === 'failed' ? run.reason
+    : run && run.state === 'stopped' ? 'gestopt' : '';
+  $('#autoMsg').classList.toggle('hide', !msg);
+  put('#autoMsg', msg);
+  put('#autoMain', running ? (run.stopping ? 'Stoppen…' : 'Stop')
+    : view === 'failed' ? 'Opnieuw proberen'
+    : view === 'redo' ? (S.autoArm === 'redo' ? 'Tik nog eens' : 'Opnieuw maken')
+    : view === 'open' ? 'Open automatische ondertitel' : 'Maak ondertitel');
+  put('#autoSub', view === 'make' ? 'uit het geluid, ongeveer 2 minuten' : '');
+  $('#bAutoCpu').classList.toggle('hide', view !== 'failed');
+  put('#bAutoCpu', S.autoArm === 'cpu' ? 'Tik nog eens' : 'Op CPU');
+}
+
+function disarmAuto(){
+  clearTimeout(S.autoArmT);
+  S.autoArm = null;
+}
+function armAuto(what){
+  disarmAuto();
+  S.autoArm = what;
+  S.autoArmT = setTimeout(() => { S.autoArm = null; renderAuto(); }, 10000);
+  render();
+}
+
+async function startAuto(place, redo){
+  const video = S.file;
+  if(!video || S.autoStarting) return;
+  disarmAuto();
+  S.autoStarting = true;       // a double tap starts one run
+  try{
+    const d = await api('/api/autosub/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path:video, place, redo})});
+    watchAuto(video, d.job);
+  }catch(e){ toast(e.message, 'err', 6000); }
+  finally{ S.autoStarting = false; render(); }
+}
+
+async function stopAuto(){
+  const video = S.file, run = S.autoRuns[video];
+  if(!run || run.stopping) return;
+  run.stopping = true; renderAuto();
+  try{
+    await api('/api/autosub/stop', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({path:video})});
+  }catch(e){ run.stopping = false; toast(e.message, 'err'); }
+}
+
+// Keeps the status of a video up to date while its run goes on, also with another one open.
+function watchAuto(video, status){
+  S.autoRuns[video] = status;
+  if(status.state !== 'running' || S.autoPolls[video]) return;
+  let asking = false;
+  S.autoPolls[video] = setInterval(async () => {
+    if(asking) return;
+    asking = true;
+    try{
+      let d = await api('/api/autosub/job?path=' + encodeURIComponent(video));
+      // the server does not remember a run over a restart
+      if(!d.state) d = {state:'failed', reason:'de dienst is herstart; er is niets geschreven'};
+      if(d.state === 'running'){
+        S.autoRuns[video] = {...d, stopping:!!(S.autoRuns[video] || {}).stopping};
+      } else {
+        clearInterval(S.autoPolls[video]); delete S.autoPolls[video];
+        await autoEnded(video, d);
+      }
+    }catch(e){
+      const run = S.autoRuns[video];
+      if(run) run.phase = 'geen verbinding: ' + e.message;     // asked again in a second
+    }finally{ asking = false; }
+    renderAuto();
+  }, 1000);
+}
+
+async function autoEnded(video, d){
+  S.autoRuns[video] = d;
+  if(d.state === 'stopped'){ toast('gestopt', 'ok'); return; }
+  if(d.state === 'failed'){
+    toast((S.file === video ? '' : episode(baseName(video)) + ': ') + d.reason, 'err', 8000); return;
+  }
+  delete S.autoRuns[video];
+  const note = d.jellyfin === false ? ' · Jellyfin ziet ze pas bij de volgende scan' : '';
+  if(S.file !== video){
+    toast(`Automatische ondertitel voor ${episode(baseName(video))} is klaar${note}`, 'ok', 8000);
+    // so that opening that video from the list shows it
+    const e = entries.find(x => x.path === video);
+    if(e){
+      const list = await api('/api/browse?path=' + encodeURIComponent(video.slice(0, video.lastIndexOf('/')) || '/'));
+      const v = list.videos.find(x => x.path === video);
+      if(v) e.subtitles = v.subtitles;
+    }
+    return;
+  }
+  const token = S._fileToken;
+  await refreshList();
+  if(token !== S._fileToken) return;
+  const path = listedPath(d.path);
+  // unsaved work is never pushed aside
+  if(S.dirty || !path){
+    toast(`Automatische ondertitel klaar, ze staat in de lijst${note}`, 'ok', 8000);
+    return;
+  }
+  $('#subSel').value = path;
+  await loadSub(path);
+  toast(`Ondertitel gemaakt: ${d.cues} regels${note}`, 'ok', 6000);
+}
+
+// After opening a video (also after a reload of the page): is something running or failed?
+async function checkAuto(video){
+  try{
+    const d = await api('/api/autosub/job?path=' + encodeURIComponent(video));
+    if(d.state && d.state !== 'done') watchAuto(video, d);
+  }catch(e){ toast('Toestand van de automatische ondertitel niet gelezen: ' + e.message, 'err'); }
+}
+
+async function openAuto(){
+  const item = autoItem();
+  if(!item) return;
+  if(S.dirty){ toast('Sla eerst op', 'err'); return; }
+  $('#subSel').value = item.path;
+  await loadSub(item.path);
+}
+
+$('#bAuto').onclick = () => {
+  const view = autoView();
+  if(view === 'running') stopAuto();
+  else if(view === 'open') openAuto();
+  else if(view === 'redo' && S.autoArm !== 'redo') armAuto('redo');
+  else if(view) startAuto('gpu', !!autoItem());
+};
+// Two taps: it takes about as long as the episode and is less good. Never by itself.
+$('#bAutoCpu').onclick = () => {
+  if(S.autoArm !== 'cpu') armAuto('cpu');
+  else startAuto('cpu', !!autoItem());
+};
 
 // ---------------------------------------------------------------- MKV: omzetknop / ingest
 // Blueprint §5, "Omzetknop": een losse srt naast een niet-MKV of een MKV
@@ -2516,6 +2734,7 @@ async function poll(){
       // zodat een trage -J de rest van poll() niet blokkeert.
       if(d.video_path) loadEmbeddedTracks(d.video_path);
       if(d.video_path) loadFps(d.video_path);
+      if(d.video_path) checkAuto(d.video_path);
     }
   }catch(e){
     $('#dot').className = 'dot err';
@@ -2603,6 +2822,7 @@ function openEntry(e){
   // ophoudt"). loadEmbeddedTracks() is zelf async en blokkeert dus niets.
   loadEmbeddedTracks(e.path);
   loadFps(e.path);
+  checkAuto(e.path);
   // Audio wordt NIET meer automatisch uitgepakt (was hier: prepare(e.path)).
   // De gebruiker hoort het geluid van de tv of de speler-pc en gebruikt de
   // browser-audio meestal niet; elk geopend bestand startte zo een ffmpeg-run

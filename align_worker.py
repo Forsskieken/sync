@@ -13,7 +13,9 @@ One program, two places, one protocol:
   HEAD /audio/<sha256>     200 when that audio is in the cache, else 404
   POST /align              multipart: `meta` (JSON) and optionally `audio` (FLAC);
                            the answer is a stream of JSON lines, one per cue, and
-                           a last line {"done": true|false, ...}
+                           a last line {"done": true|false, ...}. With `method:
+                           transcribe` there are no cues: the words that were heard
+                           come back, in {"transcript": [[word, start, end, p]]} lines
 
 This process never imports torch. The computing happens in a child
 (align_compute.py) that has stopped completely before the GPU is given back:
@@ -65,7 +67,8 @@ MAX_TEXT = 500
 MAX_ANCHORS = 2000                  # one per good cue of a previous place, thinned; an episode has 600-900 cues
 MAX_JUMP_SEARCH_MS = 15 * 60 * 1000  # the page offers at most 10 min; the worker accepts a bit more
 DEFAULT_JUMP_SEARCH_MS = 5 * 60 * 1000
-METHODS = ("window", "global")
+# "transcribe" has no subtitle to lay anything on: it hands back the words themselves.
+METHODS = ("window", "global", "transcribe")
 # Fault key for notify_once: a model that does not match its hash stays wrong until someone fixes it.
 MODEL_KEY = "align-model"
 # A transcript that matches fewer cues than this does not belong to the subtitle (blueprint 2026-12-18).
@@ -106,6 +109,15 @@ def validate_meta(m) -> dict:
         raise BadRequest("job_id must match [A-Za-z0-9-]{1,64}")
     if not isinstance(m.get("audio_sha256"), str) or not SHA_RE.match(m["audio_sha256"]):
         raise BadRequest("audio_sha256 must be 64 hex characters")
+    if m.get("method") == "transcribe":
+        # Nothing about cues makes sense here; a field that would be ignored is refused.
+        extra = set(m) - {"job_id", "audio_sha256", "method", "refine"}
+        if extra:
+            raise BadRequest(f"meta field(s) not used by transcribe: {sorted(extra)[:3]}")
+        if not isinstance(m.get("refine", True), bool):
+            raise BadRequest("refine must be true or false")
+        return {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"], "method": "transcribe",
+                "refine": m.get("refine", True)}
     out = {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"],
            "from_ms": _int(m.get("from_ms"), 0, MAX_MS, "from_ms"),
            "window_ms": _int(m.get("window_ms"), 1000, 60000, "window_ms"),
@@ -247,8 +259,8 @@ class State:
             err = verify_models(self.cfg.models, needles)
             self._model_checks[needles] = err
             if err:
-                log.error("global route model check failed: %s. Jobs with method global are refused (503) "
-                          "until this is fixed; the window route is not affected.", err)
+                log.error("global route model check failed: %s. Jobs with method global or transcribe are "
+                          "refused (503) until this is fixed; the window route is not affected.", err)
                 notify.notify_once(MODEL_KEY, f"De uitlijndienst weigert de globale methode: {err}")
             else:
                 notify.clear(MODEL_KEY)
@@ -401,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"reason": str(e)}, close=True)
             except FileNotFoundError:
                 return self._json(404, {"reason": "audio not cached; send it with the request"}, close=True)
-            if meta["method"] == "global":
+            if meta["method"] in ("global", "transcribe"):
                 # Before the claim: a broken model must not cost the GPU a stop of ga-llm.
                 err = st.global_model_error(meta["refine"])
                 if err:
@@ -434,6 +446,9 @@ class Handler(BaseHTTPRequestHandler):
         cfg, job = self.state.cfg, meta["job_id"]
         claimed = lost = False
         waited = 0.0
+        # A cue job that fails here is taken over by the CPU worker of the web service; a
+        # transcription never is, so the journal must not say so.
+        takes_over = cfg.gpu and meta["method"] != "transcribe"
         if cfg.gpu:
             t0 = time.monotonic()
             try:
@@ -443,7 +458,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(409, {"reason": "gpu busy", "holder": e.holder or (f"pid {e.pid}" if e.pid else ""),
                                         "since": e.since}, close=True)
             except gpu_claim.GateError as e:
-                log.error("claim failed job=%s: %s. Nothing was written; the CPU worker takes over.", job, e)
+                log.error("claim failed job=%s: %s. Nothing was written%s.", job, e,
+                          "; the CPU worker takes over" if takes_over else "")
                 return self._json(503, {"reason": f"gpu claim failed: {e}"}, close=True)
             claimed, waited = True, time.monotonic() - t0
             log.info("claim granted job=%s after %.1f s", job, waited)
@@ -512,7 +528,12 @@ class Handler(BaseHTTPRequestHandler):
             final = {"done": False, "error": "gpu claim lost", "retryable": True}
         if final.get("done") is False:
             log.error("job=%s failed: %s. Nothing was written%s.", job, final.get("error"),
-                      "; the CPU worker takes over" if cfg.gpu else "")
+                      "; the CPU worker takes over" if takes_over else "")
+        elif final.get("method") == "transcribe":
+            log.info("job=%s done: method transcribe, model %s, refine %s, transcript from cache: %s, %s words, "
+                     "rtf %s, load %s s, peak rss %s MiB, device %s", job, final.get("model"),
+                     str(final.get("refine")).lower(), "yes" if final.get("cached") else "no", final.get("words"),
+                     final.get("rtf"), final.get("load_s"), final.get("peak_rss_mib"), final.get("device"))
         elif final.get("method") == "global":
             # One closing line per job, with no subtitle text and no transcript in it.
             log.info("job=%s done: %s cues, method global, model %s, refine %s%s, %s words, %s ok, %s unsure, "
@@ -552,7 +573,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 log.warning("job=%s: unreadable line from the compute process, ignored (%d bytes)", job, len(raw))
                 continue
-            if "i" in msg and "status" in msg:
+            if ("i" in msg and "status" in msg) or "transcript" in msg:
                 self._line(msg, flags)
                 if flags["gone"]:
                     # The client left (the web service gave up or restarted): nobody wants the rest.

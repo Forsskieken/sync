@@ -128,6 +128,8 @@ _MARKERS = {
     # The work files of this tool (syncfiles.py): "X.SYNC.en.srt", "X.SYNCED.en.srt".
     "sync": None,
     "synced": None,
+    # A subtitle made from the audio (autosub.py): "X.AUTO.en.srt".
+    "auto": None,
 }
 
 # Scheidingstekens tussen stam en label en tussen de stukken van het label.
@@ -370,6 +372,7 @@ _CASES = [
     ("film.unknown.srt", None, "unmatched", {}),
     ("film.SYNC.en.srt", "eng", "name", {}),
     ("film.SYNCED.nl.forced.srt", "nld", "name", {"forced": True}),
+    ("film.AUTO.en.srt", "eng", "name", {}),
     ("film.onbekend.srt", None, "unmatched", {}),
 ]
 

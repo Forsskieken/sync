@@ -20,6 +20,32 @@ def out(o):
 
 
 out({"event": "loaded", "load_s": 0.1, "device": args.device, "rss_mib": 10})
+if meta.get("method") == "transcribe":
+    # FAKE_WORDS words, half a second apart, in pieces of 1000 like the real child. FAKE_TRANSCRIPT
+    # names a JSON file with the words instead.
+    for done in (5.0, 10.0):
+        out({"progress": done, "total": 20.0})
+    if mode in ("sleep", "crash"):
+        if mode == "crash":
+            sys.exit(2)
+        open(os.environ["FAKE_PIDFILE"], "w").write(str(os.getpid()))
+        time.sleep(60)
+    if mode == "slow":
+        # keeps reporting progress, as a real transcription does, until it is stopped
+        open(os.environ["FAKE_PIDFILE"], "w").write(str(os.getpid()))
+        for n in range(300):
+            time.sleep(0.1)
+            out({"progress": 10.0 + n / 100, "total": 20.0})
+    if os.environ.get("FAKE_TRANSCRIPT"):
+        words = json.load(open(os.environ["FAKE_TRANSCRIPT"]))
+    else:
+        words = [[f" word{n}.", n * 0.5, n * 0.5 + 0.4, 0.9] for n in range(int(os.environ.get("FAKE_WORDS", "6")))]
+    for a in range(0, len(words), 1000):
+        out({"transcript": words[a:a + 1000]})
+    out({"done": True, "method": "transcribe", "device": args.device, "refine": meta.get("refine", True),
+         "model": "small.en" if args.device == "cpu" else "large-v3-turbo", "cached": False, "rtf": 0.02,
+         "load_s": 0.1, "words": len(words) + int(os.environ.get("FAKE_MISCOUNT", "0")), "peak_rss_mib": 10})
+    sys.exit(0)
 if meta.get("method") == "global":
     # The global route: progress lines first, then every cue at once, then a final line with its own counters.
     for done in (5.0, 10.0, 20.0):

@@ -163,9 +163,12 @@ def health(place: Place, timeout_s: float = 1.0, check_busy: bool = True) -> Non
 
 
 def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict], None],
-                 on_progress: Optional[Callable[[dict], None]] = None) -> dict:
+                 on_progress: Optional[Callable[[dict], None]] = None,
+                 on_transcript: Optional[Callable[[list], None]] = None) -> dict:
     """POST /align and hand every cue line to `on_result` (and every {"progress": ...} line of
-    the global route to `on_progress`). Returns the final line.
+    the global route to `on_progress`, every {"transcript": ...} piece of a transcribe job to
+    `on_transcript`). Returns the final line. An exception of a callback that is not a
+    ValueError passes through, after the connection is closed: that is how a run is stopped.
 
     Raises PlaceFailed when the worker refuses before the first line (nothing
     computed) or the connection breaks midway ("dropped"; the lines that came
@@ -197,6 +200,8 @@ def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict
                             final = msg
                         elif "i" in msg:
                             on_result(msg)
+                        elif "transcript" in msg and on_transcript is not None:
+                            on_transcript(msg["transcript"])
                         elif "progress" in msg and on_progress is not None:
                             on_progress(msg)
             finally:
@@ -412,8 +417,8 @@ def _fallback_reason(e: PlaceFailed) -> str:
             "dropped": f"{remote_label()} viel weg"}.get(e.kind, e.reason)
 
 
-def _tell_token_refused() -> None:
-    log.error("%s refused the token of this machine; computing locally instead", remote_label())
+def _tell_token_refused(then: str = "; computing locally instead") -> None:
+    log.error("%s refused the token of this machine%s", remote_label(), then)
     notify.notify_once(TOKEN_KEY, f"{remote_label()} weigert het token van {local_label()}. Eerst: vergelijk "
                                   f"het tokenbestand op {local_label()} (ALIGN_REMOTE_TOKEN_FILE) met het "
                                   f"tokenbestand van de uitlijndienst op {remote_label()} (--token-file).")

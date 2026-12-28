@@ -242,6 +242,9 @@ by itself, and asks for a second tap before saving from it. About files from
 before this was noted it makes no claim: an embedded one then reads *niet zeker
 of het in de MKV zit*.
 
+A third file, `X.AUTO.en.srt`, is made from the audio on request; see
+[A subtitle from the audio](#a-subtitle-from-the-audio).
+
 Only these exact names count: a downloaded `X.en.sync.srt` is an ordinary subtitle.
 The text of an existing `SYNC` is never changed, so after a new release under the same file
 name it still holds the text of the old one (delete it to get a new copy).
@@ -451,7 +454,7 @@ under its sha256, so a retry does not send it twice.
 **The GPU is shared.** The card also serves other programs, arbitrated by a small
 daemon (ga-gate). Before computing, the worker claims the card (`POST /claim` on
 ga-gate's Unix socket, holder `subtitle-sync`), renews the claim every 10 s,
-gives up after 8 minutes (ga-gate's own limit is 10) and releases it afterwards.
+gives up after 10 minutes and releases it afterwards.
 The worker process itself never imports torch: the computing runs in a child that
 has fully stopped before the release, because a CUDA context keeps memory on the
 card for as long as its process lives and ga-gate treats such a process as a
@@ -568,6 +571,37 @@ per kind (`.srt`, MKV) and per method; then set `PLAYER_RELOAD`, e.g.
 reports them). The server cannot see what a client really shows, only what it
 reports.
 
+## A subtitle from the audio
+
+Some downloads only come with the "forced" subtitle: the few foreign-language
+lines. **Maak ondertitel**, in the subtitle box, writes a full English one from
+the spoken words. The button is there when the opened subtitle has fewer than one
+cue a minute, or when nothing is opened and the video has no ordinary English
+subtitle.
+
+- The result is `X.AUTO.en.srt` next to the video, and Jellyfin is told to look
+  again. It is a file of its own: an original, `SYNC` and `SYNCED` are not
+  touched. It counts as the original only when there is no other one, or when the
+  `SYNCED` in use was saved from it. **Save** works on it without any change, so
+  that you can embed it; **Inbedden** asks for that save first.
+- **The GPU worker does it, in a couple of minutes.** When that machine is off or
+  busy the page says so and nothing is computed: there is no automatic fallback.
+  **Op CPU** (a second tap confirms) computes on the machine of the web service,
+  with a smaller model. That takes about 1.2 times the duration of the video, is
+  less good, is refused above 2 hours 15 minutes, and holds the one job slot all
+  that time (embedding and *Spraak sync* wait). **Stop** frees it.
+- **Making it again** (two taps) overwrites the `AUTO` file; an existing one is
+  never overwritten otherwise.
+- **Limits.** Only when the first audio track is English or has no language. The
+  text is what a speech model heard: names and mumbled lines can be wrong. Spoken
+  foreign languages are not translated, and the few forced lines are not merged
+  in. A song or a loop of the same words is partly dropped, as are lines the model
+  was very unsure of.
+- A run that fails writes nothing and says why on the page and in the journal
+  (`journalctl -u subtitle-sync -g autosub`). Only a failed or interrupted **CPU**
+  run also sends a message through `HA_WEBHOOK_URL`; success sends none. Logs hold
+  file names and counts, never subtitle text.
+
 ## Subtitle language
 
 - The language comes from the filename suffix: `film.nl.srt`, `film.eng.srt`,
@@ -640,7 +674,7 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 |---|---|---|
 | `/api/session` | GET | Current Jellyfin session: item, device, position, subtitle tracks |
 | `/api/browse?path=` | GET | Directories, videos and subtitles under a path |
-| `/api/video/info` | GET | Audio codec and stream details of a video |
+| `/api/video/info` | GET | `{fps, duration_ms}` of a video. The page warns when a subtitle has fewer than one cue a minute (videos from 10 minutes): most likely a "forced" one with only the foreign-language lines |
 | `/api/subtitle?path=` | GET | The cues as `{start, end, text}` in ms |
 | `/api/sync/begin` | POST | `{video_path, source: {srt_path} or {track_id}, language?}` → makes `SYNC` if it is not there yet: `{sync, created, key, from, synced_name, unsure}`, with `unsure` true when `SYNC` was made from a copy that is not certainly the original. `422 {"code": "language_unknown"}`, `409` when the track is not extracted yet |
 | `/api/sync/save` | POST | `{video_path, source, language?, cues, stale_ok?}` → writes `SYNCED` and nothing else: `{saved, sync, sync_error, role, key, synced_name, playing, embed}`. `embed` is always `{skipped: "off"}` and an `embed` in the request is ignored with a warning (both for a page that was still open). `409 {"code": "stale_confirm"}` without `stale_ok: true` when the opened subtitle file belongs to an earlier version of the video; nothing is written then |
@@ -657,6 +691,9 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/align/where` | GET | Where a job would run now and the server's default method: `{place, label, method}` |
 | `/api/align/start` | POST | `{path, sub_path` *or* `track_id, from_ms, lang, scale?, settings?}` (exactly one of `sub_path`/`track_id`; `scale` 0.8–1.25 stretches the original's times, for the frame-rate button; settings include `jump_search_ms` 0 to 600000, `method` window/global, `refine`) → starts aligning from the original on disk, returns `{job, source}`; cues in the request are ignored (logged). `400` for a non-English subtitle, settings out of range or a path outside the media folders, `409` while another job (a mux too) runs |
 | `/api/align/job?id=` | GET | State, place and reason, counts; `rows` (new times and status per cue) when finished or with `rows=1`; `shape` (jumps found and the frame-rate proposal) when finished |
+| `/api/autosub/start` | POST | `{path, place: "gpu" or "cpu", redo}` → makes `X.AUTO.en.srt` from the audio, returns `{job}`. `400` when the first audio track is not English or the video is too long for the CPU, `409` when the file exists without `redo` or another job runs |
+| `/api/autosub/job?path=` | GET | The latest run for this video since the service started: `{state: running/done/failed/stopped, place, place_label, phase, percent, reason, path, cues, jellyfin}`, or `{state: null}` |
+| `/api/autosub/stop` | POST | `{path}` → stops the running one; nothing is written |
 | `/api/mkv/tracks?path=` | GET | Tracks in a container, with `editable`/`reason` per track and the language tiles to offer |
 | `/api/mkv/extract` | POST | `{path, track_id}` → starts extracting an embedded track, returns `{job}` |
 | `/api/mkv/job?id=` | GET | State, percentage, phase and error of a track/mux job; a finished extract also carries `cues` |

@@ -8,7 +8,8 @@ Started by align_worker.py for one job, never by hand in production:
 It loads Cohere Transcribe 2 Nano, aligns the cues of the job, writes one JSON
 line per cue on stdout and then exits. With `method: global` in the job it does
 something else (run_global): it writes the whole episode out with faster-whisper and
-lays the subtitle against that transcript; see align_transcribe.py. The worker waits for this process to be
+lays the subtitle against that transcript; see align_transcribe.py. With `method:
+transcribe` it only writes it out and hands the words back (run_transcribe). The worker waits for this process to be
 completely gone before it gives the GPU back: a CUDA context keeps memory on the
 card for as long as its process lives, and ga-gate treats a process that is still
 on the card 30 s after the release as a foreign program.
@@ -184,11 +185,18 @@ def cuda12_dir() -> Path:
     return Path(os.environ.get("ALIGN_CUDA12_DIR") or Path(__file__).resolve().parent.parent / "cuda12")
 
 
-def run_global(args, meta: dict, pcm, duration: float) -> int:
-    """method == "global": write the whole episode out once and lay the subtitle against it.
-    Output lines: {"progress": s, "total": s} while transcribing, then one line per cue and a
-    final line. The transcript itself stays in the worker's cache (mode 600) and never leaves
-    this machine; only the answers per cue do."""
+# Words per line of a transcribe answer: a line stays small enough to parse and forward as
+# one piece (about 40 kB), and an episode (3000 to 8000 words) takes only a few of them.
+TRANSCRIPT_CHUNK = 1000
+
+
+def episode_words(args, meta: dict, pcm, duration: float) -> Optional[dict]:
+    """The words of the whole episode, from the cache or transcribed (and refined) now and
+    cached. Both routes that need them use this, so they share the cache: after a sync of the
+    whole episode, a subtitle from the audio needs no second transcription.
+
+    Returns {words, model, refine, cached, load_s, run_s, refined_runs, kept_runs}, or None
+    after having written the error line."""
     import time as _time
     device = args.device
     model = align_transcribe.model_name(device)
@@ -209,7 +217,7 @@ def run_global(args, meta: dict, pcm, duration: float) -> int:
             import torch
             if not torch.cuda.is_available():
                 out({"done": False, "error": "cuda requested but not available", "retryable": True})
-                return 3
+                return None
         t1 = _time.monotonic()
         # Transcribing is nine tenths of the work when refining; the last tenth is the refinement.
         share = 0.9 if refine else 1.0
@@ -240,25 +248,60 @@ def run_global(args, meta: dict, pcm, duration: float) -> int:
         out({"event": "cached", "words": len(words)})
         run_s = 0.0
     out({"progress": round(duration, 1), "total": round(duration, 1)})
-    results, st = align_global.align(meta["cues"], words)
+    return {"words": words, "model": model, "refine": refine, "cached": cached, "load_s": load_s,
+            "run_s": run_s, "refined_runs": refined, "kept_runs": kept}
+
+
+def vram_mib(args, got: dict) -> Optional[int]:
+    if args.device != "cuda" or got["cached"]:
+        return None
+    import torch
+    return round(torch.cuda.max_memory_reserved() / 2**20)
+
+
+def closing(args, got: dict, duration: float) -> dict:
+    """What the final line of both whole-episode routes says about the run."""
+    return {"done": True, "device": args.device, "model": got["model"], "refine": got["refine"],
+            "cached": got["cached"], "run_s": round(got["run_s"], 1),
+            "rtf": round(got["run_s"] / duration, 4) if duration else None, "load_s": round(got["load_s"], 1),
+            "refined_runs": got["refined_runs"], "kept_runs": got["kept_runs"],
+            "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
+            "torch_reserved_mib": vram_mib(args, got)}
+
+
+def run_transcribe(args, meta: dict, pcm, duration: float) -> int:
+    """method == "transcribe": the words of the episode, for a subtitle made from the audio.
+    Output lines: progress as in run_global, then {"transcript": [[word, start s, end s,
+    probability]]} in pieces and a final line with the total number of words."""
+    got = episode_words(args, meta, pcm, duration)
+    if got is None:
+        return 3
+    words = got["words"]
+    for a in range(0, len(words), TRANSCRIPT_CHUNK):
+        out({"transcript": [[w, round(s, 3), round(e, 3), round(p, 3)] for w, s, e, p in words[a:a + TRANSCRIPT_CHUNK]]})
+    out({**closing(args, got, duration), "method": "transcribe", "words": len(words)})
+    return 0
+
+
+def run_global(args, meta: dict, pcm, duration: float) -> int:
+    """method == "global": write the whole episode out once and lay the subtitle against it.
+    Output lines: {"progress": s, "total": s} while transcribing, then one line per cue and a
+    final line. The transcript itself stays in the worker's cache (mode 600) and never leaves
+    this machine; only the answers per cue do."""
+    got = episode_words(args, meta, pcm, duration)
+    if got is None:
+        return 3
+    results, st = align_global.align(meta["cues"], got["words"])
     todo = set(meta["todo"]) if "todo" in meta else None
     sent = 0
     for r in results:
         if todo is None or r["i"] in todo:
             out(r)
             sent += 1
-    vram = None
-    if device == "cuda" and not cached:
-        import torch
-        vram = round(torch.cuda.max_memory_reserved() / 2**20)
-    out({"done": True, "processed": sent, "device": device, "method": "global", "model": model, "refine": refine,
-         "cached": cached, "run_s": round(run_s, 1), "rtf": round(run_s / duration, 4) if duration else None,
-         "load_s": round(load_s, 1), "words": st["words"], "ok": st["ok"], "unsure": st["unsure"],
-         "not_found": st["not_found"], "not_spoken": st["not_spoken"],
+    out({**closing(args, got, duration), "processed": sent, "method": "global", "words": st["words"], "ok": st["ok"],
+         "unsure": st["unsure"], "not_found": st["not_found"], "not_spoken": st["not_spoken"],
          "matched_share": round(st["matched_share"], 4), "loops": [round(t, 1) for t in st["loops"]],
-         "refined_runs": refined, "kept_runs": kept,
-         "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024),
-         "torch_reserved_mib": vram, "jump_searches": 0, "jumps_found": 0, "model_calls": 0})
+         "jump_searches": 0, "jumps_found": 0, "model_calls": 0})
     return 0
 
 
@@ -286,6 +329,8 @@ def main(argv=None) -> int:
 
     if meta.get("method") == "global":
         return run_global(args, meta, pcm, duration)
+    if meta.get("method") == "transcribe":
+        return run_transcribe(args, meta, pcm, duration)
 
     if args.device == "cuda":
         import torch

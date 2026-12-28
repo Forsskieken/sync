@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""syncfiles - the two files this tool writes next to a video, and where their original is.
+"""syncfiles - the files this tool writes next to a video, and where their original is.
 
     SYNC    a copy of the original subtitle, made when work starts, never written again
     SYNCED  the result, written by Save
+    AUTO    a subtitle made from the audio; never written by Save, never hidden
 
 Jellyfin picks up external subtitles by their extension, so a work file that must not show in
 its list carries HIDDEN_SUFFIX behind its name: SYNC from the start, SYNCED once its cues are
@@ -40,8 +41,9 @@ log = logging.getLogger("syncfiles")
 # is "{stem}.{lang}.{role}{flags}.srt" and only this line changes (role_of looks at every
 # part behind the video stem, so it reads both orders).
 NAME_PATTERN = "{stem}.{role}.{lang}{flags}.srt"
-SYNC, SYNCED, ORIGINAL = "sync", "synced", "original"
-_ROLE_WORD = {SYNC: "SYNC", SYNCED: "SYNCED"}   # capitals: they stand out in Jellyfin's list
+SYNC, SYNCED, AUTO, ORIGINAL = "sync", "synced", "auto", "original"
+# capitals: they stand out in Jellyfin's list
+_ROLE_WORD = {SYNC: "SYNC", SYNCED: "SYNCED", AUTO: "AUTO"}
 
 OWN_SUFFIX = "SYNCED"
 _OLD_SUFFIX = "sync"            # what tracks written before 2026-12-22 are called
@@ -101,13 +103,13 @@ def current(path: Path) -> Path:
 
 
 def role_of(video_stem: str, srt_name: str) -> str:
-    """"sync", "synced" or "original". A work file only under the exact name this tool
-    writes: a downloaded "Film.en.sync.srt" is an original like any other."""
+    """"sync", "synced", "auto" or "original". A file of this tool only under the exact name
+    it writes: a downloaded "Film.en.sync.srt" is an original like any other."""
     srt_name = visible_name(srt_name)
     if not srt_name.startswith(video_stem):
         return ORIGINAL
     parts = {p.lower() for p in _TOKEN.findall(srt_name[len(video_stem):-len(".srt")])}
-    role = SYNCED if SYNCED in parts else SYNC if SYNC in parts else ORIGINAL
+    role = next((r for r in (SYNCED, SYNC, AUTO) if r in parts), ORIGINAL)
     key = key_of_srt(video_stem, srt_name) if role != ORIGINAL else None
     if key is None:
         return ORIGINAL
@@ -153,6 +155,10 @@ def sync_path(video: Path, key: Key) -> Path:
 
 def synced_path(video: Path, key: Key) -> Path:
     return _work_path(video, SYNCED, key)
+
+
+def auto_path(video: Path, key: Key) -> Path:
+    return _work_path(video, AUTO, key)
 
 
 def checked_target(video: Path, path: Path, roots: Optional[List[Path]] = None) -> Path:
@@ -449,6 +455,19 @@ def unsure_note(video: Path, name: str) -> Optional[bool]:
     return _records(video).get("unsure:" + visible_name(name))
 
 
+def note_from_auto(video: Path, synced_name: str, from_auto: bool) -> None:
+    """Whether the SYNCED file `synced_name` was made from AUTO. The files next to the video
+    do not tell that later. Never fails."""
+    try:
+        _note(video, "auto:" + visible_name(synced_name), from_auto)
+    except OSError as e:
+        log.error("cannot note what %s was made from (%s)", synced_name, e)
+
+
+def is_from_auto(video: Path, synced_name: str) -> bool:
+    return bool(_records(video).get("auto:" + visible_name(synced_name)))
+
+
 def release_state(video: Path, name: str) -> str:
     """"same", "stale" (it belongs to another release) or "unknown" (never noted, or the
     video cannot be identified now)."""
@@ -517,17 +536,32 @@ def files_for(video: Path, key: Key, tracks: Optional[List[dict]] = None, prefer
 
     prefer says where the work started: "srt" looks at loose files first and then in the
     video, "track" the other way round. More than one candidate in the first place that
-    has any means there is no single original."""
+    has any means there is no single original.
+
+    A real subtitle goes before AUTO, which is the original only when there is no other. The
+    exception is a SYNCED that was made from AUTO: a later sync of it must not fall back to
+    the file with the five foreign lines and replace the whole subtitle with that."""
     order = [lambda: _loose_originals(video, key), lambda: _embedded_originals(video, key, tracks)]
     # A track we added (there was none in this release) comes from a loose file: that one is
     # its original, not a copy left by an older release.
     if prefer == "track" and release_state(video, f"added:{key_str(key)}") != "same":
         order.reverse()
+    try:
+        auto = auto_path(video, key)
+        synced_name = synced_path(video, key).name
+    except SyncNameError:
+        auto = synced_name = None
+    if auto is not None and (auto.is_symlink() or not auto.is_file()):
+        auto = None
+    if auto is not None and is_from_auto(video, synced_name):
+        order = []
     found: List[Source] = []
     for look in order:
         found = look()
         if found:
             break
+    if not found and auto is not None:
+        found = [Source("srt", auto)]
     out = {"original": found[0] if len(found) == 1 else None, "sync": None, "synced": None,
            "ambiguous": found if len(found) > 1 else []}
     for role, make in (("sync", sync_path), ("synced", synced_path)):
