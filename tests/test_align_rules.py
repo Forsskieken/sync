@@ -6,6 +6,7 @@ Each case in CASES is worked out by hand from the defaults (lead 150, tail 400,
 All cue text is made up.
 """
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -258,8 +259,124 @@ class Outliers(unittest.TestCase):
         cues, res = line(6, 6000)
         res[0] = ok(0 + 60000, 61000)                          # the first cue, 54 s off its three neighbours
         self.assertEqual(rules.apply(cues, res)[0]["state"], "geschat")
-        res[1] = ok(4000 + 20000, 4000 + 21000)                 # neighbours disagree: nothing to judge by
-        self.assertEqual(rules.apply(cues, res)[0]["state"], "verschoven")
+        # neighbours disagree, so they cannot call it an outlier; but it now lands after the
+        # cues that follow it, and the order proves it wrong
+        res[1] = ok(4000 + 20000, 4000 + 21000)
+        self.assertEqual(rules.apply(cues, res)[0]["state"], "geschat")
+
+
+# The shape of the real case (times from the log, end times chosen; the text is made up):
+# the last line was found 12 s too early and its neighbours differ 2 s among themselves.
+FIVE_CUES = [
+    cue(1034920, 1036300, "Over here."),
+    cue(1037440, 1040900, "We should take the other road home."),
+    cue(1042680, 1048000, "Nobody told me the bridge was closed until the morning."),
+    cue(1050440, 1051600, "Not yet."),
+    cue(1051800, 1052800, "Fine."),
+]
+FIVE_RESULTS = {0: ok(1062859, 1063900), 1: ok(1064524, 1068000), 2: ok(1071770, 1076600),
+                3: ok(1079370, 1079980), 4: ok(1068570, 1068920)}
+
+
+class Order(unittest.TestCase):
+    """A cue may never come to stand before the cue that preceded it."""
+
+    def moved(self, cues, res):
+        """The order rule on its own, on the "ok" results."""
+        return rules._out_of_order(cues, {k: (r["spoken_start"], r["spoken_end"]) for k, r in res.items()})
+
+    def test_the_last_line_that_jumped_back(self):
+        got = rules.apply(FIVE_CUES, FIVE_RESULTS)
+        self.assertEqual([(g["start"], g["end"], g["state"]) for g in got], [
+            (1062709, 1064194, "verschoven"), (1064274, 1068400, "verschoven"),
+            (1071620, 1077000, "verschoven"), (1079220, 1080380, "verschoven"),
+            (1080580, 1082130, "geschat")])
+        self.assertIn("out of order with its neighbours", got[4]["reason"])
+
+    def test_overlapping_or_simultaneous_originals_have_no_order(self):
+        for second in (0, 1000):                        # same start, or starts inside the first
+            cues = [cue(0, 2000), cue(second, 3000)]
+            self.assertEqual(self.moved(cues, {0: ok(9000, 10000), 1: ok(5000, 6000)}), {}, second)
+
+    def test_a_file_that_is_not_sorted_by_time(self):
+        cues, res = line(9, 6000)
+        mix = [4, 0, 8, 2, 6, 1, 7, 3, 5]
+        got = rules.apply([cues[i] for i in mix], {n: res[i] for n, i in enumerate(mix)})
+        self.assertEqual({g["state"] for g in got}, {"verschoven"})
+
+    def test_a_small_inversion_is_noise(self):
+        cues = [cue(0, 1000), cue(1100, 2000)]
+        self.assertEqual(self.moved(cues, {0: ok(5000, 5100), 1: ok(4600, 4700)}), {})
+
+    def test_a_real_jump_is_not_touched(self):
+        cues, res = line(12, 0)
+        for i in range(6, 12):
+            res[i] = ok(i * 4000 + 90000, i * 4000 + 91000)
+        self.assertEqual({g["state"] for g in rules.apply(cues, res)}, {"verschoven"})
+
+    def test_two_blocks_that_really_changed_places_stay(self):
+        cues, res = line(10, 0)
+        for i in range(10):
+            a = i * 4000 + (20000 if i < 5 else -20000)
+            res[i] = ok(a, a + 1000)
+        got = rules.apply(cues, res)
+        self.assertEqual({g["state"] for g in got}, {"verschoven"})
+        self.assertGreater(got[0]["start"], got[9]["start"])
+
+    def test_only_the_wrong_line_goes_whether_first_middle_or_long(self):
+        for k, text in ((0, "Some words in a line."), (4, "Some words in a line."),
+                        (4, "A much longer line between short ones, with many more words in it.")):
+            with self.subTest(k=k, text=text):
+                cues, res = line(9, 6000, text="Yes.")
+                cues[k]["text"] = text
+                res[k] = ok(k * 4000 + 40000, k * 4000 + 41000)
+                self.assertEqual(list(self.moved(cues, res)), [k])
+                got = rules.apply(cues, res)
+                self.assertEqual([i for i, g in enumerate(got) if g["state"] == "geschat"], [k])
+                starts = [g["start"] for g in got]
+                self.assertEqual(starts, sorted(starts))
+
+    def test_two_cues_the_wrong_way_round(self):
+        for texts, rejected in ((("Hello there.", "Hello there."), 2), (("No.", "Come with me now."), 1)):
+            with self.subTest(texts):
+                cues = [cue(0, 1000, texts[0]), cue(2000, 3000, texts[1])]
+                res = {0: ok(9000, 10000), 1: ok(5000, 6000)}
+                self.assertEqual(len(self.moved(cues, res)), rejected)
+                got = rules.apply(cues, res)
+                self.assertLess(got[0]["start"], got[1]["start"])
+
+    def test_the_guess_stays_between_its_neighbours(self):
+        cues = [cue(0, 1000), cue(4000, 5000), cue(8000, 9000)]
+        spoken = {0: (10000, 11000), 2: (16000, 17000)}
+
+        def fit(offset):
+            return rules._fit_in_order(cues, spoken, [0, 2], {1: offset}, 80)[1]
+
+        self.assertEqual(fit(9000), (13000, 14000))     # fits where it was guessed
+        self.assertEqual(fit(0), (11080, 12080))        # not before the end of the cue before
+        self.assertEqual(fit(30000), (14920, 15920))    # not into the cue after
+        spoken[2] = (11300, 12000)                      # 140 ms of room is less than any speech
+        self.assertIsNone(fit(9000))
+
+    def test_no_room_leaves_the_cue_unchanged(self):
+        # the first cue is found far too late; the next one is spoken right at the start
+        cues = [cue(0, 1500), cue(2000, 3500), cue(4000, 5500), cue(6000, 7500)]
+        got = rules.apply(cues, {0: ok(50000, 51000), 1: ok(300, 1300), 2: ok(3400, 4400),
+                                 3: ok(5400, 6400)})
+        self.assertEqual((got[0]["state"], got[0]["start"], got[0]["end"]), ("onzeker", 0, 1500))
+        self.assertIn("does not fit", got[0]["reason"])
+
+    def test_cues_without_a_result_keep_waiting(self):
+        res = {k: v for k, v in FIVE_RESULTS.items() if k not in (1, 3)}
+        got = rules.apply(FIVE_CUES, res)
+        self.assertEqual([got[k]["state"] for k in (1, 3)], ["wacht", "wacht"])
+
+    def test_a_large_file_in_a_hopeless_order_still_finishes(self):
+        cues = [cue(i * 4000, i * 4000 + 2000) for i in range(3000)]
+        res = {i: ok((2999 - i) * 9000, (2999 - i) * 9000 + 1000) for i in range(3000)}
+        began = time.monotonic()
+        rules.apply(cues, res)
+        self.assertLess(time.monotonic() - began, 20)
 
 
 class CoreDriver(unittest.TestCase):

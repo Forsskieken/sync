@@ -53,6 +53,17 @@ OUTLIER_MS = 1500
 # A frame-rate error is a slope of at most 4.3 %: neighbours further away may differ that much
 # without anything being wrong. 5 % is the same ceiling align_core uses (MAX_SLOPE).
 DRIFT = 0.05
+# --- cues must not overtake each other ----------------------------------------------
+# Seen on a real episode: the last line of a five-line file moved 16.8 s where the others moved
+# 27-29 s, and so came to stand before its predecessors. _outliers could not reject it: it had
+# neighbours on one side only and those differed 2 s among themselves. Loosening that would
+# also reject good cues at a real jump and would still not guard the order, hence a rule of
+# its own.
+# Good cues compared with each cue, per side, in original time. Eight reaches past a short run
+# of wrong results and keeps the work linear on a file of thousands of cues.
+ORDER_NEIGHBOURS = 8
+# Spoken starts this much "the wrong way round" are still measurement noise of the model.
+ORDER_TOL_MS = 500
 # Further from the nearest good cue than this, a guess is a guess: such a cue stays untouched
 # (a stretch of audio that is really missing, or a subtitle that does not fit).
 ESTIMATE_MAX_GAP_MS = 120_000
@@ -106,6 +117,11 @@ def apply(cues: List[dict], results: Dict[int, dict], settings: Optional[dict] =
         del spoken[k]
         out[k].update(state="onzeker", reason=why)
         unsure.append(k)
+    overtaking = _out_of_order(cues, spoken)
+    for k, why in overtaking.items():
+        del spoken[k]
+        out[k].update(state="onzeker", reason=why)
+        unsure.append(k)
     estimated: Dict[int, int] = {}      # cue -> offset guessed from the neighbours
     good = sorted(spoken)               # a snapshot: a guess is never the basis of another guess
     for k in unsure:
@@ -115,7 +131,16 @@ def apply(cues: List[dict], results: Dict[int, dict], settings: Optional[dict] =
         else:
             estimated[k] = off
     for k, off in estimated.items():
-        spoken[k] = (cues[k]["start"] + off, max(cues[k]["end"] + off, cues[k]["start"] + off + MIN_SPOKEN_MS))
+        if k not in overtaking:
+            spoken[k] = (cues[k]["start"] + off, max(cues[k]["end"] + off, cues[k]["start"] + off + MIN_SPOKEN_MS))
+    # A cue rejected for its order gets a guess that cannot overtake either.
+    for k, span in _fit_in_order(cues, spoken, good, {k: estimated[k] for k in overtaking if k in estimated},
+                                 s["gap"]).items():
+        if span is None:
+            del estimated[k]
+            out[k].update(state="onzeker", reason="estimate does not fit between its neighbours")
+        else:
+            spoken[k] = span
 
     conflicts: set = set()
     # A conflict turns a cue into an obstacle for its neighbours, so the plan is
@@ -190,6 +215,96 @@ def _calm(cues, spoken, good, k) -> bool:
     near = good[max(0, pos - NEIGHBOURS):pos] or good[pos + 1:pos + 1 + NEIGHBOURS]
     offs = [spoken[j][0] - cues[j]["start"] for j in near]
     return len(offs) >= 2 and max(offs) - min(offs) <= OUTLIER_SHORT_MS
+
+
+def _out_of_order(cues, spoken) -> Dict[int, str]:
+    """{cue: reason} for "ok" results that would overtake another cue. Order is the order of
+    the original start times (not of the file); cues that overlap in the original have none.
+    A cue that moved like the cues around it is never rejected: if both cues of a swapped pair
+    did, the audio really has the scenes in another order."""
+    order = sorted(spoken, key=lambda k: (cues[k]["start"], k))
+    offset = {k: spoken[k][0] - cues[k]["start"] for k in order}
+    suspects: Dict[int, set] = {}       # unsupported cue -> the cues it is inverted with
+
+    def inverted(a, b):                 # a comes first in the original
+        return (cues[b]["start"] >= cues[a]["end"] and cues[b]["start"] > cues[a]["start"]
+                and spoken[a][0] - spoken[b][0] > ORDER_TOL_MS)
+
+    def supported(pos):
+        k = order[pos]
+        for side in (order[max(0, pos - NEIGHBOURS):pos], order[pos + 1:pos + 1 + NEIGHBOURS]):
+            same = sum(1 for j in side if abs(offset[k] - offset[j])
+                       <= OUTLIER_MS + DRIFT * abs(cues[k]["start"] - cues[j]["start"]))
+            if same >= 2:
+                return True
+        return False
+
+    def look(pos):
+        k = order[pos]
+        partners = {j for j in order[max(0, pos - ORDER_NEIGHBOURS):pos] if inverted(j, k)}
+        partners |= {j for j in order[pos + 1:pos + 1 + ORDER_NEIGHBOURS] if inverted(k, j)}
+        if partners and not supported(pos):
+            suspects[k] = partners
+        else:
+            suspects.pop(k, None)
+
+    def rank(k):
+        """Higher is more suspect: distance from what the neighbours did, then fewer words."""
+        pos = order.index(k)
+        near = [offset[j] for j in order[max(0, pos - NEIGHBOURS):pos] + order[pos + 1:pos + 1 + NEIGHBOURS]
+                if j not in suspects[k]]
+        away = abs(offset[k] - statistics.median(near)) if near else 0
+        return away, -_words(cues[k]["text"])
+
+    for pos in range(len(order)):
+        look(pos)
+    bad: Dict[int, str] = {}
+    while suspects:
+        most = max(len(p) for p in suspects.values())
+        ranks = {k: rank(k) for k, p in suspects.items() if len(p) == most}
+        worst = max(ranks, key=ranks.get)
+        # Nothing tells a tied pair apart: reject both rather than pick by file position.
+        drop = [worst] + [j for j in suspects[worst] if ranks.get(j) == ranks[worst]]
+        for k in drop:
+            pos = order.index(k)
+            del order[pos]
+            suspects.pop(k, None)       # the first of a tied pair may already have cleared it
+            bad[k] = "out of order with its neighbours"
+            # only cues this close can have had k as a partner or as support
+            for near in range(max(0, pos - ORDER_NEIGHBOURS), min(len(order), pos + ORDER_NEIGHBOURS)):
+                look(near)
+    return bad
+
+
+def _fit_in_order(cues, spoken, good: List[int], offsets: Dict[int, int], gap: int) -> dict:
+    """{cue: (spoken start, end) or None} for the guesses of cues that were out of order:
+    after the good cue before them, before the good cue after them, both taken in original
+    order. None: there is not even room for the shortest possible speech."""
+    def key(k):
+        return cues[k]["start"], k
+
+    ordered = sorted(good, key=key)
+    keys = [key(k) for k in ordered]
+    out, taken = {}, {}                 # taken: position in `ordered` -> end of the last guess there
+    for k in sorted(offsets, key=key):
+        pos = bisect.bisect_left(keys, key(k))
+        start = cues[k]["start"] + offsets[k]
+        length = max(cues[k]["end"] - cues[k]["start"], MIN_SPOKEN_MS)
+        ends = [taken[pos]] if pos in taken else []
+        if pos:
+            ends.append(spoken[ordered[pos - 1]][1])
+        low = max(ends) + gap if ends else 0
+        high = spoken[ordered[pos]][0] - gap if pos < len(ordered) else None
+        if high is not None:
+            if high - low < MIN_SPOKEN_MS:
+                out[k] = None
+                continue
+            start = min(start, high - length)
+        start = max(start, low)
+        end = start + length if high is None else min(start + length, high)
+        out[k] = (start, end)
+        taken[pos] = end
+    return out
 
 
 def _estimate(cues, spoken, good: List[int], k: int) -> Optional[int]:
