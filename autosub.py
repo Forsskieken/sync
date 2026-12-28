@@ -52,6 +52,10 @@ MIN_STEP_MS = 200
 MIN_PIECE_CHARS = 20
 # Starting value, to be calibrated against a good subtitle (docs/autosub-meting-2026-12.md).
 LOW_CONFIDENCE = 0.25
+# A cue shorter than this is a flash; it goes together with the next one when both fit.
+SHORT_MS = 1000
+# Shortening (_shorten): what is said again at once is written once, up to this many words.
+MAX_AGAIN = 4
 REPEAT_LIMIT = 3            # this many identical cues in a row: whisper is stuck on music
 
 _ABBREVIATIONS = {"mr.", "mrs.", "ms.", "dr.", "st.", "vs."}
@@ -59,6 +63,15 @@ _SENTENCE_END = re.compile(r"""[.?!…]["'”’)\]]*$""")
 _COMMA = re.compile(r"""[,;:]["'”’)\]]*$""")
 _CONJUNCTIONS = {"and", "but", "or", "that", "to", "of"}
 _ARTICLES = {"a", "an", "the"}
+# A cue that ends on one of these leaves the reader hanging.
+_LEANING = _ARTICLES | _CONJUNCTIONS | set("about with for from in on at by into my your his her our their".split())
+# Sounds, not words: nobody misses them in a subtitle.
+_FILLERS = {"uh", "um", "uhm", "erm", "er"}
+# Said twice these can be correct English ("that that is", "had had").
+_MAY_DOUBLE = {"that", "had", "is"}
+# "Well, well, well." is an expression of its own.
+_SAYINGS = {"well"}
+_NUMBERS = set("oh zero one two three four five six seven eight nine ten hundred thousand million".split())
 # Pieces whisper gives without a space in front that belong to the word before ("-one", "'s").
 _GLUE = "-'’%,."
 
@@ -145,8 +158,9 @@ def _wrap(tokens: list) -> Optional[str]:
 
 
 def _cut(tokens: list) -> int:
-    """How many words of a sentence go in the next cue: all that fit, or up to the last comma
-    or conjunction inside that."""
+    """How many words of a sentence go in the next cue: all of them when they fit. Otherwise
+    the sentence is divided in pieces of about the same length, rather than one full cue and a
+    leftover: at the comma or else before the conjunction nearest to that length."""
     fits = []
     for i in range(1, len(tokens) + 1):
         if i > 1 and (len(_text(tokens[:i])) > 2 * LINE_CHARS + 1 or tokens[i - 1][2] - tokens[0][1] > MAX_CUE_MS):
@@ -156,12 +170,21 @@ def _cut(tokens: list) -> int:
     longest = fits[-1]
     if longest == len(tokens):
         return longest
+    whole = len(_text(tokens))
+    goal = whole / math.ceil(whole / (2 * LINE_CHARS + 1))
+    if goal > len(_text(tokens[:longest])):
+        goal = len(_text(tokens[:longest]))     # slow speech: the time was the limit, not the text
+
+    def off(i):
+        return abs(len(_text(tokens[:i])) - goal)
+
     worth = [i for i in fits if len(_text(tokens[:i])) >= MIN_PIECE_CHARS]
     for good in (lambda i: _COMMA.search(tokens[i - 1][0]), lambda i: _bare(tokens[i][0]) in _CONJUNCTIONS):
         found = [i for i in worth if good(i)]
         if found:
-            return found[-1]
-    return longest
+            return min(found, key=off)
+    worth = [i for i in worth if _bare(tokens[i - 1][0]) not in _LEANING] or worth
+    return min(worth, key=off) if worth else longest
 
 
 def _tokens(words: List[align_global.Word]) -> list:
@@ -175,6 +198,77 @@ def _tokens(words: List[align_global.Word]) -> list:
             out[-1] = (before[0] + text, before[1], max(before[2], e), min(before[3], p))
         else:
             out.append((text, s, e, p))
+    return out
+
+
+def _plain(token: str) -> str:
+    """Only the word, to compare with: "Know," and "know" are the same."""
+    return _bare(token).strip(".,;:?!…-")
+
+
+def _end_like(token: tuple, other: str) -> tuple:
+    """token with the punctuation that `other` ends with in place of its own."""
+    text = token[0].rstrip(".,;:?!…-")
+    return (text + other[len(other.rstrip(".,;:?!…-")):],) + token[1:]
+
+
+def _shorten(tokens: list) -> list:
+    """What is spoken without adding anything is left out, because speech is faster than
+    reading: filler sounds, and words said again at once ("I know, I know, I know" is written
+    once). Nothing is put in other words, and the first time a word is said keeps its time."""
+    out: list = []
+    capital = False             # the filler that went began the sentence
+    for t in tokens:
+        if _plain(t[0]) in _FILLERS:
+            if out and _SENTENCE_END.search(t[0]) and not _SENTENCE_END.search(out[-1][0]):
+                out[-1] = _end_like(out[-1], t[0])
+            capital = capital or t[0][:1].isupper()
+            continue
+        if capital and t[0][:1].islower():
+            t = (t[0][0].upper() + t[0][1:],) + t[1:]
+        capital = False
+        out.append(t)
+        for n in range(1, MAX_AGAIN + 1):
+            if _again(out, n):
+                out[-n - 1] = _end_like(out[-n - 1], t[0])
+                del out[-n:]
+                break
+    return out
+
+
+def _again(tokens: list, n: int) -> bool:
+    """Whether the last n words say once more what the n before them said, in one breath and
+    in one sentence."""
+    if len(tokens) < 2 * n:
+        return False
+    first, second = tokens[-2 * n:-n], tokens[-n:]
+    words = [_plain(t[0]) for t in first]
+    if words != [_plain(t[0]) for t in second] or not all(words):
+        return False
+    if any(_SENTENCE_END.search(t[0]) for t in tokens[-2 * n:-1]) or second[0][1] - first[-1][2] > PAUSE_MS:
+        return False
+    # "five five" is a number, not a stutter
+    if any(w in _NUMBERS or w in _SAYINGS or any(c.isdigit() for c in w) for w in words):
+        return False
+    if _COMMA.search(first[-1][0]):
+        return True
+    # Without a comma it may be meant: "had had", or a name ("Baden Baden").
+    return not (n == 1 and (words[0] in _MAY_DOUBLE or (second[0][0][:1].isupper() and words[0] != "i")))
+
+
+def _join_flashes(pieces: list) -> list:
+    """Pieces that would be on screen for less than SHORT_MS go together with the next one, each
+    on its own line, when both are one line and follow each other without a pause."""
+    out: list = []
+    for tokens, text in pieces:
+        if out:
+            before, above = out[-1]
+            if (tokens[0][1] - before[0][1] < SHORT_MS + GAP_MS and tokens[0][1] - before[-1][2] <= PAUSE_MS
+                    and "\n" not in above and "\n" not in text
+                    and tokens[-1][2] - before[0][1] <= MAX_CUE_MS - LEAD_MS):
+                out[-1] = (before + tokens, f"{above}\n{text}")
+                continue
+        out.append((tokens, text))
     return out
 
 
@@ -195,7 +289,10 @@ def build_cues(words: List[align_global.Word]) -> Tuple[List[dict], dict]:
     telling = {"words": len(words), "loop_words": len(words) - len(heard), "repeated": 0,
                "low_confidence": 0, "no_speech": 0}
     pieces = []             # (tokens, text)
-    for sentence in _sentences(_tokens(heard)):
+    said = _tokens(heard)
+    tokens = _shorten(said)
+    telling["left_out"] = len(said) - len(tokens)
+    for sentence in _sentences(tokens):
         while sentence:
             n = _cut(sentence)
             part, sentence = sentence[:n], sentence[n:]
@@ -219,6 +316,7 @@ def build_cues(words: List[align_global.Word]) -> Tuple[List[dict], dict]:
         i = j + 1
     sure = [(part, text) for part, text in kept if sum(t[3] for t in part) / len(part) >= LOW_CONFIDENCE]
     telling["low_confidence"] = len(kept) - len(sure)
+    sure = _join_flashes(sure)
 
     # Starts first: reading time and margins give way to the next cue, never the other way round.
     starts: List[int] = []
@@ -398,9 +496,9 @@ def run(status: dict, *, video: Path, place: Optional["align_job.Place"], place_
             raise Failed(f"{target.name} bestaat al")
         syncfiles.note_release(video, target.name)
         log.info("autosub done: %s, %d cues from %d words (%d low confidence, %d repeated dropped, "
-                 "%d looped words, %d without speech), %.0f s, place %s, transcript from cache: %s",
+                 "%d looped words, %d fillers and repeats left out, %d without speech), %.0f s, place %s, transcript from cache: %s",
                  target.name, len(cues), told["words"], told["low_confidence"], told["repeated"],
-                 told["loop_words"], told["no_speech"], time.monotonic() - t0, place_name,
+                 told["loop_words"], told["left_out"], told["no_speech"], time.monotonic() - t0, place_name,
                  "yes" if final.get("cached") else "no")
         status.update(phase="Jellyfin bijwerken", file=target.name, path=str(target), cues=len(cues))
         status["jellyfin"] = refresh(video, target, cues)

@@ -46,8 +46,13 @@ class Cues(unittest.TestCase):
         if cues:
             self.assertIsNone(syncfiles.cue_problem(cues))
 
+    def apart(self, words):
+        """build_cues without joining flashes, for the rules about cues close together."""
+        with mock.patch.object(autosub, "SHORT_MS", 0):
+            return autosub.build_cues(words)
+
     def test_a_sentence_ends_a_cue_and_so_does_a_pause(self):
-        self.assertEqual(texts(say("We go. You stay.")), ["We go.", "You stay."])
+        self.assertEqual(texts(say("We go now. You stay here.", each=0.5)), ["We go now.", "You stay here."])
         words = say("we walk") + say("then we run", at=3.0)
         self.assertEqual(texts(words), ["we walk", "then we run"])
 
@@ -90,16 +95,16 @@ class Cues(unittest.TestCase):
     def test_fast_change_of_speaker_keeps_80_ms_and_no_start_after_the_word(self):
         words = [("Yes.", 1.0, 1.3, 0.9), (" No.", 1.4, 1.7, 0.9), (" Why?", 1.72, 2.0, 0.9),
                  (" Who?", 2.01, 2.02, 0.9)]
-        cues = autosub.build_cues(words)[0]
+        cues = self.apart(words)[0]
         self.check(cues)
         self.assertEqual(len(cues), 4)
         for c, w in zip(cues, words[:3]):
             self.assertLessEqual(c["start"], round(w[1] * 1000))
 
     def test_three_or_more_identical_cues_in_a_row_are_one(self):
-        words = [w for n in range(5) for w in say("La la la.", at=1.0 + 3 * n)] + say("Stop that.", at=20.0)
+        words = [w for n in range(5) for w in say("Row the boat.", at=1.0 + 3 * n)] + say("Stop that.", at=20.0)
         cues, told = autosub.build_cues(words)
-        self.assertEqual([c["text"] for c in cues], ["La la la.", "Stop that."])
+        self.assertEqual([c["text"] for c in cues], ["Row the boat.", "Stop that."])
         self.assertEqual(told["repeated"], 4)
         self.assertEqual(len(texts(say("Hello.") + say("Hello.", at=4.0))), 2)
 
@@ -118,6 +123,46 @@ class Cues(unittest.TestCase):
     def test_pieces_without_a_space_belong_to_the_word_before(self):
         self.assertEqual(texts([("Twenty", 1.0, 1.2, 0.9), ("-one", 1.2, 1.4, 0.9), (" birds.", 1.5, 1.8, 0.9)]),
                          ["Twenty-one birds."])
+
+    def test_filler_sounds_are_left_out(self):
+        self.assertEqual(texts(say("Uh, we need, um, more paint.")), ["We need, more paint."])
+        self.assertEqual(texts(say("We need more paint, uh.")), ["We need more paint."])
+        self.assertEqual(texts(say("Um.")), [])
+
+    def test_what_is_said_again_at_once_is_written_once(self):
+        self.assertEqual(texts(say("I know, I know, I know.")), ["I know."])
+        self.assertEqual(texts(say("We we should paint the fence.")), ["We should paint the fence."])
+        cue = autosub.build_cues(say("Come on, come on! Stop."))[0][0]
+        self.assertEqual((cue["text"].split("\n")[0], cue["start"]), ("Come on!", 850))
+
+    def test_repeats_that_mean_something_stay(self):
+        for text in ("He had had enough.", "I think that that is fine.", "Call five five nine.",
+                     "Welcome to Baden Baden.", "We paint. We paint.",
+                     "Well, well, well."):
+            self.assertEqual(" ".join(texts(say(text))).split(), text.split())
+        pause = say("Hello,") + say(" hello.", at=9.0)
+        self.assertEqual(texts(pause), ["Hello,", "hello."])
+
+    def test_a_long_sentence_is_divided_evenly_and_not_after_a_small_word(self):
+        words = say("Somebody painted seventeen enormous yellow lanterns behind the old wooden theatre "
+                    "last summer without asking anybody")
+        cues = autosub.build_cues(words)[0]
+        self.check(cues)
+        sizes = [len(c["text"]) for c in cues]
+        self.assertEqual(len(sizes), 2)
+        self.assertLess(max(sizes) - min(sizes), 20, cues)
+        cues = autosub.build_cues(say("Somebody painted seventeen enormous yellow lanterns for the old theatre "
+                                      "near seventeen enormous yellow wooden windmills yesterday"))[0]
+        self.check(cues)
+        for c in cues[:-1]:
+            self.assertNotIn(c["text"].split()[-1], autosub._LEANING)
+
+    def test_a_flash_goes_together_with_the_next_line(self):
+        cues = autosub.build_cues(say("No way. We leave at noon."))[0]
+        self.check(cues)
+        self.assertEqual([c["text"] for c in cues], ["No way.\nWe leave at noon."])
+        # long enough on its own, or a pause between them: two cues
+        self.assertEqual(len(texts(say("No way.", each=0.6) + say(" We leave.", at=2.3))), 2)
 
     def test_no_words_no_cues(self):
         self.assertEqual(autosub.build_cues([])[0], [])

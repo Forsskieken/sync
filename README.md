@@ -590,6 +590,10 @@ subtitle.
   with a smaller model. That takes about 1.2 times the duration of the video, is
   less good, is refused above 2 hours 15 minutes, and holds the one job slot all
   that time (embedding and *Spraak sync* wait). **Stop** frees it.
+- Speech is faster than reading, so the text is kept short: filler sounds ("uh", "um")
+  and words said again at once ("I know, I know, I know") are left out, a long sentence
+  is divided evenly, and a line that would only flash goes together with the next.
+  Nothing is put in other words.
 - **Making it again** (two taps) overwrites the `AUTO` file; an existing one is
   never overwritten otherwise.
 - **Limits.** Only when the first audio track is English or has no language. The
