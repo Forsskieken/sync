@@ -242,7 +242,8 @@ by itself, and asks for a second tap before saving from it. About files from
 before this was noted it makes no claim: an embedded one then reads *niet zeker
 of het in de MKV zit*.
 
-A third file, `X.AUTO.en.srt`, is made from the audio on request; see
+A third file, `X.AUTO.en.srt`, is made from the audio on request, and hidden the
+same way once `SYNCED` was saved from it; see
 [A subtitle from the audio](#a-subtitle-from-the-audio).
 
 Only these exact names count: a downloaded `X.en.sync.srt` is an ordinary subtitle.
@@ -584,6 +585,9 @@ subtitle.
   touched. It counts as the original only when there is no other one, or when the
   `SYNCED` in use was saved from it. **Save** works on it without any change, so
   that you can embed it; **Inbedden** asks for that save first.
+- **After Save only `SYNCED` is left in Jellyfin.** `AUTO` is renamed to
+  `X.AUTO.en.srt.bak`, as soon as nobody plays the video. The page still lists it,
+  to start over from. Made again, it is visible until the next save.
 - **The GPU worker does it, in a couple of minutes.** When that machine is off or
   busy the page says so and nothing is computed: there is no automatic fallback.
   **Op CPU** (a second tap confirms) computes on the machine of the web service,

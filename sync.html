@@ -1029,7 +1029,7 @@ function srtText(s, subs){
 }
 
 // Puts the loose .srt files in the list without loading one.
-// A SYNC or SYNCED can be hidden from Jellyfin (".bak" behind the name) or written anew while
+// A work file can be hidden from Jellyfin (".bak" behind the name) or written anew while
 // this page has it open. To the user that is the same file.
 const plainPath = p => p.replace(/\.srt\.bak$/, '.srt');
 const isHidden = p => p !== plainPath(p);
@@ -2088,7 +2088,9 @@ function updateConvertBar(){
   const eligible = S.mode === 'local' && !!S.opened && S.subOrigin === 'file'
                   && !!S.subPath && !!S.subMeta
                   // SYNC and SYNCED are work files of this page; Save embeds them.
-                  && !['sync', 'synced'].includes(S.subMeta.role);
+                  && !['sync', 'synced'].includes(S.subMeta.role)
+                  // an AUTO that is hidden: SYNCED was saved from it, the server refuses it here
+                  && !isHidden(S.subPath);
   bar.classList.toggle('hide', !eligible);
   if(!eligible) return;
 
@@ -2999,6 +3001,7 @@ $('#bReload').onclick = async ()=>{
   // Jellyfin does not list a hidden file, so there is nothing it could reload.
   if(S.subOrigin === 'file' && S.subPath && isHidden(S.subPath)){
     toast(S.subMeta && S.subMeta.role === 'synced' ? 'Deze SYNCED zit in de aflevering: kies op de speler dat spoor'
+      : S.subMeta && S.subMeta.role === 'auto' ? 'AUTO is opgeslagen als SYNCED: kies op de speler SYNCED'
       : 'Deze kopie toont Jellyfin niet: kies op de speler een ander spoor', 'err', 8000);
     return;
   }
@@ -3027,6 +3030,35 @@ document.onkeydown = e => {
   }
 };
 window.onbeforeunload = e => { if(S.dirty) return e.returnValue = 'Niet-opgeslagen wijzigingen'; };
+
+// A phone keeps a page open for days, so after an update it went on showing the old one, without
+// the new button (29-12-2026). The page asks which version is on the server when it comes back on
+// screen, and every 5 minutes for a screen that is always on. It loads the new one by itself,
+// unless that would throw away what you are busy with; then it says so and tries again later.
+let pageVersion = null, versionAsking = false;
+function busyHere(){
+  return S.dirty || S.saving || S.embedding || S.autoStarting || !!S.align || !!S.jobKey
+    || (S.mode === 'local' && !!S.opened);
+}
+async function checkVersion(){
+  if(versionAsking || document.hidden) return;
+  versionAsking = true;
+  try{
+    // no-cache: ask the server; it answers 304 without the page when nothing changed
+    const r = await fetch(location.pathname, {cache:'no-cache'});
+    const now = r.ok ? r.headers.get('etag') || r.headers.get('last-modified') : null;
+    if(!now) return;
+    if(!pageVersion) pageVersion = now;
+    else if(now !== pageVersion){
+      if(!busyHere()) location.reload();
+      else toast('Er is een nieuwe versie van deze pagina; ze laadt zodra je klaar bent', '', 6000);
+    }
+  }catch(e){ /* no connection: poll() already shows that */ }
+  finally{ versionAsking = false; }
+}
+document.addEventListener('visibilitychange', checkVersion);
+setInterval(checkVersion, 5 * 60000);
+checkVersion();
 
 setInterval(poll, 1000);
 setInterval(render, 120);

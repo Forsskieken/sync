@@ -3,11 +3,11 @@
 
     SYNC    a copy of the original subtitle, made when work starts, never written again
     SYNCED  the result, written by Save
-    AUTO    a subtitle made from the audio; never written by Save, never hidden
+    AUTO    a subtitle made from the audio; never written by Save
 
 Jellyfin picks up external subtitles by their extension, so a work file that must not show in
 its list carries HIDDEN_SUFFIX behind its name: SYNC from the start, SYNCED once its cues are
-in the video. It is the same file to everything here, and the visible one wins.
+in the video, AUTO once SYNCED was saved from it. It is the same file to everything here, and the visible one wins.
 
 Pure Python: no HTTP, no Jellyfin. Imported by app.py, pending.py, subs.py and convert.py.
 """
@@ -60,7 +60,7 @@ _PART = re.compile(r"^\..*\.srt\.part-[0-9a-f]{8}$")
 _TOKEN = re.compile(r"[^.\-_ ]+")
 HIDDEN_SUFFIX = ".bak"
 # Only names of the shape _work_path gives: a user's own "film.en.srt.bak" is never ours.
-_WORK_NAME = re.compile(r"\.(?:SYNC|SYNCED)\.[a-z]{2,3}(?:\.forced)?(?:\.sdh)?\.srt(?:\.bak)?$")
+_WORK_NAME = re.compile(r"\.(?:SYNC|SYNCED|AUTO)\.[a-z]{2,3}(?:\.forced)?(?:\.sdh)?\.srt(?:\.bak)?$")
 
 Key = namedtuple("Key", "lang3 forced sdh")
 
@@ -276,8 +276,8 @@ def hide(video: Path, path: Path, *, sha256: Optional[str] = None,
     the lock that write() takes: a save can never end up hidden by this.
 
     Without sha256 (SYNC) a hidden file with other text is not replaced, since one of the two
-    would be lost: SyncPathError. With sha256 (SYNCED) it is: what it holds was in the video
-    before. Also raises OSError."""
+    would be lost: SyncPathError. With sha256 it is: a hidden SYNCED was in the video before, and
+    a hidden AUTO was made again on request. Also raises OSError."""
     target = checked_target(video, path, roots)
     with _lock_for(target):
         if not target.is_file():
@@ -547,7 +547,7 @@ def files_for(video: Path, key: Key, tracks: Optional[List[dict]] = None, prefer
     if prefer == "track" and release_state(video, f"added:{key_str(key)}") != "same":
         order.reverse()
     try:
-        auto = auto_path(video, key)
+        auto = current(auto_path(video, key))
         synced_name = synced_path(video, key).name
     except SyncNameError:
         auto = synced_name = None

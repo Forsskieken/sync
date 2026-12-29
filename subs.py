@@ -245,7 +245,7 @@ def find_srts(video: Path, include_sub_dirs: bool = False) -> List[dict]:
     for f in sorted(video.parent.iterdir()):
         name = f.name
         if f.suffix.lower() != ".srt":
-            # A hidden SYNC or SYNCED is listed for the page only (like the Subs folders
+            # A hidden work file is listed for the page only (like the Subs folders
             # below), and only while no visible one has taken its place.
             if not (include_sub_dirs and syncfiles.is_hidden_work_name(name)
                     and syncfiles.role_of(video.stem, name) != syncfiles.ORIGINAL

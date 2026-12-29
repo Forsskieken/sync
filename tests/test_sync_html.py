@@ -91,6 +91,10 @@ def _handler(session):
             b = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(200)
             self.send_header("Content-Type", ctype)
+            if ctype.startswith("text/html"):
+                self.server.loads += 1
+                tags = self.server.etags
+                self.send_header("ETag", tags.pop(0) if len(tags) > 1 else tags[0])
             self.end_headers()
             self.wfile.write(b)
 
@@ -241,12 +245,13 @@ class SyncHtml(unittest.TestCase):
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, item_answer=None,
                  subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0, client=None,
                  stop="stopped", playing=True, budget=None, after_embed=None, duration_ms=None, auto=None,
-                 after_auto=None):
+                 after_auto=None, etags=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         session = SESSION if client is None else {**SESSION, "client": client}
         srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _handler(session))
         srv.page = page.encode()
+        srv.loads, srv.etags = 0, list(etags or ['"v1"'])
         srv.posts = []
         srv.align_job = align_job or ALIGN_JOB
         srv.stop, srv.playing = stop, playing
@@ -271,6 +276,7 @@ class SyncHtml(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+        self.loads = srv.loads
         m = re.search(r'<pre id="probe">(.*?)</pre>', out, re.S)
         self.assertTrue(m, "probe niet in de DOM: pagina liep niet door")
         return json.loads(m.group(1).replace("&quot;", '"').replace("&amp;", "&")
@@ -283,6 +289,35 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["rows"], len(CUES))
         # HTML-tags horen uit de getoonde tekst.
         self.assertEqual(r["first"], "Eerste")
+
+    def test_a_hidden_auto_is_not_offered_for_conversion(self):
+        look = ("(()=>{S.mode='local';S.opened=S.file='/m/a.mp4';S.subOrigin='file';"
+                "return ['/m/a.AUTO.en.srt','/m/a.AUTO.en.srt.bak'].map(p=>{S.subPath=p;"
+                "S.subMeta={path:p,role:'auto',key:'eng|0|0',display:'English',language:'eng'};updateConvertBar();"
+                "return !document.querySelector('#convertBar').classList.contains('hide')})})()")
+        r = self.run_page(extra=look)
+        self.assertEqual((r["errs"], r["extra"]), ([], [True, False]))
+
+    # ---- a new version of the page on the server. Every load is two requests: the page, its version.
+    BACK = "setTimeout(()=>document.dispatchEvent(new Event('visibilitychange')),1500);"
+
+    def test_new_version_loads_by_itself(self):
+        r = self.run_page(script=self.BACK, etags=['"v1"', '"v1"', '"v2"'])
+        self.assertEqual(r["errs"], [])
+        # page, version, version (new) and then page, version, version again: loaded once, no loop
+        self.assertEqual(self.loads, 6)
+
+    def test_same_version_does_not_load_again(self):
+        self.run_page(script=self.BACK)
+        self.assertEqual(self.loads, 3)
+
+    def test_new_version_waits_for_unsaved_work(self):
+        for busy in ("S.dirty=true", "S.align={state:'done',cues:[]}", "S.embedding=true"):
+            with self.subTest(busy=busy):
+                r = self.run_page(script=f"setTimeout(()=>{{{busy}}},1400);" + self.BACK,
+                                  etags=['"v1"', '"v1"', '"v2"'], wait=2500, extra=self.TOAST)
+                self.assertIn("nieuwe versie", r["extra"]["toast"])
+                self.assertEqual(self.loads, 3)
 
     def test_te_weinig_regels_voor_de_duur_geeft_een_waarschuwing(self):
         line = "document.querySelector('#fewLine').textContent"

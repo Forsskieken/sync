@@ -16,6 +16,8 @@ the file is renamed to the hidden one (syncfiles.current finds either).
                        -> failed     (not retried; one message)
     waiting -> cancelled             (by the user, or SYNCED removed by hand)
 
+The same thread hides AUTO from Jellyfin once SYNCED was saved from it (hide_auto_later).
+
 One daemon thread does the work. Everything that changes an item goes through _lock, because
 a save (request thread) can arrive while the worker is busy with the same item.
 """
@@ -57,11 +59,13 @@ _NOW_WAIT_S = 3                 # and the user is watching the page, so look oft
 _RUNNING_WAIT_S = 2             # a mux takes seconds; do not leave "done" lying for half a minute
 _RENOTIFY_S = 3600              # Home Assistant was down when a failure had to be reported
 _MAX_DISK_WAIT_S = 900          # state folder unwritable: soon enough to resume, quiet in the journal
+_HIDE_AFTER_S = 10              # the page has Jellyfin re-read the item right after a save; do not shift its list then
 MISSING = "missing"             # waiting_reason: the folder of the video is out of reach
 
 _lock = threading.RLock()
 _wake = threading.Event()
 _thread: Optional[threading.Thread] = None
+_auto_played: set = set()       # notes of hide_auto_later whose video was being played in the last round
 _started: dict = {}             # item id -> what its mux job is, in case that cannot be written
 _disk_failures, _disk_reported = 0, False
 _cfg = {"cache_dir": None, "roots": None, "jellyfin": None, "player": None}
@@ -603,8 +607,14 @@ def _hide_work_files(iid: str, video: Path, item: dict) -> None:
         except (OSError, syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
             log.warning("pending %s: embedded, but the loose %s of %s could not be hidden from Jellyfin (%s); "
                         "it stays next to the video and in Jellyfin's list", iid[:8], name, video.name, e)
+    if hidden:
+        _forget_loose(f"pending {iid[:8]}", video)
+
+
+def _forget_loose(who: str, video: Path) -> None:
+    """Tells Jellyfin that loose subtitles of this video are gone. Never fails."""
     jf, cfg = _cfg["jellyfin"], _cfg["player"]
-    if not hidden or jf is None:
+    if jf is None:
         return
 
     async def forget():
@@ -615,8 +625,88 @@ def _hide_work_files(iid: str, video: Path, item: dict) -> None:
     try:
         asyncio.run(forget())
     except Exception as e:  # noqa: BLE001 - only the list in Jellyfin is late; its next scan does the same
-        log.warning("pending %s: Jellyfin not told that loose subtitles of %s are gone (%s); it will see "
-                    "that at its next scan", iid[:8], video.name, type(e).__name__)
+        log.warning("%s: Jellyfin not told that loose subtitles of %s are gone (%s); it will see "
+                    "that at its next scan", who, video.name, type(e).__name__)
+
+
+# ---------------------------------------------------------------- AUTO out of Jellyfin's list
+
+def _hide_dir() -> Path:
+    return _private_dir(notify.state_dir() / "hide-auto")
+
+
+def hide_auto_later(video: Path, key: "syncfiles.Key") -> None:
+    """SYNCED was saved from AUTO, so Jellyfin would list the same text twice. Noted on disk and
+    left to the worker: saving must not take a file away under a player that shows it. Never
+    fails: the save stands, AUTO then merely stays in the list."""
+    try:
+        auto = syncfiles.auto_path(video, key)
+        sha = syncfiles.sha256_file(auto) if auto.is_file() else None
+        if sha is None:
+            return                  # hidden before, or there is none
+        note = {"video": str(video), "key": syncfiles.key_str(key), "sha256": sha, "created": clock()}
+        with _lock:
+            _private_write(_hide_dir() / f"{item_id(video, note['key'])}.json", json.dumps(note).encode("utf-8"))
+    except (OSError, syncfiles.SyncNameError) as e:
+        log.warning("auto: cannot note that AUTO of %s is to be hidden (%s); it stays in Jellyfin's list",
+                    video.name, e)
+        return
+    _wake.set()
+
+
+def _hide_auto(note_id: str, note: dict) -> bool:
+    """One note. True when it is dealt with, False to look again next round."""
+    video = Path(note["video"])
+    if clock() - note["created"] > _KEEP_S:
+        log.warning("auto: AUTO of %s could not be hidden for two weeks; it stays in Jellyfin's list", video.name)
+        return True
+    if clock() - note["created"] < _HIDE_AFTER_S or _unreachable(video):
+        return False
+    state = inuse.playing(video)["state"]
+    if state == inuse.PLAYING:
+        _auto_played.add(note_id)
+        return False
+    if state != inuse.FREE:
+        return False
+    if note_id in _auto_played:     # one more round: TV Sync stops and starts again
+        _auto_played.discard(note_id)
+        return False
+    lang3, forced, sdh = _KEY_RE.match(note["key"]).groups()
+    key = syncfiles.Key(lang3, forced == "1", sdh == "1")
+    synced = syncfiles.current(syncfiles.synced_path(video, key))
+    # Saved from something else since, or SYNCED was removed: then AUTO is what there is.
+    if not synced.is_file() or not syncfiles.is_from_auto(video, synced.name):
+        return True
+    # With other content by now (made again) it is not what SYNCED was saved from: left alone.
+    if syncfiles.hide(video, syncfiles.auto_path(video, key), sha256=note["sha256"], roots=_cfg["roots"]):
+        log.info("auto: AUTO of %s hidden from Jellyfin, SYNCED was saved from it", video.name)
+        _forget_loose("auto", video)
+    return True
+
+
+def _hide_autos() -> Optional[float]:
+    """All notes; how long the next look may wait, None when there is nothing left."""
+    pause = None
+    for path in sorted(_hide_dir().glob("*.json")):
+        try:
+            with _lock:
+                data = path.read_bytes()
+            done = _hide_auto(path.stem, json.loads(data))
+        except (ValueError, KeyError, TypeError, AttributeError, syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
+            log.warning("auto: note %s cannot be carried out (%s); dropped, AUTO stays in Jellyfin's list",
+                        path.stem[:8], e)
+            done = True
+        except OSError as e:
+            log.warning("auto: cannot hide AUTO now (%s); trying again", e)
+            done = False
+        with _lock:
+            # unless a save wrote a new note meanwhile
+            if done and path.exists() and path.read_bytes() == data:
+                path.unlink()
+            if path.exists():
+                fresh = clock() - path.stat().st_mtime < _HIDE_AFTER_S
+                pause = min(pause or check_s(), _HIDE_AFTER_S if fresh else check_s())
+    return pause
 
 
 def _follow(item: dict) -> None:
@@ -753,6 +843,7 @@ def step() -> float:
     try:
         _probe()
         pause = _round()
+        pause = min(pause, _hide_autos() or pause)
     except OSError as e:
         _disk_failures += 1
         pause = min(check_s() * 2 ** min(_disk_failures - 1, 16), _MAX_DISK_WAIT_S)

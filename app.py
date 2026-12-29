@@ -291,7 +291,7 @@ async def session():
 
 
 def _work_file(path: str) -> Path:
-    """safe_path, following a SYNC or SYNCED that was hidden, or written anew, since the page
+    """safe_path, following a work file that was hidden, or written anew, since the page
     listed it."""
     f = safe_path(path)
     now = syncfiles.current(f)
@@ -494,7 +494,7 @@ def _srt_path(path: str, hidden_ok: bool = False) -> Path:
     f = safe_path(path)
     if not f.is_file():
         raise HTTPException(404, f"Niet gevonden: {path}")
-    # hidden_ok: a hidden SYNC or SYNCED can be opened, but never goes to the convert button.
+    # hidden_ok: a hidden work file can be opened, but never goes to the convert button.
     if f.suffix.lower() != ".srt" and not (hidden_ok and syncfiles.is_hidden_work_name(f.name)):
         raise HTTPException(400, f"Geen .srt-bestand: {path}")
     return f
@@ -789,6 +789,8 @@ def sync_save(body: SyncSaveBody):
         role = syncfiles.SYNCED if own else None
     if role != syncfiles.SYNCED:
         syncfiles.note_from_auto(video, synced.name, role == syncfiles.AUTO)
+    if syncfiles.is_from_auto(video, synced.name):
+        pending.hide_auto_later(video, key)
     log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
     return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED,
             "key": syncfiles.key_str(key), "synced_name": synced.name,
@@ -1522,7 +1524,7 @@ def autosub_start(body: AutosubStartBody):
         syncfiles.checked_target(video, target, ALLOWED_ROOTS)
     except (syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
         raise HTTPException(400, str(e))
-    if target.exists() and not body.redo:
+    if syncfiles.current(target).exists() and not body.redo:
         raise HTTPException(409, "Er is al een automatische ondertitel")
     cpu = body.place == "cpu"
     if cpu and duration_s * 1000 > _AUTO_CPU_MAX_MS:
