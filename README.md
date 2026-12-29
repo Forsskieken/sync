@@ -634,8 +634,8 @@ Good enough to follow a film, not to replace a human subtitle.
   an ordinary file before one for the hard of hearing. **Uit:** picks another.
   Never used: forced subtitles, picture subtitles (PGS, VobSub), a file of an
   earlier release of the video, and anything that is a translation itself.
-- **Source languages.** English, German, Swedish, Norwegian, Spanish and Finnish
-  go straight to Dutch; Danish and French go by way of English. To English:
+- **Source languages.** English, German, Swedish, Spanish and Finnish
+  go straight to Dutch; Danish, French and Norwegian go by way of English. To English:
   Swedish, Norwegian, Danish, German, French, Spanish and Finnish.
 - **The times are those of the source.** If they are off, put the source right
   first (*Spraak sync* or by hand, then *Opslaan*) and translate again.

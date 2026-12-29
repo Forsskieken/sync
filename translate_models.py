@@ -22,10 +22,10 @@ PAIRS = {
     ("eng", "nld"): (_EN_NL,),
     ("deu", "nld"): (Step("opus-de-nl"),),
     ("swe", "nld"): (Step("opus-sv-nl"),),
-    ("nor", "nld"): (Step("opus-no-nl"),),
     ("spa", "nld"): (Step("opus-es-nl"),),
     ("fin", "nld"): (Step("opus-fi-nl"),),
-    # no good direct model to Dutch
+    # no good direct model to Dutch (Norwegian has one, but it measured far worse than this way)
+    ("nor", "nld"): (Step("opus-gmq-en"), _EN_NL),
     ("dan", "nld"): (Step("opus-da-en"), _EN_NL),
     ("fra", "nld"): (Step("opus-fr-en"), _EN_NL),
     ("swe", "eng"): (Step("opus-sv-en"),),
