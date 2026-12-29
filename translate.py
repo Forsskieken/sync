@@ -28,6 +28,7 @@ import mkv
 import notify
 import syncfiles
 import textlang
+import translate_models
 import translate_text as tt
 from paths import resolve_in_roots
 from subs import find_srts, parse_srt, read_text
@@ -254,7 +255,8 @@ def _digest(value) -> str:
 
 def cache_key(lines: List[dict], source: str, target: str, names: List[str]) -> str:
     """Of the text and everything that changes the translation, not of the times."""
-    return _digest([tt.MODEL, tt.VERSION, source, target, [[x["text"], x["more"]] for x in lines], sorted(names)])
+    # the models of this pair too: after a switch the lines of the old one are not taken over
+    return _digest([tt.MODEL, tt.VERSION, translate_models.steps(source, target), source, target, [[x["text"], x["more"]] for x in lines], sorted(names)])
 
 
 def load_cache(path: Path, times: str) -> Dict[int, str]:

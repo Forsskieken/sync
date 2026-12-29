@@ -81,11 +81,11 @@ class Route(Base):
         self.assertEqual(c.getresponse().status, 413)
 
     def test_missing_and_damaged_model(self):
-        install_translate_models(Path(self.tmp.name), corrupt="opus-en-nl")
+        install_translate_models(Path(self.tmp.name), corrupt=tt.model_dirs("eng", "nld")[0])
         self.state._model_checks.clear()
         status, got = self.ask()
         self.assertEqual((status, got[0]["code"]), (503, "model_corrupt"))
-        (Path(self.tmp.name) / te.SUBDIR / "opus-en-nl" / "model.bin").unlink()
+        (Path(self.tmp.name) / te.SUBDIR / tt.model_dirs("eng", "nld")[0] / "model.bin").unlink()
         status, got = self.ask()
         self.assertEqual((status, got[0]["code"]), (503, "model_missing"))
 

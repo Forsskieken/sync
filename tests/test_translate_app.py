@@ -16,6 +16,7 @@ import pending  # noqa: E402
 import player  # noqa: E402
 import syncfiles  # noqa: E402
 import translate  # noqa: E402
+import translate_text as tt  # noqa: E402
 from test_align_job import Served, make_handler  # noqa: E402
 from test_translate_worker import install_translate_models  # noqa: E402
 from test_worker_global import install_fake_models  # noqa: E402
@@ -270,12 +271,12 @@ class Run(Base):
 
     def test_no_model(self):
         self.failing("ok", "niet geïnstalleerd",
-                     lambda: (self.d / "translate" / "opus-en-nl" / "model.bin").unlink())
+                     lambda: (self.d / "translate" / tt.model_dirs("eng", "nld")[0] / "model.bin").unlink())
         self.told.assert_not_called()
 
     def test_a_damaged_model_tells_the_phone(self):
         self.failing("ok", "beschadigd",
-                     lambda: (self.d / "translate" / "opus-en-nl" / "model.bin").write_bytes(b"other"))
+                     lambda: (self.d / "translate" / tt.model_dirs("eng", "nld")[0] / "model.bin").write_bytes(b"other"))
         self.assertEqual(self.told.call_args[0][0], "translate-model")
         self.assertIn("journalctl -u subtitle-sync-align", self.told.call_args[0][1])
 

@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import translate_engine as te  # noqa: E402
+import translate_models  # noqa: E402
 import translate_text as tt  # noqa: E402
 
 
@@ -201,13 +203,22 @@ class Assemble(unittest.TestCase):
 
 class Pairs(unittest.TestCase):
     def test_directions(self):
-        self.assertEqual(tt.model_dirs("dan", "nld"), ("opus-da-en", "opus-en-nl"))
-        self.assertEqual(tt.model_dirs("fra", "nld"), ("opus-fr-en", "opus-en-nl"))
-        self.assertEqual(tt.model_dirs("nor", "nld"), ("opus-no-nl",))
-        self.assertEqual(tt.model_dirs("nor", "eng"), ("opus-gmq-en",))
-        self.assertIsNone(tt.model_dirs("eng", "eng"))
+        # which models is the table's business (translate_models.py); what must hold for any table
+        for source in tt.SOURCES:
+            for target in tt.TARGETS:
+                steps = translate_models.steps(source, target)
+                if source == target:
+                    self.assertIsNone(steps)
+                    continue
+                self.assertIn(len(steps), (1, 2), (source, target))
+                for step in steps:
+                    self.assertRegex(step.dir, r"^[a-z0-9][a-z0-9_-]*$")
+                    self.assertRegex(step.token, r"^(>>[a-z_A-Z]+<<)?$")
         self.assertIsNone(tt.model_dirs("nld", "eng"))
-        self.assertEqual(len(tt.ALL_DIRS), 13)
+        sums = Path(tt.__file__).with_name("translate-models.sha256").read_text().split()[1::2]
+        self.assertEqual({name.split("/")[1] for name in sums}, set(translate_models.ALL_DIRS))
+        for name in te.FILES:
+            self.assertEqual(sum(x.endswith("/" + name) for x in sums), len(translate_models.ALL_DIRS), name)
 
     def test_glued_sentences_are_parted_also_in_capitals(self):
         cue = {"start": 0, "end": 1000, "text": "THE RESULT WAS FINE.WHY ASK? SEE WWW.EXAMPLE.COM IN THE U.S.A"}
@@ -215,6 +226,27 @@ class Pairs(unittest.TestCase):
         self.assertIn("fine. why", text)
         self.assertIn("example.com", text)
         self.assertIn("u.s.a", text)
+
+    def test_the_target_token_goes_before_the_pieces_as_one_token(self):
+        seen = []
+
+        class Pieces:
+            def encode(self, t, out_type):
+                return t.split()
+
+            def decode(self, h):
+                return " ".join(h)
+
+        class Model:
+            def translate_batch(self, batch, **kw):
+                seen.extend(batch)
+                return [type("R", (), {"hypotheses": [["x"]]}) for _ in batch]
+
+        model = te.Marian.__new__(te.Marian)
+        model.model, model.source, model.target = Model(), Pieces(), Pieces()
+        model(["a b"], token=">>nld<<")
+        model(["a b"])
+        self.assertEqual(seen, [[">>nld<<", "a", "b", "</s>"], ["a", "b", "</s>"]])
 
 
 if __name__ == "__main__":

@@ -67,8 +67,8 @@ if [ "$TRANSLATE" -eq 1 ]; then
         exit 1
     fi
     TRANSLATE_SUMS="$(realpath "$TRANSLATE_SUMS")"
-    # Only names of the shape ./opus-xx-yy/file: the list decides what is copied where.
-    if command grep -v -E '^[0-9a-f]{64}  \./opus-[a-z]+-[a-z]+/[A-Za-z0-9_]+\.[a-z]+$' "$TRANSLATE_SUMS" >&2; then
+    # Only names of the shape ./directory/file, no dots or slashes to climb out with: the list decides what is copied where.
+    if command grep -v -E '^[0-9a-f]{64}  \./[a-z0-9][a-z0-9_-]*/[A-Za-z0-9_]+\.[a-z]+$' "$TRANSLATE_SUMS" >&2; then
         echo "install-align.sh: unexpected line(s) in $TRANSLATE_SUMS (shown above)." >&2
         exit 1
     fi

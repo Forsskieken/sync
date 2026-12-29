@@ -663,8 +663,11 @@ Xeon). No GPU, no cloud service, and no subtitle text in any log.
 **Install the models.** They are not in git (1.6 GB). Convert each
 `Helsinki-NLP/opus-mt-*` model once with `ct2-transformers-converter
 --quantization int8` into one folder per model (`opus-en-nl`, ...), with
-`source.spm` and `target.spm` copied along; `translate-models.sha256` lists the
-folders and files expected. Then, on the machine of the web service, as the user
+`source.spm` and `target.spm` copied along. Which folder translates which pair of
+languages is the table in `translate_models.py` (with, for a model that knows
+several target languages, the token such as `>>nld<<`);
+`translate-models.sha256` lists the folders and files expected. To take another
+model, change those two, under a new folder name. Then, on the machine of the web service, as the user
 that owns the install:
 
 ```bash

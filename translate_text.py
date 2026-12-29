@@ -17,6 +17,7 @@ from collections import Counter
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import textlang
+from translate_models import ALL_DIRS, model_dirs  # noqa: F401 - the table is its own file
 
 MODEL = "opus-mt"
 # Part of the key of kept results: raise it when a change here or in the engine gives another
@@ -25,25 +26,6 @@ VERSION = 1
 
 SOURCES = ("eng", "swe", "nor", "dan", "fin", "deu", "fra", "spa")
 TARGETS = ("nld", "eng")
-_SHORT = {"eng": "en", "swe": "sv", "nor": "no", "dan": "da", "fin": "fi", "deu": "de", "fra": "fr", "spa": "es", "nld": "nl"}
-# Danish and French have no good direct model to Dutch: by way of English.
-_VIA_ENGLISH = ("dan", "fra")
-
-
-def model_dirs(source: str, target: str) -> Optional[Tuple[str, ...]]:
-    """The model directories to run one after the other, or None for a pair that is not offered."""
-    if source not in SOURCES or target not in TARGETS or source == target:
-        return None
-    s, t = _SHORT[source], _SHORT[target]
-    if target == "nld" and source in _VIA_ENGLISH:
-        return (f"opus-{s}-en", "opus-en-nl")
-    if target == "eng" and source == "nor":
-        return ("opus-gmq-en",)          # the model for the Germanic languages of the north
-    return (f"opus-{s}-{t}",)
-
-
-ALL_DIRS = tuple(sorted({d for s in SOURCES for t in TARGETS for d in model_dirs(s, t) or ()}))
-
 LINE_CHARS = 42
 CPS = 17
 GAP_MS, MIN_MS, MAX_CUE_MS = 80, 1000, 7000

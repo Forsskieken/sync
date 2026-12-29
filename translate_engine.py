@@ -8,16 +8,20 @@ also while the models load (that is how the worker notices a client that left),
 Nothing on stderr ever holds subtitle text.
 """
 
+import functools
 import json
 import sys
 import threading
 from pathlib import Path
 from typing import Callable, List, Sequence
 
+import translate_models
 import translate_text as tt
 
 SUBDIR = "translate"            # under the model directory of the worker
-FILES = ("model.bin", "config.json", "shared_vocabulary.json", "source.spm", "target.spm")
+# What every model has. The vocabulary files differ per model (one shared, or two); they are
+# checked through SHA256SUMS like the rest.
+FILES = ("model.bin", "config.json", "source.spm", "target.spm")
 # The machine of the web service also runs Jellyfin: never more than this, whatever the worker may use.
 MAX_THREADS = 4
 BATCH_UNITS = 40                # sentences per batch: the grain of the progress and of what is kept
@@ -37,14 +41,17 @@ class Marian:
         self.source, self.target = (sentencepiece.SentencePieceProcessor(model_file=str(path / f"{n}.spm"))
                                     for n in ("source", "target"))
 
-    def __call__(self, texts: Sequence[str], n: int = 1) -> List[List[str]]:
-        """The n best translations of every sentence."""
+    def __call__(self, texts: Sequence[str], n: int = 1, token: str = "") -> List[List[str]]:
+        """The n best translations of every sentence. token: the target language, for a model
+        that knows several."""
         if not texts:
             return []
         # The values of the measurement (docs/vertaal-meting-2026-12.md); the small penalty
         # stops the model from repeating itself.
         results = self.model.translate_batch(
-            [self.source.encode(t, out_type=str) + ["</s>"] for t in texts], beam_size=max(4, n),
+            # added as a token of its own: sentencepiece would cut ">>nld<<" to pieces
+            [([token] if token else []) + self.source.encode(t, out_type=str) + ["</s>"] for t in texts],
+            beam_size=max(4, n),
             num_hypotheses=n, max_batch_size=1500, batch_type="tokens", repetition_penalty=1.1,
             max_decoding_length=200)
         return [[self.target.decode(h) for h in r.hypotheses] for r in results]
@@ -141,8 +148,12 @@ def main(job: dict, models: Path, threads: int) -> int:
     threading.Thread(target=heartbeat, daemon=True).start()
     try:
         threads = max(1, min(MAX_THREADS, threads))
-        dirs = tt.model_dirs(job["source"], job["target"])
-        chain = Chain([Marian(models / SUBDIR / d, threads) for d in dirs])
+        loaded, steps = {}, []
+        for step in translate_models.steps(job["source"], job["target"]):
+            if step.dir not in loaded:          # one model may do both steps
+                loaded[step.dir] = Marian(models / SUBDIR / step.dir, threads)
+            steps.append(functools.partial(loaded[step.dir], token=step.token))
+        chain = Chain(steps)
         final = run(job, chain, emit, beat)
     except Exception as e:  # noqa: BLE001 - the worker needs a last line it can pass on
         # only the kind of error: a message could quote the text that was being translated
