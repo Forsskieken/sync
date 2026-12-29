@@ -1642,6 +1642,9 @@ const isPlacing = it => it.state === 'running' || (it.state === 'waiting' && it.
   && it.waiting_reason !== 'missing' && it.waiting_reason !== 'unknown');
 
 function queueText(it){
+  // The work is done, Jellyfin has yet to show it; for a new file that takes it a minute or so.
+  if(it.state === 'running' && (it.renamed_from || it.percent === 100))
+    return 'De ondertitel zit erin. Nog even wachten tot Jellyfin dat toont' + (it.renamed_from ? ' (hoogstens enkele minuten)…' : '…');
   if(it.state === 'running') return PLACING + (it.percent === null ? '' : ` ${it.percent} %`);
   if(it.state === 'done') return `Klaar: kies '${it.track_name}'` + (it.verified ? '' : ' (Jellyfin toont het pas na een scan)');
   if(it.state === 'failed') return `De ondertitel kon niet geplaatst worden: ${it.error}`;

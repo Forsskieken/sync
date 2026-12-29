@@ -296,10 +296,11 @@ class SyncHtml(unittest.TestCase):
                   "S.queueStates['%s']='%s';loadQueue();},2500);")
         item = {"id": "a" * 16, "video": VIDEO, "renamed_from": old, "key": "eng|0|0", "name": "S01E01", "state": "running",
                 "percent": 50, "now": True, "waiting_reason": None, "error": None}
-        look = "({f:S.file,o:S.opened,u:S.unsaved.map(u=>u.video),line:document.querySelector('#btnLine').textContent})"
+        look = "({f:S.file,o:S.opened,u:S.unsaved.map(u=>u.video),q:document.querySelector('#queue').textContent})"
         r = self.run_page(script % (old, old, item["id"], "waiting"), wait=6000, pending=[[], [item]], extra=look)
         self.assertEqual(r["errs"], [])
         self.assertEqual((r["extra"]["f"], r["extra"]["o"], r["extra"]["u"]), (VIDEO, VIDEO, [VIDEO, "/x"]))
+        self.assertIn("wachten tot Jellyfin", r["extra"]["q"])
         # an item this page did not see running says nothing about a new file of that name
         r = self.run_page(script % (old, old, "other", "waiting"), wait=6000, pending=[[], [{**item, "state": "done", "finished": 1,
                           "age_s": 5000, "track_name": "x", "verified": True}]], extra=look)

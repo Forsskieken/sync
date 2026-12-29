@@ -118,7 +118,7 @@ class Config:
     item_retry_s: float = 5.0       # a new Refresh this often until the times are right
     time_tol_ms: int = 50
     rename_wait_s: float = 150.0    # a converted video: Jellyfin collects changes for 60 s, then scans the folder
-    rename_poll_s: float = 10.0     # each look reads the whole list of items
+    rename_poll_s: float = 3.0
 
 
 def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]) -> Optional[int]:
@@ -287,24 +287,46 @@ async def item_id_for_video(jf: Jellyfin, video: str, cfg: Config, now: Callable
     return None
 
 
+RESCAN_MAX = 200         # items in a folder that is looked at again right away
+
+
 async def video_renamed(jf: Jellyfin, old: str, new: str, cfg: Config) -> Optional[str]:
     """A video was converted: to Jellyfin that is one file gone and another one there. Tells it
     which (the call Sonarr and Radarr use) and waits until it has an item for the new one.
-    Returns that item, or None when it does not in time: its next scan finds it."""
-    item = await item_id_for_video(jf, old, cfg)
-    if item:
-        d = await jf.call("GET", "/Items", params={"ids": item, "fields": "Path"}) or {}
-        path = next((i.get("Path") for i in d.get("Items") or []), None)
-        if path:
-            # Jellyfin's own spelling of the path; only the extension differs
-            theirs = path[:len(path) - len(Path(old).suffix)] + Path(new).suffix
-            await jf.call("POST", "/Library/Media/Updated", body={"Updates": [
-                {"Path": theirs, "UpdateType": "Created"}, {"Path": path, "UpdateType": "Deleted"}]})
+    Returns that item, or None when it does not in time: its next scan finds it.
+
+    Looks in the folder of the old item, not in the list of everything as item_id_for_video
+    does: that list takes seconds, and together the looks took two minutes (measured 2026-12-29)."""
+    began = time.monotonic()
+    old_id = await item_id_for_video(jf, old, cfg)
+    d = await jf.call("GET", "/Items", params={"ids": old_id, "fields": "Path,ParentId"}) if old_id else None
+    item = next(iter((d or {}).get("Items") or []), {})
+    path, folder = item.get("Path"), str(item.get("ParentId") or "")
+    if not path or not ID_RE.match(folder):
+        return await item_id_for_video(jf, new, cfg)
+    # Jellyfin's own spelling of the path; only the extension differs
+    theirs = path[:len(path) - len(Path(old).suffix)] + Path(new).suffix
+    await jf.call("POST", "/Library/Media/Updated", body={"Updates": [
+        {"Path": theirs, "UpdateType": "Created"}, {"Path": path, "UpdateType": "Deleted"}]})
+
+    async def in_folder() -> list:
+        d = await jf.call("GET", "/Items", params={"parentId": folder, "fields": "Path", "enableImages": "false"})
+        return (d or {}).get("Items") or []
+
+    # That call is only acted on after a minute. A season, or a film in a folder of its own, is
+    # small enough to look at now; the folder of a film can also be the whole library.
+    beside = await in_folder()
+    if len(beside) <= RESCAN_MAX and not any(i.get("IsFolder") for i in beside):
+        await refresh_metadata(jf, folder)
     waited = 0.0
     while True:
-        found = await item_id_for_video(jf, new, cfg)
-        if found or waited >= cfg.rename_wait_s:
+        found = next((i.get("Id") for i in await in_folder() if i.get("Path") == theirs), None)
+        if found:
+            _ids[new] = found
+            log.info("converted video: Jellyfin has it after %.0f s", time.monotonic() - began)
             return found
+        if waited >= cfg.rename_wait_s:
+            return None
         await jf.sleep(cfg.rename_poll_s)
         waited += cfg.rename_poll_s
 

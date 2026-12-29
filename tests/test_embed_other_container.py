@@ -97,8 +97,8 @@ class Convert(SyncApp):
     def test_jellyfin_is_told_and_the_loose_files_are_hidden(self):
         self.make_mp4()
         source = self.saved()
-        old = {"Id": "aaa", "Path": str(self.video)}
-        new = {"Id": "bbb", "Path": str(self.mkv), "MediaSources": [{"Id": "src", "MediaStreams": [
+        old = {"Id": "aaa", "Path": str(self.video), "ParentId": "5ea50", "Type": "Episode"}
+        new = {**old, "Id": "bbb", "Path": str(self.mkv), "MediaSources": [{"Id": "src", "MediaStreams": [
             {"Type": "Subtitle", "Index": 1, "Language": "eng", "Codec": "subrip", "IsExternal": False}]}]}
         self.jf.items = [old]
         self.jf.on_update = lambda: self.jf.items.__setitem__(0, new)
@@ -108,9 +108,20 @@ class Convert(SyncApp):
         self.finish()
         self.assertEqual(self.jf.updates, [[{"Path": str(self.mkv), "UpdateType": "Created"},
                                             {"Path": str(self.video), "UpdateType": "Deleted"}]])
+        self.assertIn("/Items/5ea50/Refresh", [p for m, p, _ in self.jf.requests if m == "POST"])
         self.assertTrue(self.item()["verified"])
         self.assertFalse(self.synced.exists())
         self.assertTrue((self.media / "ep.SYNCED.en.srt.bak").exists())
+
+    def test_a_folder_that_holds_a_library_is_not_refreshed(self):
+        self.make_mp4()
+        source = self.saved()
+        self.jf.items = [{"Id": "aaa", "Path": str(self.video), "ParentId": "f01de", "Type": "Movie"},
+                         {"Id": "bbb", "Path": "/x", "IsFolder": True}]
+        self.assertEqual(self.embed(source).status_code, 200)
+        self.finish()
+        self.assertEqual((self.item()["state"], self.item()["verified"], len(self.jf.updates)), ("done", False, 1))
+        self.assertNotIn("/Items/f01de/Refresh", [p for m, p, _ in self.jf.requests if m == "POST"])
 
     def test_what_is_noted_about_auto_goes_along(self):
         self.make_mp4()

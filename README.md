@@ -322,8 +322,9 @@ Embedding rules:
 - **A video that is no MKV** is converted: same name, `.mkv`, picture and sound
   copied as they are, subtitle tracks of its own kept, `SYNCED` added. The checks
   are those of every mux; only then the old file is removed. It is refused when an
-  `.mkv` of that name is there already. Jellyfin sees a new file: it is told, and
-  the queue waits up to 2.5 minutes for it. The page goes on with the new file.
+  `.mkv` of that name is there already. To Jellyfin it is a new file: it has
+  to look at the folder again right away (not for a folder with a whole library in
+  it: that takes it a minute), and the queue waits up to 2.5 minutes for it. The page goes on with the new file.
 - With two tracks of one language of which this tool wrote one, that one is replaced.
 - Replacing an ASS/SSA track always asks for confirmation: its styling is lost.
 - **An MKV that a Jellyfin session is playing is never replaced.** The same check
