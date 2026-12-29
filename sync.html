@@ -1567,7 +1567,7 @@ async function doEmbed(confirmAss){
   const body = requestBody();
   if(confirmAss) body.confirm = 'ass_loss';
   S.embedding = true; updateSaveButton();
-  // The server takes up to 20 s to get the players stopped; show the strip meanwhile.
+  // The server takes up to 40 s to get the players stopped; show the strip meanwhile.
   const early = setTimeout(loadQueue, 1000);
   try{
     const d = await api('/api/embed/now', {method:'POST', headers:{'Content-Type':'application/json'},

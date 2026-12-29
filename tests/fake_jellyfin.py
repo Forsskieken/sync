@@ -14,6 +14,7 @@ class FakeJellyfin:
         self.items = []             # [{"Id", "Path", "MediaStreams", "MediaSources"}]
         self.stops = []             # session ids that were told to stop
         self.messages = []          # (session id, body) of DisplayMessage
+        self.deaf_stops = 0         # so many Stops go to another tab of the browser first
         self.updates = []           # what /Library/Media/Updated was told
         self.on_update = lambda: None
         self.obeys_stop = True      # False: the client ignores Stop
@@ -52,7 +53,8 @@ class FakeJellyfin:
                 parts = path.strip("/").split("/")
                 if parts[0] == "Sessions" and parts[-1] == "Stop":
                     outer.stops.append(parts[1])
-                    for s in outer.sessions if outer.obeys_stop and isinstance(outer.sessions, list) else []:
+                    deaf = len(outer.stops) <= outer.deaf_stops
+                    for s in outer.sessions if outer.obeys_stop and not deaf and isinstance(outer.sessions, list) else []:
                         if s.get("Id") == parts[1]:
                             s.pop("NowPlayingItem", None)
                 elif parts[0] == "Sessions" and parts[-1] == "Message":

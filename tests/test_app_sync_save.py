@@ -57,6 +57,16 @@ class Save(SyncApp):
         self.assertIn("save: ep.SYNCED.en.srt (opened: embedded track 1), 6 cues, net +1000 ms from cue 1",
                       "\n".join(logs.output))
 
+    def test_a_stop_that_went_to_another_tab_is_repeated(self):
+        self.make_video(("eng", "English", CUES))
+        self.extract(1)
+        self.jf.sessions = playing(self.video) + playing(self.media / "other.mkv", sid="s2")
+        self.jf.deaf_stops = 1
+        with mock.patch.object(appmod.player, "Config", lambda **kw: _Config(embed_stop_wait_s=6, **kw)):
+            r = self.save({"track_id": 1}, moved(1000))
+        self.assertEqual(r.json()["stop"], "stopped", r.text)
+        self.assertEqual(self.jf.stops, [self.jf.sessions[0]["Id"]] * 2)      # and never the other one
+
     def test_saving_stops_only_who_plays_this_file(self):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
@@ -323,10 +333,11 @@ class EmbedNow(SyncApp):
         self.assertEqual(self.jf.messages, [])
         listed = self.client.get("/api/pending").json()["items"][0]
         self.assertEqual((listed["now"], listed["stop_failed"], listed["waiting_reason"]), (True, True, "playing"))
+        asked = len(self.jf.stops)
         self.jf.sessions = []                            # the user stops it: no two minutes of grace
         self.finish()
         self.assertEqual(self.item()["state"], "done")
-        self.assertEqual(len(self.jf.stops), 1)
+        self.assertEqual(len(self.jf.stops), asked)
 
     def test_jellyfin_away_muxes_nothing(self):
         source = self.saved()

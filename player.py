@@ -112,7 +112,7 @@ class Config:
     stream_wait_s: float = 15.0     # how long the server gets to see the subtitle
     position_tolerance_ms: int = 10_000
     stop_wait_s: float = 10.0
-    embed_stop_wait_s: float = 20.0  # how long "Opslaan" and "Inbedden" wait for the players of that file to be gone
+    embed_stop_wait_s: float = 40.0  # longer than the 30 s between two signs of life of a browser tab; how long "Opslaan" and "Inbedden" wait for the players of that file to be gone
     loading_margin_ms: int = 5000    # on top of verify_s: how far a reloading player may lag, see _verify
     item_timeout_s: float = 75.0    # longer than the 60 s of Jellyfin's file watcher, see refresh_item
     item_retry_s: float = 5.0       # a new Refresh this often until the times are right
@@ -381,7 +381,12 @@ async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> d
     """Stops the sessions that play one file and waits until Jellyfin no longer says so.
 
     `look` is inuse.players bound to that file: nothing that plays something else is ever in
-    its answer, and it is asked right before the Stop. Returns {"stop": "none"|"stopped"|
+    its answer, and it is asked right before the Stop.
+
+    The Stop is repeated until it works. Jellyfin sends a command to one connection of a session:
+    the one it heard from last. With Jellyfin open in two tabs of a browser (one session) that is
+    often the tab that plays nothing, and one Stop was lost (measured 2026-12-29). Every tab
+    gives a sign of life each 30 s, so each has its turn. Returns {"stop": "none"|"stopped"|
     "failed"|"unknown", "device", "tell": [ids that can show a message]}."""
     r = await asyncio.to_thread(look)
     if r["state"] != "playing":
@@ -407,9 +412,17 @@ async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> d
         waited += 1
         r = await asyncio.to_thread(look)
         # "unknown" is not "stopped": keep asking
-        if r["state"] == "free" or (r["state"] == "playing"
-                                    and not targets & {str(s.get("Id")) for s in r["sessions"]}):
+        left = targets & {str(s.get("Id")) for s in r.get("sessions") or []}
+        if r["state"] == "free" or (r["state"] == "playing" and not left):
+            log.info("stop: %s stopped after %d s", device, int(waited))
             return {"stop": "stopped", "device": device, "tell": tell}
+        # every other second: the web client drops a second Stop within one second
+        if waited % 2 == 0:
+            for sid in left:
+                try:
+                    await jf.call("POST", f"/Sessions/{sid}/Playing/Stop")
+                except PlayerError as e:
+                    log.warning("stop: again on %s failed: %s", device, e)
     log.warning("stop: %s still plays the file %d s after Stop", device, int(waited))
     return {"stop": "failed", "device": device, "tell": []}
 

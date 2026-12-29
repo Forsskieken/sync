@@ -291,7 +291,7 @@ one**, see below.
 
 1. The request goes into the embedding queue, marked *now* (no grace time).
 2. Every Jellyfin session that plays **this file** gets a Stop. Sessions playing
-   something else are not touched. The server waits up to 20 s until Jellyfin no
+   something else are not touched. The server repeats the Stop, up to 40 s, until Jellyfin no
    longer reports them, and the queue waits a few seconds more before it muxes.
 3. A client that accepts `DisplayMessage` is told on screen what happens, which
    track to pick, and later that it is ready (or that the episode is unchanged).
