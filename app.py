@@ -336,13 +336,13 @@ def _synced_hash(srt: Path) -> Optional[str]:
 
 def _embed_status(video: Path, key: str, srt: Path) -> Tuple[Optional[str], Optional[str]]:
     """(status, error) of the embedding of one SYNCED file, for the list on the page."""
-    if video.suffix.lower() != ".mkv":
-        return "not_mkv", None
     try:
         got = pending.status_for(video, key, _synced_hash(srt))
     except Exception as e:  # noqa: BLE001 - a status in a list must never make the list fail
         log.error("cannot read the embedding queue (%s); the list shows no status for %s", e, srt.name)
         return None, None
+    if not got and video.suffix.lower() != ".mkv":
+        return "not_mkv", None
     status, error = (got["status"], got["error"]) if got else (None, None)
     # "in the MKV" only when it is noted that SYNCED belongs to the video that is there now
     if status == "in_mkv" and syncfiles.release_state(video, srt.name) != "same":
@@ -748,9 +748,29 @@ def _timing_change(before: Optional[Path], cues: List[dict]) -> str:
 
 
 @app.post("/api/sync/save")
-def sync_save(body: SyncSaveBody):
-    """Writes SYNCED (and SYNC when it is missing) and nothing else: no player command and
-    nothing in the embedding queue, so that saving can never disturb what is being watched."""
+async def sync_save(body: SyncSaveBody):
+    """Writes SYNCED, then stops whoever plays this video: a player keeps the times it loaded at
+    the start, so going on would show the old ones (the user's choice, 2026-12-29). Nothing goes
+    in the embedding queue."""
+    video, out = await run_in_threadpool(_save_files, body)
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    try:
+        result = await player.stop_players(jf, lambda: inuse.players(video), player.Config(map_path=_resolved_map))
+        if result["stop"] == "stopped":
+            await player.show_message(jf, result["tell"], TV_SAVED)
+    except Exception as e:  # noqa: BLE001 - the file is written; trouble with a player must not call that a failure
+        log.error("save: stopping the player failed (%s)", type(e).__name__)
+        result = {"stop": "failed", "device": None}
+    if result["stop"] != "none":
+        log.info("save: stop: %s%s", result["stop"], f" ({result['device']})" if result["device"] else "")
+    return {**out, "stop": result["stop"], "device": result["device"]}
+
+
+TV_SAVED = "De ondertitel is opgeslagen. Start opnieuw en kies SYNCED."
+
+
+def _save_files(body: SyncSaveBody) -> Tuple[Path, dict]:
+    """Writes SYNCED (and SYNC when it is missing) and nothing else."""
     opened = _opened(body)
     video, key = opened.video, opened.key
     cues = syncfiles.clamp_to_zero(sorted((c.model_dump() for c in body.cues), key=lambda c: c["start"]))
@@ -792,12 +812,10 @@ def sync_save(body: SyncSaveBody):
     if syncfiles.is_from_auto(video, synced.name):
         pending.hide_auto_later(video, key)
     log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
-    return {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED,
-            "key": syncfiles.key_str(key), "synced_name": synced.name,
-            # only so the page can say that the tv keeps the old times until it loads them again
-            "playing": inuse.playing(video)["state"] == inuse.PLAYING,
-            # a page that was still open reads this field; "off" is what is true for it
-            "embed": {"skipped": "off"}}
+    return video, {"saved": str(synced), "sync": sync, "sync_error": sync_error, "role": syncfiles.SYNCED,
+                   "key": syncfiles.key_str(key), "synced_name": synced.name,
+                   # a page that was still open reads this field; "off" is what is true for it
+                   "embed": {"skipped": "off"}}
 
 
 # ---------------------------------------------------------------- embed now
@@ -807,8 +825,9 @@ def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
     restart between the two then loses nothing, and a full disk stops no playback for nothing."""
     opened = _opened(body)
     video, key = opened.video, opened.key
-    if video.suffix.lower() != ".mkv":
-        raise HTTPException(400, f"{video.name} is geen MKV")
+    # Any other container becomes an MKV on the way (mkv.submit_embed_srt).
+    if video.suffix.lower() != ".mkv" and os.path.lexists(video.with_suffix(".mkv")):
+        raise HTTPException(409, f"er staat al een {video.stem}.mkv naast; die wordt niet overschreven")
     try:
         synced = syncfiles.checked_target(video, syncfiles.synced_path(video, key), ALLOWED_ROOTS)
         # the queue keeps the visible name; the content may be in the hidden file
@@ -854,7 +873,7 @@ def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
 
 @app.post("/api/embed/now")
 async def embed_now(body: EmbedNowBody):
-    """The one route that stops a player, and only because the user tapped "Inbedden"."""
+    """Stops the players of this video, only because the user tapped "Inbedden"."""
     video, item = await run_in_threadpool(_queue_now, body)
     jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
     cfg = player.Config(map_path=_resolved_map)

@@ -167,7 +167,7 @@ def _handler(session):
                     return
                 self.server.saved = True
                 self._send({"saved": SYNCED, "sync": SYNC, "role": "synced", "key": "eng|0|0",
-                            "synced_name": Path(SYNCED).name, "playing": self.server.playing,
+                            "synced_name": Path(SYNCED).name, "stop": self.server.save_stop, "device": "TV",
                             "embed": {"skipped": "off"}})
             elif p == "/api/embed/now":
                 if self.server.after_embed:
@@ -244,7 +244,7 @@ class SyncHtml(unittest.TestCase):
 
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, item_answer=None,
                  subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0, client=None,
-                 stop="stopped", playing=True, budget=None, after_embed=None, duration_ms=None, auto=None,
+                 stop="stopped", save_stop="stopped", budget=None, after_embed=None, duration_ms=None, auto=None,
                  after_auto=None, etags=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
@@ -254,7 +254,7 @@ class SyncHtml(unittest.TestCase):
         srv.loads, srv.etags = 0, list(etags or ['"v1"'])
         srv.posts = []
         srv.align_job = align_job or ALIGN_JOB
-        srv.stop, srv.playing = stop, playing
+        srv.stop, srv.save_stop = stop, save_stop
         srv.saved, srv.subs, srv.tracks, srv.ass_refusals = False, subs, tracks or TRACKS, ass_refusals
         srv.stale_refusals = stale_refusals
         srv.pending = list(pending or [[]])
@@ -289,6 +289,21 @@ class SyncHtml(unittest.TestCase):
         self.assertEqual(r["rows"], len(CUES))
         # HTML-tags horen uit de getoonde tekst.
         self.assertEqual(r["first"], "Eerste")
+
+    def test_a_video_that_becomes_an_mkv_stays_open_under_its_new_name(self):
+        old = VIDEO[:-4] + ".mp4"
+        script = ("setTimeout(()=>{S.file=S.opened='%s';S.unsaved=[{video:'%s'},{video:'/x'}];"
+                  "S.queueStates['%s']='%s';loadQueue();},2500);")
+        item = {"id": "a" * 16, "video": VIDEO, "renamed_from": old, "key": "eng|0|0", "name": "S01E01", "state": "running",
+                "percent": 50, "now": True, "waiting_reason": None, "error": None}
+        look = "({f:S.file,o:S.opened,u:S.unsaved.map(u=>u.video),line:document.querySelector('#btnLine').textContent})"
+        r = self.run_page(script % (old, old, item["id"], "waiting"), wait=6000, pending=[[], [item]], extra=look)
+        self.assertEqual(r["errs"], [])
+        self.assertEqual((r["extra"]["f"], r["extra"]["o"], r["extra"]["u"]), (VIDEO, VIDEO, [VIDEO, "/x"]))
+        # an item this page did not see running says nothing about a new file of that name
+        r = self.run_page(script % (old, old, "other", "waiting"), wait=6000, pending=[[], [{**item, "state": "done", "finished": 1,
+                          "age_s": 5000, "track_name": "x", "verified": True}]], extra=look)
+        self.assertEqual(r["extra"]["f"], old)
 
     def test_a_hidden_auto_is_not_offered_for_conversion(self):
         look = ("(()=>{S.mode='local';S.opened=S.file='/m/a.mp4';S.subOrigin='file';"
@@ -697,7 +712,7 @@ class SyncHtml(unittest.TestCase):
     def paths(self):
         return [p for p, _ in self.posts]
 
-    def test_opslaan_schrijft_alleen_en_laat_de_speler_met_rust(self):
+    def test_opslaan_schrijft_en_zegt_dat_het_kijken_gestopt_is(self):
         r = self.run_page(self.SAVE, wait=8000,
                           extra="({toast:document.querySelector('#toast').textContent,sub:S.subPath,"
                                 "sel:document.querySelector('#subSel').value,ops:S.ops.length,"
@@ -714,11 +729,13 @@ class SyncHtml(unittest.TestCase):
         self.assertNotIn("language", save)
         x = r["extra"]
         self.assertEqual((x["sub"], x["sel"], x["ops"], x["btn"], x["dis"]), (SYNCED, SYNCED, 0, "Opslaan", True))
-        self.assertEqual(x["toast"], "SYNCED opgeslagen · de tv toont de nieuwe tijden pas na opnieuw starten of TV Sync")
+        self.assertEqual(x["toast"], "SYNCED opgeslagen · het kijken is gestopt: start opnieuw en kies SYNCED")
         self.assertFalse(x["emb"])                       # and now Inbedden can be tapped
-        self.assertEqual(x["line"], "Inbedden stopt het kijken en zet SYNCED in de aflevering")
-        r = self.run_page(self.SAVE, wait=8000, playing=False, extra=self.TOAST)
+        self.assertEqual(x["line"], "Inbedden zet SYNCED in de aflevering. Opslaan en Inbedden stoppen het kijken")
+        r = self.run_page(self.SAVE, wait=8000, save_stop="none", extra=self.TOAST)
         self.assertEqual(r["extra"]["toast"], "SYNCED opgeslagen")
+        r = self.run_page(self.SAVE, wait=8000, save_stop="failed", extra=self.TOAST)
+        self.assertIn("stop zelf", r["extra"]["toast"])
 
     def test_de_oude_instellingen_zijn_weg_en_storen_niet(self):
         r = self.run_page("localStorage.setItem('sync.settings',JSON.stringify({refresh:true,embed:true}));"

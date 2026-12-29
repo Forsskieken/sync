@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""/api/sync/save writes SYNCED and disturbs nothing; /api/embed/now is the tap that stops the players of
-that file and queues the embedding. Also the routes around them."""
+"""/api/sync/save writes SYNCED and stops the players of that file; /api/embed/now stops them too
+and queues the embedding. Also the routes around them."""
 import asyncio
 import json
 import sys
@@ -27,12 +27,13 @@ class Save(SyncApp):
     def playing(self):
         self.jf.sessions = playing(self.video)
 
-    def assert_nothing_disturbed(self):
-        self.assertEqual(self.queue_files(), [])
-        self.assertEqual((self.jf.stops, self.jf.messages), ([], []))
-        self.assertEqual([p for m, p, _ in self.jf.requests if m == "POST"], [])     # no player command at all
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(appmod.player, "Config", quick_config)
+        p.start()
+        self.addCleanup(p.stop)
 
-    def test_saving_while_playing_writes_synced_and_disturbs_nothing(self):
+    def test_saving_while_playing_writes_synced_and_stops_the_player(self):
         self.make_video(("eng", "English", CUES))
         self.extract(1)
         self.begin({"track_id": 1})
@@ -45,14 +46,45 @@ class Save(SyncApp):
         synced = self.media / "ep.SYNCED.en.srt"
         d = r.json()
         self.assertEqual((d["saved"], d["role"], d["key"]), (str(synced), "synced", "eng|0|0"))
-        self.assertEqual((d["playing"], d["embed"]), (True, {"skipped": "off"}))
+        self.assertEqual((d["stop"], d["device"], d["embed"]), ("stopped", "TV", {"skipped": "off"}))
+        self.assertEqual(len(self.jf.stops), 1)
+        self.assertEqual([b["Text"] for _, b in self.jf.messages], [appmod.TV_SAVED])
         self.assertEqual(self.cues_of(synced), moved(1000))
         pending.step()
         self.assertEqual(self.video.read_bytes(), before_mkv)
         self.assertEqual(sync.read_bytes(), before_sync)
-        self.assert_nothing_disturbed()
+        self.assertEqual(self.queue_files(), [])
         self.assertIn("save: ep.SYNCED.en.srt (opened: embedded track 1), 6 cues, net +1000 ms from cue 1",
-                      logs.output[-1])
+                      "\n".join(logs.output))
+
+    def test_saving_stops_only_who_plays_this_file(self):
+        self.make_video(("eng", "English", CUES))
+        self.extract(1)
+        self.jf.sessions = playing(self.media / "other.mkv")
+        r = self.save({"track_id": 1}, moved(1000))
+        self.assertEqual((r.json()["stop"], self.jf.stops, self.jf.messages), ("none", [], []))
+
+    def test_a_refused_save_stops_nobody(self):
+        self.make_video(("eng", "English", CUES))
+        self.extract(1)
+        self.playing()
+        self.assertEqual(self.save({"track_id": 1}, []).status_code, 400)
+        self.assertEqual(self.jf.stops, [])
+
+    def test_a_player_that_does_not_stop_does_not_make_the_save_fail(self):
+        self.make_video(("eng", "English", CUES))
+        self.extract(1)
+        self.playing()
+        self.jf.obeys_stop = False
+        r = self.save({"track_id": 1}, moved(1000))
+        self.assertEqual((r.status_code, r.json()["stop"]), (200, "failed"), r.text)
+        with mock.patch.object(appmod.player, "stop_players", side_effect=RuntimeError("x")):
+            r = self.save({"track_id": 1}, moved(1500))
+        self.assertEqual((r.status_code, r.json()["stop"]), (200, "failed"), r.text)
+        with mock.patch.dict("os.environ", {"JELLYFIN_URL": "http://127.0.0.1:1"}):
+            r = self.save({"track_id": 1}, moved(2000))
+        self.assertEqual((r.status_code, r.json()["stop"]), (200, "unknown"), r.text)
+        self.assertEqual(self.cues_of(self.media / "ep.SYNCED.en.srt"), moved(2000))
 
     def test_an_old_page_that_asks_to_embed_is_saved_but_not_embedded(self):
         self.make_video(("eng", "English", CUES))
@@ -62,7 +94,7 @@ class Save(SyncApp):
             r = self.save({"track_id": 1}, moved(1000), embed=True, confirm="ass_loss")
         self.assertEqual(r.status_code, 200, r.text)
         self.assertIn("old page asked to embed", logs.output[0])
-        self.assert_nothing_disturbed()
+        self.assertEqual(self.queue_files(), [])
 
     def test_ass_styling_is_no_question_for_saving(self):
         self.make_video(("eng", "English", CUES), codec="ass")
@@ -387,6 +419,8 @@ class EmbedNow(SyncApp):
         self.assertEqual(r.status_code, 409)             # nothing saved yet
         self.assertIn("eerst opslaan", r.json()["detail"])
         self.save({"track_id": 1}, moved(1000))
+        self.jf.stops.clear()                            # saving did stop it; watching goes on
+        self.jf.sessions = playing(self.video)
         r = self.embed({"track_id": 1})
         self.assertEqual((r.status_code, r.json()["detail"]), (409, {"code": "ass_confirm", "track": 1}))
         self.assertEqual(self.embed({"track_id": 1}, confirm="yes").status_code, 409)

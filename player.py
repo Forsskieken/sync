@@ -26,6 +26,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable, Dict, List, Optional
 
 import httpx
@@ -111,11 +112,13 @@ class Config:
     stream_wait_s: float = 15.0     # how long the server gets to see the subtitle
     position_tolerance_ms: int = 10_000
     stop_wait_s: float = 10.0
-    embed_stop_wait_s: float = 20.0  # how long "Inbedden" waits for the players of that file to be gone
+    embed_stop_wait_s: float = 20.0  # how long "Opslaan" and "Inbedden" wait for the players of that file to be gone
     loading_margin_ms: int = 5000    # on top of verify_s: how far a reloading player may lag, see _verify
     item_timeout_s: float = 75.0    # longer than the 60 s of Jellyfin's file watcher, see refresh_item
     item_retry_s: float = 5.0       # a new Refresh this often until the times are right
     time_tol_ms: int = 50
+    rename_wait_s: float = 150.0    # a converted video: Jellyfin collects changes for 60 s, then scans the folder
+    rename_poll_s: float = 10.0     # each look reads the whole list of items
 
 
 def find_index(streams: List[dict], req: Request, map_path: Callable[[str], str]) -> Optional[int]:
@@ -284,6 +287,28 @@ async def item_id_for_video(jf: Jellyfin, video: str, cfg: Config, now: Callable
     return None
 
 
+async def video_renamed(jf: Jellyfin, old: str, new: str, cfg: Config) -> Optional[str]:
+    """A video was converted: to Jellyfin that is one file gone and another one there. Tells it
+    which (the call Sonarr and Radarr use) and waits until it has an item for the new one.
+    Returns that item, or None when it does not in time: its next scan finds it."""
+    item = await item_id_for_video(jf, old, cfg)
+    if item:
+        d = await jf.call("GET", "/Items", params={"ids": item, "fields": "Path"}) or {}
+        path = next((i.get("Path") for i in d.get("Items") or []), None)
+        if path:
+            # Jellyfin's own spelling of the path; only the extension differs
+            theirs = path[:len(path) - len(Path(old).suffix)] + Path(new).suffix
+            await jf.call("POST", "/Library/Media/Updated", body={"Updates": [
+                {"Path": theirs, "UpdateType": "Created"}, {"Path": path, "UpdateType": "Deleted"}]})
+    waited = 0.0
+    while True:
+        found = await item_id_for_video(jf, new, cfg)
+        if found or waited >= cfg.rename_wait_s:
+            return found
+        await jf.sleep(cfg.rename_poll_s)
+        waited += cfg.rename_poll_s
+
+
 async def _session(jf: Jellyfin, session_id: str) -> Optional[dict]:
     for s in await jf.call("GET", "/Sessions") or []:
         if s.get("Id") == session_id:
@@ -365,7 +390,7 @@ async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> d
     for s in r["sessions"]:
         sid = str(s.get("Id") or "")
         if not ID_RE.match(sid):
-            log.warning("embed: a session with an unusable id plays the file; it cannot be stopped")
+            log.warning("stop: a session with an unusable id plays the file; it cannot be stopped")
             return {"stop": "failed", "device": device, "tell": []}
         targets.add(sid)
         if _supports(s, "DisplayMessage"):
@@ -374,7 +399,7 @@ async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> d
         for sid in targets:
             await jf.call("POST", f"/Sessions/{sid}/Playing/Stop")
     except PlayerError as e:
-        log.warning("embed: stop on %s failed: %s", device, e)
+        log.warning("stop: %s failed: %s", device, e)
         return {"stop": "failed", "device": device, "tell": []}
     waited = 0.0
     while waited < cfg.embed_stop_wait_s:
@@ -385,7 +410,7 @@ async def stop_players(jf: Jellyfin, look: Callable[[], dict], cfg: Config) -> d
         if r["state"] == "free" or (r["state"] == "playing"
                                     and not targets & {str(s.get("Id")) for s in r["sessions"]}):
             return {"stop": "stopped", "device": device, "tell": tell}
-    log.warning("embed: %s still plays the file %d s after Stop", device, int(waited))
+    log.warning("stop: %s still plays the file %d s after Stop", device, int(waited))
     return {"stop": "failed", "device": device, "tell": []}
 
 

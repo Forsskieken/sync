@@ -278,14 +278,16 @@ bring them back.
 
 ### Saving and embedding are two steps
 
-**Opslaan** writes `SYNCED` (and `SYNC` once) and has Jellyfin re-read the item.
-No command goes to any player and nothing is put in the MKV. When something is
-playing the file, the page says that the TV shows the new times only after it is
-started again, or after **TV Sync**.
+**Opslaan** writes `SYNCED` (and `SYNC` once), stops every player of **this file**
+and has Jellyfin re-read the item. A player keeps the times it loaded at the start,
+so it has to start again anyway; the TV and the page say so. A save that is refused
+stops nothing, and a player that does not stop does not undo the save. Nothing is
+put in the video.
 
 **Inbedden** puts the saved `SYNCED` into the video. It can be tapped when there
-is a `SYNCED` for the open subtitle, the video is an MKV and nothing is unsaved;
-otherwise the line under the buttons says why not.
+is a `SYNCED` for the open subtitle and nothing is unsaved; otherwise the line
+under the buttons says why not. A video that is **no MKV (MP4, AVI, ...) becomes
+one**, see below.
 
 1. The request goes into the embedding queue, marked *now* (no grace time).
 2. Every Jellyfin session that plays **this file** gets a Stop. Sessions playing
@@ -297,8 +299,8 @@ otherwise the line under the buttons says why not.
    hand, after which the work goes on by itself. When Jellyfin cannot be reached,
    it waits too.
 
-Only that tap ever stops a player: the queue itself never does, not after a
-restart and not on a retry. The page shows the progress under the buttons; the
+Only a tap on Opslaan or Inbedden ever stops a player: the queue itself never does,
+not after a restart and not on a retry. The page shows the progress under the buttons; the
 message that it is ready goes away by itself, a failure stays until *OK*.
 
 Embedding rules:
@@ -317,6 +319,12 @@ Embedding rules:
   convert button names its tracks that way). When there is no other copy to
   start from, it is kept as `...<flags>.unsure.mkvtrack.orig` before it is
   replaced, and the page says that it is not certain to be the original.
+- **A video that is no MKV** is converted: same name, `.mkv`, picture and sound
+  copied as they are, subtitle tracks of its own kept, `SYNCED` added. The checks
+  are those of every mux; only then the old file is removed. It is refused when an
+  `.mkv` of that name is there already. Jellyfin sees a new file: it is told, and
+  the queue waits up to 2.5 minutes for it. The page goes on with the new file.
+- With two tracks of one language of which this tool wrote one, that one is replaced.
 - Replacing an ASS/SSA track always asks for confirmation: its styling is lost.
 - **An MKV that a Jellyfin session is playing is never replaced.** The same check
   runs inside the mux, before it starts and again just before the file is
@@ -418,8 +426,7 @@ lists ignore `.orig` files.
 
 **Embedding.** *Inbedden* puts the saved srt into the MKV as a track (replacing the track
 with the same language and flags, otherwise adding one), through the same checked, atomic
-mux as everywhere else; the srt stays. AVI and MP4 are not touched (embedding there means
-renaming the video); use the convert button.
+mux as everywhere else; the srt stays. An AVI or MP4 becomes an MKV on the way.
 
 **Two methods.** *Per cue* (the default) searches a window around each cue. *Whole
 episode* (`method: "global"`) writes the whole episode out once with faster-whisper

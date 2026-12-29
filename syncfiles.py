@@ -429,6 +429,18 @@ def _note(video: Path, name: str, value) -> None:
         os.replace(tmp, path)
 
 
+def video_renamed(old: Path, new: Path) -> None:
+    """Converted to MKV: what is noted about the video goes along under its new name. Never
+    fails: without the notes the page only says less about these files."""
+    try:
+        with _records_lock:
+            os.replace(_records_path(old), _records_path(new))
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        log.error("cannot take the notes of %s along to %s (%s)", old.name, new.name, e)
+
+
 def note_release(video: Path, name: str) -> None:
     """`name` (a file next to the video, or "added:<key>") belongs to the video as it is now.
     Never fails: without a note nothing is claimed about that file."""

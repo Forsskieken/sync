@@ -1006,7 +1006,7 @@ async function loadSub(value){
 // dat mag deze lijst niet laten wachten (blueprint §5).
 const ROLE_ORDER = {original:0, auto:1, sync:2, synced:3};
 const EMBED_TXT = {in_mkv:'in de MKV', waiting:'wacht op de MKV', running:'wordt in de MKV gezet',
-  failed:'niet in de MKV', cancelled:'niet in de MKV', not_mkv:'geen MKV', unknown:'niet zeker of het in de MKV zit'};
+  failed:'niet in de MKV', cancelled:'niet in de MKV', not_mkv:'nog niet in de video', unknown:'niet zeker of het in de MKV zit'};
 const STALE_TXT = 'hoort bij een vorige versie van de video';
 
 function srtText(s, subs){
@@ -1379,8 +1379,12 @@ function syncedName(){
   const meta = S.subOrigin === 'embedded' ? S.trackInfo : S.subMeta;
   return !S.subLangChoice && meta ? meta.synced_name || null : null;
 }
-// The tracks embedding would replace (same rule as mkv.embed_plan on the server).
-const matching = () => S.subTracks.filter(t => t.editable !== false && t.key === currentKey());
+// The tracks embedding would replace (same rule as mkv._tracks_for_key on the server).
+function matching(){
+  const same = S.subTracks.filter(t => t.editable !== false && t.key === currentKey());
+  const own = same.filter(t => t.own);
+  return same.length > 1 && own.length === 1 ? own : same;
+}
 function needsAss(){
   if(S.assForced) return true;
   const m = matching();
@@ -1400,7 +1404,6 @@ function syncedEntry(){
 }
 // Why Inbedden is grey, or '' when it can be tapped.
 function embedBlock(){
-  if(!isMkvFile()) return 'geen MKV';
   if(!currentKey()) return 'kies eerst een taal';
   // With the subtitle from the audio open, an older SYNCED would go into the video.
   if(S.dirty || autoOpened()) return 'eerst opslaan';
@@ -1457,8 +1460,8 @@ function updateSaveButton(){
     : S.assStage === 1 ? 'ASS-opmaak gaat verloren in de MKV — tik nog eens'
     : S.assStage === 2 ? 'ASS-opmaak gaat voorgoed verloren. Zeker? tik nog eens'
     : why ? `Inbedden: ${why}`
-    : playing ? 'Inbedden stopt het kijken en zet SYNCED in de aflevering'
-    : 'Inbedden zet SYNCED in de aflevering; speelt ze, dan stopt het kijken';
+    : (isMkvFile() ? 'Inbedden zet SYNCED in de aflevering' : 'Inbedden maakt er een MKV van, met SYNCED erin')
+      + (playing ? '. Opslaan en Inbedden stoppen het kijken' : '');
 }
 
 const baseName = path => path.split('/').pop();
@@ -1540,7 +1543,9 @@ async function doSave(){
     refreshList();
     // Jellyfin re-reads the file; the player is left alone.
     const itemOk = await refreshItem('srt', d.saved, null);
-    const later = d.playing ? ' · de tv toont de nieuwe tijden pas na opnieuw starten of TV Sync' : '';
+    const later = {stopped:' · het kijken is gestopt: start opnieuw en kies SYNCED',
+      failed:' · stoppen lukte niet: stop zelf en start opnieuw',
+      unknown:' · Jellyfin is onbereikbaar: speelt er iets, start het dan opnieuw'}[d.stop] || '';
     // Do not push a red message about Jellyfin away at once.
     if(itemOk) toast('SYNCED opgeslagen' + later + noSync, noSync ? 'err' : 'ok', noSync || later ? 8000 : 3000);
     else if(noSync) toast('SYNCED opgeslagen' + noSync, 'err', 8000);
@@ -1694,6 +1699,18 @@ async function cancelTap(id){
   refreshList();
 }
 
+// The open video has become an MKV: go on with that one, everything that is open stays open.
+async function followRename(from, to){
+  S.file = to;
+  if(S.unsaved.some(u => u.video === from)) writeUnsaved(S.unsaved.map(u => u.video === from ? {...u, video:to} : u));
+  if(S.opened === from){
+    S.opened = to;
+    await browse($('#browsePath').value);
+    S.selected = to; paintList();
+  }
+  await refreshList();
+}
+
 async function loadQueue(){
   clearTimeout(S.queueTimer);
   let again = 30000;           // also after an error: a restart of the service passes by itself
@@ -1702,6 +1719,9 @@ async function loadQueue(){
     S.queue = d.items || [];
     S.queue.forEach(it => {
       const before = S.queueStates[it.id];
+      // Only when this page saw it happen: an older item says nothing about a new file of that name.
+      if((before === 'waiting' || before === 'running') && it.renamed_from && it.renamed_from === S.file)
+        followRename(it.renamed_from, it.video);
       if((before === 'waiting' || before === 'running') && (it.state === 'done' || it.state === 'failed')
           && it.video === S.file) refreshList();
       S.queueStates[it.id] = it.state;

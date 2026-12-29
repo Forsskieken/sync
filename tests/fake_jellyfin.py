@@ -14,6 +14,8 @@ class FakeJellyfin:
         self.items = []             # [{"Id", "Path", "MediaStreams", "MediaSources"}]
         self.stops = []             # session ids that were told to stop
         self.messages = []          # (session id, body) of DisplayMessage
+        self.updates = []           # what /Library/Media/Updated was told
+        self.on_update = lambda: None
         self.obeys_stop = True      # False: the client ignores Stop
         self.subtitle_text = lambda: ""
         outer = self
@@ -55,6 +57,9 @@ class FakeJellyfin:
                             s.pop("NowPlayingItem", None)
                 elif parts[0] == "Sessions" and parts[-1] == "Message":
                     outer.messages.append((parts[1], json.loads(body)))
+                elif path == "/Library/Media/Updated":
+                    outer.updates.append(json.loads(body)["Updates"])
+                    outer.on_update()
                 self.send_response(204)
                 self.end_headers()
 

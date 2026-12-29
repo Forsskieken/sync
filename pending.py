@@ -7,6 +7,9 @@ user is waiting. Items without the mark (from before there was a button) wait as
 This module never stops a player: that is done once, by the request of that tap, so that a
 restart or a retry can never stop anything.
 
+A video that is no MKV becomes one: from then on the item is about the new file, under the
+same id, with the old path in renamed_from.
+
 One item per video and subtitle key, as a JSON file under $STATE_DIRECTORY/pending/ (not
 under CACHE_DIR: that one is emptied every night). No cues in it: the SYNCED file next to
 the video is the content. synced_path is always its visible name; after a checked embedding
@@ -153,6 +156,8 @@ def _complete(item: dict) -> dict:
     for field in ("free_since", "started", "finished"):
         if not isinstance(item.get(field), (int, float, type(None))):
             item.pop(field, None)
+    if not isinstance(item.get("renamed_from"), (str, type(None))):
+        item.pop("renamed_from")
     for field in ("now", "stop_failed"):
         if not isinstance(item.get(field), bool):
             item.pop(field, None)
@@ -218,13 +223,19 @@ def _fresh(item_id: str, video: str, key: str, synced_path: str, sha256: Optiona
             "waiting_reason": None, "seen_playing": False, "free_since": None, "attempts": 0,
             "job": None, "started": None, "error": None, "name": Path(video).stem, "track_name": None,
             "replaced": None, "verified": None, "finished": None, "notified": None,
-            "now": False, "stop_failed": False, "tv": []}
+            "now": False, "stop_failed": False, "tv": [], "renamed_from": None}
 
 
 # ---------------------------------------------------------------- the outside
 
+def _as_mkv(video: Path) -> Path:
+    """What the video is called once it is an MKV."""
+    return video if video.suffix.lower() == ".mkv" else video.with_suffix(".mkv")
+
+
 def item_id(video, key: str) -> str:
-    return hashlib.sha1(f"{os.path.realpath(video)}\0{key}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
+    """The same for a video and for the MKV it is converted to: the item outlives the change."""
+    return hashlib.sha1(f"{_as_mkv(Path(os.path.realpath(video)))}\0{key}".encode("utf-8", "surrogateescape")).hexdigest()[:16]
 
 
 def track_name(old_name: Optional[str], lang3: str) -> str:
@@ -248,6 +259,8 @@ def enqueue(video: Path, key: str, synced_path: Path, sha256: str, ass_ok: bool 
         # not the user saves again. A running item only learns the new content; the worker
         # sees the difference after the mux.
         item.update(sha256=sha256, synced_path=str(synced_path), ass_ok=item["ass_ok"] or ass_ok)
+        if item["state"] == WAITING:
+            item["video"] = os.path.realpath(video)     # the user may have put another one there
         if now:
             # free_since again from scratch: it may be from before the playback that is about
             # to be stopped.
@@ -287,7 +300,7 @@ def list_items(since_hours: float = 24) -> List[dict]:
             age = None if item["finished"] is None else max(0, round(now - item["finished"]))
             out.append({**{k: item[k] for k in ("id", "video", "key", "name", "state", "error", "track_name",
                                                 "replaced", "verified", "finished", "waiting_for",
-                                                "waiting_reason", "job", "created", "now", "stop_failed")},
+                                                "waiting_reason", "job", "created", "now", "stop_failed", "renamed_from")},
                         "eta_s": eta, "age_s": age})
     return sorted(out, key=lambda i: i["created"])
 
@@ -297,7 +310,8 @@ def status_for(video: Path, key: str, synced_sha: Optional[str]) -> Optional[dic
     SYNCED file as it is now, or None when the queue knows nothing about it."""
     with _lock:
         item = _load(item_id(video, key))
-    if item is None:
+    # The id is shared by X.mp4 and X.mkv, and both may be there.
+    if item is None or (item["video"] and item["video"] != os.path.realpath(video)):
         return None
     if item["state"] == DONE:
         if synced_sha and item["embedded_sha256"] == synced_sha:
@@ -466,6 +480,9 @@ def _wait(item: dict) -> None:
     if video is None or str(video) != item["video"]:
         _fail(iid, "de video ligt buiten de toegelaten mappen of is een symlink geworden")
         return
+    if item["started"] and not os.path.lexists(video) and _as_mkv(video).is_file():
+        # The service stopped right after the conversion. Embedding once more replaces the track.
+        video = _converted(iid, video, _as_mkv(video))
     if not video.is_file():
         mkv.tidy(video.parent, _cfg["cache_dir"])     # a replacement may have been cut off
     state = inuse.playing(video)
@@ -489,6 +506,19 @@ def _wait(item: dict) -> None:
     elif item["seen_playing"] and now - item["free_since"] < grace_s():
         return
     _start(iid, video)
+
+
+def _converted(iid: str, old: Path, new: Path) -> Path:
+    """The video has become an MKV. The files next to it were of the old one, so of this one."""
+    item = _update(iid, video=str(new), renamed_from=str(old))
+    log.info("pending %s: %s is now %s", iid[:8], old.name, new.name)
+    lang3, forced, sdh = _KEY_RE.match(item["key"]).groups()
+    key = syncfiles.Key(lang3, forced == "1", sdh == "1")
+    for make in (syncfiles.sync_path, syncfiles.synced_path, syncfiles.auto_path):
+        path = make(new, key)
+        if syncfiles.current(path).is_file():
+            syncfiles.note_release(new, path.name)
+    return new
 
 
 def _start(iid: str, video: Path) -> None:
@@ -563,7 +593,7 @@ def _start(iid: str, video: Path) -> None:
              f"replaces track {old['id']}" if old else "as a new track")
 
 
-def _refresh_jellyfin(iid: str, video: Path, lang3: str, srt: Path) -> bool:
+def _refresh_jellyfin(iid: str, video: Path, lang3: str, srt: Path, renamed_from: Optional[str] = None) -> bool:
     """Tells Jellyfin about the new track and waits until it serves the new times."""
     jf, cfg = _cfg["jellyfin"], _cfg["player"]
     if jf is None:
@@ -576,7 +606,10 @@ def _refresh_jellyfin(iid: str, video: Path, lang3: str, srt: Path) -> bool:
         hint = {"language": lang3, "codec": "subrip", "ordinal": len(same) - 1}
 
         async def refresh():
-            jellyfin_item = await player.item_id_for_video(jf, str(video), cfg)
+            if renamed_from:
+                jellyfin_item = await player.video_renamed(jf, renamed_from, str(video), cfg)
+            else:
+                jellyfin_item = await player.item_id_for_video(jf, str(video), cfg)
             if not jellyfin_item:
                 return {"ok": False, "message": "Jellyfin does not know this file"}
             req = player.Request("", jellyfin_item, str(video), "mkv", hint)
@@ -657,6 +690,8 @@ def hide_auto_later(video: Path, key: "syncfiles.Key") -> None:
 def _hide_auto(note_id: str, note: dict) -> bool:
     """One note. True when it is dealt with, False to look again next round."""
     video = Path(note["video"])
+    if not video.is_file() and _as_mkv(video).is_file():
+        video = _as_mkv(video)      # converted since
     if clock() - note["created"] > _KEEP_S:
         log.warning("auto: AUTO of %s could not be hidden for two weeks; it stays in Jellyfin's list", video.name)
         return True
@@ -744,9 +779,14 @@ def _follow(item: dict) -> None:
         return now is not None and now != embedded
 
     item = _update(iid, embedded_sha256=embedded)
+    made = (job.get("result") or {}).get("path")
+    if made and Path(made) != video:
+        video = _converted(iid, video, Path(made))
     verified = False
     if not changed():
-        verified = _refresh_jellyfin(iid, video, item["key"][:3], _work_dir(iid) / synced.name)
+        # from the file: _converted, now or before a restart, has written it there
+        verified = _refresh_jellyfin(iid, video, item["key"][:3], _work_dir(iid) / synced.name,
+                                     _load(iid)["renamed_from"])
     # The file is read outside the lock (a share can hang); under it only what a save that
     # came in meanwhile has noted in the item. Either that save is seen here or it reopens
     # the item.

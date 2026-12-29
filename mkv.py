@@ -1874,6 +1874,8 @@ def ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[str] = No
 
     _execute_transaction(video, target, [], add_srt, label, cache_dir, job, on_unknown)
     import syncfiles        # not at the top: syncfiles imports this module
+    if plan["is_rename"]:
+        syncfiles.video_renamed(video, target)
     syncfiles.note_release(target, "added:" + syncfiles.key_str(syncfiles.Key(
         label["language"], bool(label["forced"]), bool(label.get("hearing_impaired")))))
 
@@ -1955,11 +1957,18 @@ def submit_ingest(video: Path, srt: Path, cache_dir: Path, language: Optional[st
 
 def _tracks_for_key(tracks: List[dict], language: str, forced: bool, hearing_impaired: bool) -> List[dict]:
     """The text tracks that embedding a srt with this key would replace. One place, so that
-    saving (embed_plan) and the queue (submit_embed_srt) never decide differently."""
-    return [t for t in tracks
+    saving (embed_plan) and the queue (submit_embed_srt) never decide differently.
+
+    Two of them, one of which this tool wrote: that one. It is what a converted MP4 with a
+    subtitle of its own looks like, whose track stays next to ours (matching() in sync.html
+    has the same rule)."""
+    import syncfiles        # not at the top: syncfiles imports this module
+    same = [t for t in tracks
             if t["type"] == "subtitles" and t["editable"] is not False
             and _same_sub_key(t["language"], t["forced"], language, forced)
             and bool(t["hearing_impaired"]) == bool(hearing_impaired)]
+    own = [t for t in same if syncfiles.is_own_track(t)]
+    return own if len(same) > 1 and len(own) == 1 else same
 
 
 def embed_plan(video: Path, key) -> dict:
@@ -1980,11 +1989,12 @@ def submit_embed_srt(video: Path, srt: Path, cache_dir: Path, *, track_name_fn=N
     what the "Inbedden" button needs (through the queue); `ingest` alone would skip when a
     track of that language exists, and `replace_subtitle` alone needs a track number.
 
-    Only for an MKV: for AVI/MP4 embedding means converting the container and renaming
-    the video (a different file for Jellyfin), which stays the explicit convert button.
-    The loose srt itself is never touched or removed here."""
+    Any other container becomes an MKV with the same name, and the old file goes once the
+    new one is checked: the result of the job has the new path. Its own subtitle tracks stay,
+    ours is added. The loose srt itself is never touched or removed here."""
     if video.suffix.lower() != ".mkv":
-        raise MkvError(f"{video.name} is geen MKV; inbedden vraagt omzetten naar MKV (de omzetknop)")
+        log.info("inbedden: %s wordt een MKV met %s erin", video.name, srt.name)
+        return submit_ingest(video, srt, cache_dir, force=True, on_unknown=on_unknown, track_name_fn=track_name_fn)
     # force=True: we want the plan (language, forced) and not the "already there" skip.
     plan = _resolve_ingest(video, srt, None, True)
     label = plan["label"]
