@@ -11,19 +11,29 @@ import align_worker as aw  # noqa: E402
 import autosub  # noqa: E402
 
 
+def heard(*codes, p=0.9):
+    return [(c, p) for c in codes]
+
+
 class Language(unittest.TestCase):
     def test_the_majority_wins(self):
-        self.assertEqual(at.vote(["de", "de", "en", "de", "fr"]), "deu")
-        self.assertEqual(at.vote(["nn", "no", "no", "nn", "no"]), "nor")
+        self.assertEqual(at.vote(heard("de", "de", "en", "de", "fr")), "deu")
+        self.assertEqual(at.vote(heard("nn", "no", "no", "nn", "no")), "nor")
 
-    def test_in_doubt_between_the_three_of_the_north_the_label_decides(self):
-        self.assertEqual(at.vote(["no", "no", "no", "da", "da"], "dan"), "dan")
-        self.assertEqual(at.vote(["no", "no", "no", "no", "da"], "dan"), "nor")
-        self.assertEqual(at.vote(["de", "de", "de", "en", "en"], "dan"), "deu")
+    def test_a_sure_piece_counts_for_more(self):
+        self.assertEqual(at.vote([("en", 0.5), ("en", 0.6), ("en", 0.5), ("da", 0.99), ("da", 0.98)]), "dan")
+
+    def test_in_doubt_the_label_decides(self):
+        self.assertEqual(at.vote(heard("no", "no", "no", "da", "da"), "dan"), "dan")
+        # mumbled Danish that whisper mostly takes for English
+        self.assertEqual(at.vote(heard("en", "en", "en", "da", "da"), "dan"), "dan")
+        self.assertEqual(at.vote(heard("no", "no", "no", "no", "no", "da"), "dan"), "nor")
+        # a label we do not offer says nothing
+        self.assertEqual(at.vote(heard("de", "de", "en"), "ita"), "deu")
 
     def test_a_language_that_is_not_offered(self):
         with self.assertRaises(at.LanguageNotSupported) as e:
-            at.vote(["it", "it", "it", "en", "it"])
+            at.vote(heard("it", "it", "it", "en", "it"))
         self.assertEqual(e.exception.code, "ita")
 
     def test_letters_the_refiner_knows(self):

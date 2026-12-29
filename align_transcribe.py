@@ -54,10 +54,11 @@ WINDOW_MARGIN_S = 0.5       # the refinement may move a word this far outside it
 FRAME_S = 0.02              # one wav2vec2 frame is 320 samples at 16 kHz
 CACHE_FORMAT = 1
 # The language of the speech is judged on this many pieces of 30 s spread over the episode: one
-# piece may be music, or a scene in another language.
-LANGUAGE_PIECES, LANGUAGE_PIECE_S = 5, 30
-# Whisper mixes these three up; in doubt the label of the audio track decides.
-_NORTH = ("dan", "nor", "swe")
+# piece may be music, or a scene in another language. Five were too few: whisper takes mumbled
+# Danish and Norwegian for English in up to half of the pieces.
+LANGUAGE_PIECES, LANGUAGE_PIECE_S = 12, 30
+# With less than this share of the votes there is doubt, and the label of the audio track decides.
+LANGUAGE_SURE = 0.8
 # What MMS_FA cannot spell (it knows a to z) and Unicode does not take apart by itself.
 _PLAIN_LETTERS = str.maketrans({"ø": "o", "æ": "ae", "ß": "ss", "œ": "oe", "đ": "d", "ł": "l"})
 
@@ -228,12 +229,15 @@ def load_whisper(models: Path, model: str, device: str, threads: int):
                         local_files_only=True)
 
 
-def vote(codes: List[str], hint: Optional[str] = None) -> str:
-    """The language of the pieces together (ISO 639-2/T), from whisper's codes per piece."""
-    known = [lang.normalize(c) or c for c in codes]
-    best = max(dict.fromkeys(known), key=known.count)
-    # in doubt: not all but one of the pieces say the same
-    if best in _NORTH and hint in _NORTH and known.count(best) < len(known) - 1:
+def vote(heard: List[Tuple[str, float]], hint: Optional[str] = None) -> str:
+    """The language of the pieces together (ISO 639-2/T), from whisper's (code, probability) per
+    piece. A piece counts for as much as whisper was sure of it."""
+    votes: dict = {}
+    for code, p in heard:
+        code = lang.normalize(code) or code
+        votes[code] = votes.get(code, 0.0) + p
+    best = max(votes, key=votes.get)
+    if hint in translate_text.SOURCES and votes[best] < LANGUAGE_SURE * sum(votes.values()):
         best = hint
     if best not in translate_text.SOURCES:
         raise LanguageNotSupported(best)
@@ -244,7 +248,7 @@ def detect_language(model, pcm, hint: Optional[str]) -> str:
     import numpy as np
     size = LANGUAGE_PIECE_S * SR
     starts = sorted({max(0, int(len(pcm) * (k + 0.5) / LANGUAGE_PIECES) - size // 2) for k in range(LANGUAGE_PIECES)})
-    return vote([model.detect_language(pcm[a:a + size].astype(np.float32) / 32768.0)[0] for a in starts], hint)
+    return vote([model.detect_language(pcm[a:a + size].astype(np.float32) / 32768.0)[:2] for a in starts], hint)
 
 
 def transcribe(model, pcm, duration_s: float, progress: Callable[[float], None], language: str = "eng") -> List[Word]:
