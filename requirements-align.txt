@@ -22,3 +22,7 @@ transformers==5.27.1
 # ctranslate2, av, onnxruntime and tokenizers.
 faster-whisper==1.2.1
 huggingface_hub==2.7.0
+
+# Translating (Opus-MT on the CPU, translate_engine.py): ctranslate2 comes with faster-whisper,
+# the tokenizer of these models does not.
+sentencepiece==0.2.3

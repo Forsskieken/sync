@@ -34,6 +34,8 @@ import mkv
 import pending
 import player
 import syncfiles
+import translate
+import translate_text
 from paths import allowed_roots, resolve_in_roots
 from subs import adopt_target, find_srts, parse_srt, read_text
 
@@ -52,7 +54,7 @@ _want = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
 # daarom op WARNING staan - waarschuwingen en fouten uit bibliotheken wil je wél
 # zien, alleen hun gebabbel niet.
 _OWN = ("sync", "subs", "paths", "lang", "mkv", "convert", "notify", "align",
-        "syncfiles", "inuse", "pending", "autosub")
+        "syncfiles", "inuse", "pending", "autosub", "translate")
 logging.basicConfig(level=logging.WARNING,
                     format="%(levelname)s %(name)s %(message)s")
 for _name in _OWN:
@@ -380,6 +382,9 @@ def _with_sync_info(video: Path, items: List[dict]) -> List[dict]:
         item["synced_name"] = _synced_name(video, key)
         if item["role"] in (syncfiles.SYNC, syncfiles.SYNCED, syncfiles.AUTO):
             item["stale"] = syncfiles.release_state(video, item["name"]) == "stale"
+        if item["role"] in (syncfiles.SYNCED, syncfiles.AUTO):
+            # a translated AUTO is not one "made from the audio": the page tells them apart
+            item["made"] = syncfiles.made_note(video, item["name"])
         if item["role"] == syncfiles.SYNCED:
             # the page opens this one by itself when there is no single subtitle to open
             item["from_auto"] = syncfiles.is_from_auto(video, item["name"])
@@ -809,6 +814,12 @@ def _save_files(body: SyncSaveBody) -> Tuple[Path, dict]:
         role = syncfiles.SYNCED if own else None
     if role != syncfiles.SYNCED:
         syncfiles.note_from_auto(video, synced.name, role == syncfiles.AUTO)
+    # Whether SYNCED is a translation goes along with what it was saved from: from AUTO it
+    # is what AUTO is, from somebody's original it is none. SYNC and SYNCED keep it.
+    if role == syncfiles.AUTO:
+        syncfiles.note_made(video, synced.name, syncfiles.made_note(video, opened.name) if opened.kind == "srt" else None)
+    elif role not in (syncfiles.SYNC, syncfiles.SYNCED):
+        syncfiles.note_made(video, synced.name, None)
     if syncfiles.is_from_auto(video, synced.name):
         pending.hide_auto_later(video, key)
     log.info("save: %s (opened: %s), %d cues, %s", synced.name, opened, len(cues), change)
@@ -840,6 +851,10 @@ def _queue_now(body: EmbedNowBody) -> Tuple[Path, dict]:
     # with saving: there is nothing a confirmation could change.
     if syncfiles.release_state(video, synced.name) == "stale":
         raise HTTPException(409, "SYNCED hoort bij een vorige versie van de video; eerst opnieuw opslaan")
+    if syncfiles.is_translated(video, synced.name):
+        refusal = translate.embed_refusal(video, key, synced.name, _identify(video))
+        if refusal:
+            raise HTTPException(409, refusal)
     try:
         plan = mkv.embed_plan(video, key)
     except mkv.MkvError as e:
@@ -1552,7 +1567,7 @@ def autosub_start(body: AutosubStartBody):
         place, problem = _local_place(), None
     else:
         place, problem = _remote_place()
-    status = {"id": "", "state": "running", "place": align_job.LOCAL if cpu else align_job.REMOTE,
+    status = {"id": "", "kind": "autosub", "state": "running", "place": align_job.LOCAL if cpu else align_job.REMOTE,
               "place_label": align_job.local_label() if cpu else align_job.remote_label(), "phase": "starten",
               "percent": 0, "reason": None, "file": None, "path": None, "cues": None, "jellyfin": None}
     stop = threading.Event()
@@ -1566,9 +1581,14 @@ def autosub_start(body: AutosubStartBody):
                     roots=ALLOWED_ROOTS, stop=stop,
                     refresh=lambda v, saved, cues: autosub.refresh_jellyfin(jf, cfg, v, saved, cues))
 
+    return _start_run("autosub", video, status, stop, work)
+
+
+def _start_run(kind: str, video: Path, status: dict, stop: threading.Event, work) -> dict:
+    """One task at a time; its status is kept per video for /api/autosub/job."""
     with _auto_lock:
         try:
-            mkv.submit_task("autosub", video, CACHE_DIR, work)
+            mkv.submit_task(kind, video, CACHE_DIR, work)
         except mkv.MkvBusy:
             raise HTTPException(409, "Er loopt al een taak")
         _auto_runs.pop(str(video), None)
@@ -1597,3 +1617,148 @@ def autosub_stop(body: AutosubStopBody):
         raise HTTPException(409, "Er loopt niets voor deze video")
     stop.set()
     return {"ok": True}
+
+# ---------------------------------------------------------------- vertalen
+
+class TranslateSource(BaseModel):
+    srt_path: Optional[str] = None
+    track_id: Optional[int] = None
+    audio: Optional[StrictBool] = None
+
+
+class TranslateStartBody(BaseModel):
+    path: str
+    target: Literal["nld", "eng"]
+    source: Optional[TranslateSource] = None        # None: the server chooses
+    redo: StrictBool = False
+    sounds: StrictBool = False                      # True: keep "[door slams]" and "NAME:"
+
+
+def _translate_facts(video: Path) -> Tuple[float, Optional[str], bool, list]:
+    """(duration in s, spoken language of ours or None, whether there is audio, tracks)."""
+    try:
+        tag, duration_s = _first_audio(video)
+        has_audio = True
+    except HTTPException as e:
+        if e.status_code != 400:
+            raise
+        tag, duration_s, has_audio = None, 0.0, False
+    spoken = lang.normalize(tag) if tag else None
+    tracks = _identify(video) if video.suffix.lower() == ".mkv" else []
+    return duration_s, None if spoken == "und" else spoken, has_audio, tracks
+
+
+def _audio_problem() -> Tuple[Optional["align_job.Place"], Optional[str]]:
+    """The GPU machine, and why it cannot write audio out now. One second at most."""
+    remote, problem = _remote_place()
+    if remote is None:
+        return None, problem or "geen GPU-machine ingesteld"
+    try:
+        align_job.health(remote, check_busy=False)
+    except align_job.PlaceFailed as e:
+        return remote, align_job._fallback_reason(e)
+    return remote, None
+
+
+def _cast_of(video: Path) -> List[str]:
+    """The role names of this video and its series, for the names in a translation. Only
+    reads; [] when Jellyfin cannot say, the text itself then has to do."""
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    cfg = player.Config(map_path=_resolved_map)
+
+    async def look() -> List[str]:
+        item = await player.item_id_for_video(jf, str(video), cfg)
+        roles: List[str] = []
+        for _ in range(2):          # the episode, then its series: the regulars are listed there
+            if not item or not player.ID_RE.match(str(item)):
+                break
+            d = await jf.call("GET", "/Items", params={"ids": item, "fields": "People"}) or {}
+            found = next(iter(d.get("Items") or []), {})
+            roles += [str(p.get("Role") or "") for p in found.get("People") or []]
+            item = found.get("SeriesId")
+        return roles[:1000]
+
+    try:
+        return asyncio.run(look())
+    except Exception as e:  # noqa: BLE001 - without a cast the translation still works
+        log.info("translate: no cast from Jellyfin for %s (%s)", video.name, type(e).__name__)
+        return []
+
+
+def _source_item(s: "translate.Source") -> dict:
+    return {"id": s.id, "label": s.label, "lang": s.lang, "role": s.role, "reason": s.reason, "late": s.late,
+            "srt_path": str(s.path) if s.path else None, "track_id": s.track_id, "audio": s.kind == "audio"}
+
+
+@app.get("/api/translate/options")
+def translate_options(path: str):
+    """Reads only."""
+    video = _video_path(path)
+    duration_s, spoken, has_audio, tracks = _translate_facts(video)
+    _, problem = _audio_problem() if has_audio else (None, None)
+    found = translate.sources(video, duration_s, spoken, tracks, CACHE_DIR, ALLOWED_ROOTS, problem, has_audio)
+    targets = {}
+    for target in translate_text.TARGETS:
+        offered = [s for s in found if s.lang != target]
+        targets[target] = {**translate.state_of(video, target, duration_s, tracks),
+                           "sources": [_source_item(s) for s in offered],
+                           "best": next((s.id for s in offered if translate.usable_for(s, target)), None)}
+    return {"targets": targets}
+
+
+@app.post("/api/translate/start")
+def translate_start(body: TranslateStartBody):
+    video = _video_path(body.path)
+    try:
+        syncfiles.checked_target(video, translate.auto_name(video, body.target), ALLOWED_ROOTS)
+    except (syncfiles.SyncNameError, syncfiles.SyncPathError) as e:
+        raise HTTPException(400, str(e))
+    duration_s, spoken, has_audio, tracks = _translate_facts(video)
+    state = translate.state_of(video, body.target, duration_s, tracks)
+    if state["blocked"]:
+        raise HTTPException(409, state["blocked"])
+    if state["auto"] and not body.redo:
+        raise HTTPException(409, "Er is al een AUTO-ondertitel in die taal")
+
+    wanted = None
+    if body.source is not None:
+        given = [k for k, v in body.source.model_dump().items() if v is not None and v is not False]
+        if len(given) != 1:
+            raise HTTPException(400, "Geef precies een bron op: srt_path, track_id of audio")
+        if body.source.srt_path is not None:
+            wanted = f"srt:{safe_path(str(syncfiles.current(Path(body.source.srt_path))))}"
+        elif body.source.track_id is not None:
+            wanted = f"track:{body.source.track_id}"
+        else:
+            wanted = "audio"
+    remote, problem = _audio_problem() if has_audio else (None, None)
+    found = translate.sources(video, duration_s, spoken, tracks, CACHE_DIR, ALLOWED_ROOTS, problem, has_audio)
+    if wanted:
+        source = next((s for s in found if s.id == wanted), None)
+        if source is None:
+            raise HTTPException(400, f"Die bron hoort niet bij {video.name}")
+        if source.reason or source.lang == body.target:
+            raise HTTPException(400, f"{source.label}: {source.reason or 'al in die taal'}")
+    else:
+        source = next((s for s in found if translate.usable_for(s, body.target)), None)
+        if source is None:
+            raise HTTPException(400, "Geen bruikbare bron" + (f" ({problem})" if problem else ""))
+
+    here = align_job.local_label()
+    status = {"id": "", "kind": "translate", "state": "running", "place": align_job.LOCAL, "place_label": here,
+              "phase": "starten", "percent": 0, "reason": None, "file": None, "path": None, "cues": None,
+              "jellyfin": None, "target": body.target, "source_label": source.label, "check": [], "check_total": 0}
+    stop = threading.Event()
+    jf = player.Jellyfin(JELLYFIN_URL, JELLYFIN_API_KEY)
+    cfg = player.Config(map_path=_resolved_map)
+    job = translate.Job(
+        video=video, target=body.target, chosen=wanted, redo=body.redo, sounds=body.sounds, duration_s=duration_s,
+        spoken=spoken, cache_dir=CACHE_DIR, roots=ALLOWED_ROOTS, flac=CACHE_DIR / f"{cache_key(video)}.align.flac",
+        local=_local_place(), remote=remote, remote_problem=problem, cast=_cast_of,
+        refresh=lambda v, saved, cues: autosub.refresh_jellyfin(jf, cfg, v, saved, cues))
+
+    def work(task: dict) -> None:
+        status["id"] = task["id"][:32]
+        translate.run(status, job, stop)
+
+    return _start_run("translate", video, status, stop, work)

@@ -24,9 +24,11 @@ from typing import Dict, List, Optional, Tuple
 
 import align_global
 import align_job
+import lang
 import notify
 import player
 import syncfiles
+import translate_text
 
 log = logging.getLogger("autosub")
 
@@ -142,22 +144,13 @@ def _bare(token: str) -> str:
     return token.lower().strip("\"'“”‘’()[]")
 
 
-def _wrap(tokens: list) -> Optional[str]:
-    """One or two lines of at most LINE_CHARS, broken near the middle and never right after
-    an article. None when that cannot be done. A single word always fits."""
-    whole = _text(tokens)
-    if len(whole) <= LINE_CHARS or len(tokens) == 1:
-        return whole
-    best = None
-    for i in range(1, len(tokens)):
-        a, b = _text(tokens[:i]), _text(tokens[i:])
-        if len(a) <= LINE_CHARS and len(b) <= LINE_CHARS and _bare(tokens[i - 1][0]) not in _ARTICLES:
-            if best is None or abs(len(a) - len(b)) < best[0]:
-                best = (abs(len(a) - len(b)), f"{a}\n{b}")
-    return best[1] if best else None
+def _wrap(tokens: list, articles: frozenset = _ARTICLES) -> Optional[str]:
+    """translate_text.wrap on the words of these tokens."""
+    return translate_text.wrap([t[0] for t in tokens], articles, LINE_CHARS)
 
 
-def _cut(tokens: list) -> int:
+def _cut(tokens: list, articles: frozenset = _ARTICLES, conjunctions: set = _CONJUNCTIONS,
+         leaning: set = _LEANING) -> int:
     """How many words of a sentence go in the next cue: all of them when they fit. Otherwise
     the sentence is divided in pieces of about the same length, rather than one full cue and a
     leftover: at the comma or else before the conjunction nearest to that length."""
@@ -165,7 +158,7 @@ def _cut(tokens: list) -> int:
     for i in range(1, len(tokens) + 1):
         if i > 1 and (len(_text(tokens[:i])) > 2 * LINE_CHARS + 1 or tokens[i - 1][2] - tokens[0][1] > MAX_CUE_MS):
             break
-        if _wrap(tokens[:i]) is not None:
+        if _wrap(tokens[:i], articles) is not None:
             fits.append(i)
     longest = fits[-1]
     if longest == len(tokens):
@@ -179,11 +172,11 @@ def _cut(tokens: list) -> int:
         return abs(len(_text(tokens[:i])) - goal)
 
     worth = [i for i in fits if len(_text(tokens[:i])) >= MIN_PIECE_CHARS]
-    for good in (lambda i: _COMMA.search(tokens[i - 1][0]), lambda i: _bare(tokens[i][0]) in _CONJUNCTIONS):
+    for good in (lambda i: _COMMA.search(tokens[i - 1][0]), lambda i: _bare(tokens[i][0]) in conjunctions):
         found = [i for i in worth if good(i)]
         if found:
             return min(found, key=off)
-    worth = [i for i in worth if _bare(tokens[i - 1][0]) not in _LEANING] or worth
+    worth = [i for i in worth if _bare(tokens[i - 1][0]) not in leaning] or worth
     return min(worth, key=off) if worth else longest
 
 
@@ -283,20 +276,26 @@ def _sentences(tokens: list) -> list:
     return out
 
 
-def build_cues(words: List[align_global.Word]) -> Tuple[List[dict], dict]:
-    """(cues [{start, end, text}] in ms, what was counted) from checked words."""
+def build_cues(words: List[align_global.Word], lang: str = "eng") -> Tuple[List[dict], dict]:
+    """(cues [{start, end, text}] in ms, what was counted) from checked words.
+
+    Leaving out filler sounds and repeats, and the word lists for where to cut, are English
+    only: "er" and "um" are ordinary words in German."""
+    english = lang == "eng"
+    articles = translate_text.ARTICLES.get(lang, frozenset())
+    cut = (articles, _CONJUNCTIONS, _LEANING) if english else (articles, set(), articles)
     heard, _loops = align_global.drop_loops(words)
     telling = {"words": len(words), "loop_words": len(words) - len(heard), "repeated": 0,
                "low_confidence": 0, "no_speech": 0}
     pieces = []             # (tokens, text)
     said = _tokens(heard)
-    tokens = _shorten(said)
+    tokens = _shorten(said) if english else said
     telling["left_out"] = len(said) - len(tokens)
     for sentence in _sentences(tokens):
         while sentence:
-            n = _cut(sentence)
+            n = _cut(sentence, *cut)
             part, sentence = sentence[:n], sentence[n:]
-            text = _wrap(part)
+            text = _wrap(part, articles)
             if any(c.isalnum() for c in text):
                 pieces.append((part, text))
             else:
@@ -344,14 +343,14 @@ def _running_file() -> Path:
     return notify.state_dir() / "autosub-running.json"
 
 
-def _mark_running(video: Path, place: str) -> None:
+def _mark_running(video: Path, place: str, kind: str = "autosub") -> None:
     """What runs now, so that a restart halfway does not go unnoticed. Never fails."""
     try:
         path = _running_file()
         tmp = path.with_name(f".{uuid.uuid4().hex[:12]}.tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump({"video": str(video), "place": place, "started": int(time.time())}, f)
+            json.dump({"video": str(video), "place": place, "kind": kind, "started": int(time.time())}, f)
         os.replace(tmp, path)
     except OSError as e:
         log.error("autosub: cannot note what is running (%s); a restart during this run goes unreported", e)
@@ -375,16 +374,21 @@ def report_interrupted() -> None:
     """At the start of the service: a note that is still there is a run that was cut off."""
     try:
         data = json.loads(_running_file().read_text())
-        name, place = Path(data["video"]).name, data["place"]
+        name, place, kind = Path(data["video"]).name, data["place"], data.get("kind", "autosub")
     except FileNotFoundError:
         return
     except (OSError, ValueError, KeyError, TypeError) as e:
         log.error("autosub: unreadable note of a run that was cut off (%s)", e)
         _unmark()
         return
-    log.error("autosub failed: %s, place %s: the service stopped during the run. No file written. "
-              "Tap \"Maak ondertitel\" again on the page.", name, place)
-    if place == align_job.LOCAL:
+    if kind == "translate":
+        log.error("translate failed: %s: the service stopped during the run. No file written; what was "
+                  "translated is kept. Tap the button again on the page.", name)
+    else:
+        log.error("autosub failed: %s, place %s: the service stopped during the run. No file written. "
+                  "Tap \"Maak ondertitel\" again on the page.", name, place)
+    # only a subtitle made on the CPU: nobody waits at the page for that one
+    if place == align_job.LOCAL and kind != "translate":
         _tell_phone(name, "de dienst werd herstart")
     _unmark()
 
@@ -451,6 +455,50 @@ def _transcribe(status: dict, place: "align_job.Place", meta: dict, flac: Path,
     return raw, final
 
 
+def hear(status: dict, place: Optional["align_job.Place"], problem: Optional[str], video: Path, flac: Path,
+         duration_s: float, stop: threading.Event, extra: Optional[dict] = None) -> Tuple[list, dict]:
+    """(checked words, the final line) of a transcription of the whole video. extra: more
+    fields for the worker ("language", "hint")."""
+    if place is None:
+        raise Failed(problem or "geen GPU-machine ingesteld")
+    status["phase"] = "audio voorbereiden"
+
+    def audio_progress(frac: float) -> None:
+        status["percent"] = int(99 * frac)
+
+    sha = align_job.prepare_flac(video, flac, audio_progress)
+    if stop.is_set():
+        raise Stopped
+    status.update(phase=f"wachten op {status['place_label']}", percent=0)
+    meta = {"job_id": status["id"], "audio_sha256": sha, "method": "transcribe", "refine": True, **(extra or {})}
+    raw, final = _transcribe(status, place, meta, flac, stop)
+    if not final.get("done"):
+        if final.get("error") == "language not supported":
+            spoken = lang.display(str(final.get("language"))[:8])
+            raise Failed(f"Er wordt {spoken} gesproken; dat kan ik niet vertalen.")
+        raise Failed(align_job._final_reason(final))
+    if final.get("words") != len(raw):
+        raise Failed(f"niet alle woorden aangekomen ({len(raw)} van {str(final.get('words'))[:12]})")
+    return check_words(raw, duration_s), final
+
+
+def failure(e: Exception, place: Optional["align_job.Place"], what: str) -> str:
+    """What the page shows for a run that ended on `e`."""
+    if isinstance(e, align_job.PlaceFailed):
+        if e.kind == "token":
+            align_job._tell_token_refused("")
+        return _why(e, place)
+    if isinstance(e, Failed):
+        return str(e)
+    if isinstance(e, BadTranscript):
+        return f"onbruikbaar antwoord: {e}"
+    if isinstance(e, OSError):
+        return f"schrijven of lezen mislukt: {e.strerror or type(e).__name__}"
+    # the page and the journal must hear of every end
+    log.error("unexpected error on %s", what, exc_info=e)
+    return str(e)[:200] or type(e).__name__
+
+
 def run(status: dict, *, video: Path, place: Optional["align_job.Place"], place_name: str, problem: Optional[str],
         flac: Path, duration_s: float, redo: bool, roots: List[Path], refresh, stop: threading.Event) -> None:
     """The whole run, in the background task. Fills `status` (state running -> done, failed or
@@ -464,25 +512,9 @@ def run(status: dict, *, video: Path, place: Optional["align_job.Place"], place_
     log.info("autosub start: %s, place %s", video.name, place_name)
     reason = None
     try:
-        if place is None:
-            raise Failed(problem or "geen GPU-machine ingesteld")
-        status["phase"] = "audio voorbereiden"
-
-        def audio_progress(frac: float) -> None:
-            status["percent"] = int(99 * frac)
-
-        sha = align_job.prepare_flac(video, flac, audio_progress)
-        if stop.is_set():
-            raise Stopped
-        status.update(phase=f"wachten op {status['place_label']}", percent=0)
-        meta = {"job_id": status["id"], "audio_sha256": sha, "method": "transcribe", "refine": True}
-        raw, final = _transcribe(status, place, meta, flac, stop)
-        if not final.get("done"):
-            raise Failed(align_job._final_reason(final))
-        if final.get("words") != len(raw):
-            raise Failed(f"niet alle woorden aangekomen ({len(raw)} van {str(final.get('words'))[:12]})")
+        words, final = hear(status, place, problem, video, flac, duration_s, stop)
         status.update(phase="ondertitel schrijven", percent=99)
-        cues, told = build_cues(check_words(raw, duration_s))
+        cues, told = build_cues(words)
         if not cues:
             raise Failed("Geen verstaanbare Engelse spraak gevonden")
         wrong = syncfiles.cue_problem(cues)
@@ -495,6 +527,7 @@ def run(status: dict, *, video: Path, place: Optional["align_job.Place"], place_
         if not redo and not wrote["created"]:
             raise Failed(f"{target.name} bestaat al")
         syncfiles.note_release(video, target.name)
+        syncfiles.note_made(video, target.name, {"how": "audio"})
         log.info("autosub done: %s, %d cues from %d words (%d low confidence, %d repeated dropped, "
                  "%d looped words, %d fillers and repeats left out, %d without speech), %.0f s, place %s, transcript from cache: %s",
                  target.name, len(cues), told["words"], told["low_confidence"], told["repeated"],
@@ -506,19 +539,8 @@ def run(status: dict, *, video: Path, place: Optional["align_job.Place"], place_
     except Stopped:
         log.info("autosub stopped: %s, place %s, on request. No file written.", video.name, place_name)
         status["state"] = "stopped"
-    except align_job.PlaceFailed as e:
-        reason = _why(e, place)
-        if e.kind == "token":
-            align_job._tell_token_refused("")
-    except Failed as e:
-        reason = str(e)
-    except BadTranscript as e:
-        reason = f"onbruikbaar antwoord: {e}"
-    except OSError as e:
-        reason = f"schrijven of lezen mislukt: {e.strerror or type(e).__name__}"
-    except Exception as e:  # noqa: BLE001 - the page and the journal must hear of every end
-        log.exception("autosub: unexpected error on %s", video.name)
-        reason = str(e)[:200] or type(e).__name__
+    except Exception as e:  # noqa: BLE001 - every end is reported
+        reason = failure(e, place, video.name)
     finally:
         if reason is not None:
             log.error("autosub failed: %s, place %s after %.0f min (%s). No file written. "

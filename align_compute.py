@@ -203,12 +203,23 @@ def episode_words(args, meta: dict, pcm, duration: float) -> Optional[dict]:
     refine = bool(meta.get("refine", True))
     models = Path(args.models)
     audio = Path(args.audio)
+    # "eng" without the field: the old protocol. "auto": what was kept under any language counts.
+    language, hint = meta.get("language", "eng"), meta.get("hint")
     # the worker names the audio file after its sha256, so the cache key needs no second hash
-    key = align_transcribe.cache_file(audio.parent, audio.stem, model, refine)
+    key = align_transcribe.cache_file(audio.parent, audio.stem, model, refine, language)
     if not re.fullmatch(r"[0-9a-f]{64}", audio.stem):
         raise RuntimeError("audio file name is not a sha256; refusing to build a cache name from it")
     t0 = _time.monotonic()
-    words = align_transcribe.load_words(key)
+    words = None
+    if language == "auto":
+        for code in ([hint] if hint else []) + [c for c in align_transcribe.translate_text.SOURCES if c != hint]:
+            kept_file = align_transcribe.cache_file(audio.parent, audio.stem, model, refine, code)
+            words = align_transcribe.load_words(kept_file)
+            if words is not None:
+                language, key = code, kept_file
+                break
+    else:
+        words = align_transcribe.load_words(key)
     cached = words is not None
     load_s = 0.0
     refined = kept = 0
@@ -224,12 +235,20 @@ def episode_words(args, meta: dict, pcm, duration: float) -> Optional[dict]:
         # In a process of its own (see align_transcribe.run_transcription for why); its words land in a
         # part file in the worker's cache, which is removed again whatever happens.
         part = key.with_name(f".{key.name}.{os.getpid()}.whisper")
+        heard: dict = {}
+        more = {} if language == "eng" else {"language": language, "hint": hint, "found": heard}
         try:
             words, load_s = align_transcribe.run_transcription(
                 audio, models, model, device, args.threads, part, cuda12_dir(),
-                lambda s: out({"progress": round(s * share, 1), "total": round(duration, 1)}))
+                lambda s: out({"progress": round(s * share, 1), "total": round(duration, 1)}), **more)
+        except align_transcribe.LanguageNotSupported as e:
+            out({"done": False, "error": "language not supported", "language": e.code, "retryable": False})
+            return None
         finally:
             part.unlink(missing_ok=True)
+        if language == "auto":
+            language = heard["language"]
+            key = align_transcribe.cache_file(audio.parent, audio.stem, model, refine, language)
         out({"event": "loaded", "load_s": round(load_s, 1), "device": device,
              "rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)})
         if refine:
@@ -241,14 +260,14 @@ def episode_words(args, meta: dict, pcm, duration: float) -> Optional[dict]:
                 if done_runs % 20 == 0:
                     out({"progress": round(duration * (share + (1 - share) * done_runs / total_runs), 1),
                          "total": round(duration, 1)})
-            words, refined, kept = align_transcribe.refine_words(refiner, pcm, words, step)
+            words, refined, kept = align_transcribe.refine_words(refiner, pcm, words, step, language)
         align_transcribe.save_words(key, words, model, refine)
         run_s = _time.monotonic() - t1
     else:
         out({"event": "cached", "words": len(words)})
         run_s = 0.0
     out({"progress": round(duration, 1), "total": round(duration, 1)})
-    return {"words": words, "model": model, "refine": refine, "cached": cached, "load_s": load_s,
+    return {"words": words, "language": language, "model": model, "refine": refine, "cached": cached, "load_s": load_s,
             "run_s": run_s, "refined_runs": refined, "kept_runs": kept}
 
 
@@ -279,7 +298,9 @@ def run_transcribe(args, meta: dict, pcm, duration: float) -> int:
     words = got["words"]
     for a in range(0, len(words), TRANSCRIPT_CHUNK):
         out({"transcript": [[w, round(s, 3), round(e, 3), round(p, 3)] for w, s, e, p in words[a:a + TRANSCRIPT_CHUNK]]})
-    out({**closing(args, got, duration), "method": "transcribe", "words": len(words)})
+    # only when asked for: a job without "language" answers byte for byte as it always did
+    spoken = {"language": got["language"]} if "language" in meta else {}
+    out({**closing(args, got, duration), "method": "transcribe", "words": len(words), **spoken})
     return 0
 
 
@@ -308,7 +329,7 @@ def run_global(args, meta: dict, pcm, duration: float) -> int:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--meta", required=True)
-    ap.add_argument("--audio", required=True)
+    ap.add_argument("--audio")                 # not for method "translate": there is none
     ap.add_argument("--models", required=True)
     ap.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
     ap.add_argument("--threads", type=int, default=8)
@@ -324,6 +345,12 @@ def main(argv=None) -> int:
     os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
     meta = json.loads(Path(args.meta).read_text())
+    if meta.get("method") == "translate":
+        import translate_engine      # no torch, no audio: text in, text out
+        os.nice(5)                   # on top of the unit's own: Jellyfin goes first
+        return translate_engine.main(meta, Path(args.models), args.threads)
+    if not args.audio:
+        ap.error("--audio is required")
     pcm = decode_flac(Path(args.audio))
     duration = len(pcm) / SR
 

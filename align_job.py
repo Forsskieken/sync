@@ -213,6 +213,41 @@ def stream_align(place: Place, meta: dict, flac: Path, on_result: Callable[[dict
     return final or {"done": False, "error": "stream ended without a final line", "retryable": True}
 
 
+def translate(place: Place, body: dict, on_message: Callable[[dict], None]) -> dict:
+    """POST /translate and hand every line but the last to `on_message`; returns the last.
+    An exception of the callback passes through after the connection is closed (Stop).
+    PlaceFailed kinds beside those of stream_align: "model_missing", "model_corrupt", "old"."""
+    timeout = httpx.Timeout(connect=3.0, read=place.read_timeout_s, write=120.0, pool=5.0)
+    try:
+        with _client(place, timeout) as c:
+            with c.stream("POST", "/translate", json=body) as r:
+                if r.status_code != 200:
+                    r.read()
+                    if r.status_code == 404:
+                        raise PlaceFailed("old", "kent vertalen nog niet")
+                    try:
+                        code = r.json().get("code")
+                    except (ValueError, AttributeError):
+                        code = None
+                    if code in ("model_missing", "model_corrupt"):
+                        raise PlaceFailed(code, str(r.json().get("reason", ""))[:200])
+                    raise _refusal(r)
+                final = None
+                for line in r.iter_lines():
+                    if not line.strip():
+                        continue
+                    msg = json.loads(line)
+                    if not isinstance(msg, dict):
+                        raise ValueError("not an object")
+                    if "done" in msg:
+                        final = msg
+                    else:
+                        on_message(msg)
+    except (httpx.HTTPError, ValueError) as e:
+        raise PlaceFailed("dropped", f"verbinding verbroken ({type(e).__name__})") from e
+    return final or {"done": False, "error": "stream ended without a final line"}
+
+
 def _refusal(r: httpx.Response) -> PlaceFailed:
     try:
         body = r.json()

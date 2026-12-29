@@ -40,7 +40,9 @@ _TABLE = [
     ("ita", "it", None, "Italiaans", ("italian", "italiaans")),
     ("dan", "da", None, "Deens", ("danish", "deens")),
     ("swe", "sv", None, "Zweeds", ("swedish", "zweeds")),
-    ("nor", "no", None, "Noors", ("norwegian", "noors")),
+    # Jellyfin and mkvmerge also write the two written forms (Bokmal, Nynorsk) as their own
+    # codes; without them such a track has no language.
+    ("nor", "no", None, "Noors", ("norwegian", "noors", "nb", "nn", "nob", "nno")),
     ("fin", "fi", None, "Fins", ("finnish", "fins")),
     ("por", "pt", None, "Portugees", ("portuguese", "portugees")),
     ("pol", "pl", None, "Pools", ("polish", "pools")),
@@ -374,6 +376,8 @@ _CASES = [
     ("film.SYNCED.nl.forced.srt", "nld", "name", {"forced": True}),
     ("film.AUTO.en.srt", "eng", "name", {}),
     ("film.onbekend.srt", None, "unmatched", {}),
+    ("film.nb.srt", "nor", "name", {}),
+    ("film.nno.srt", "nor", "name", {}),
 ]
 
 
@@ -410,7 +414,8 @@ def selftest(verbose: bool = True) -> int:
     # De twee losse gelijkheidstests uit de blueprint, plus und: die moet langs
     # normalize() wél werken - dat is de bewuste weg (--lang und, de tegel).
     for left, right in (("dut", "nld"), ("DUT", "Nederlands"),
-                        ("und", "Onbekend"), ("UND", "undetermined")):
+                        ("und", "Onbekend"), ("UND", "undetermined"),
+                        ("nob", "nor"), ("nb-NO", "no"), ("nno", "nor")):
         checks += 1
         a, b = normalize(left), normalize(right)
         if a != b or a is None:

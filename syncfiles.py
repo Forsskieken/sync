@@ -480,6 +480,26 @@ def is_from_auto(video: Path, synced_name: str) -> bool:
     return bool(_records(video).get("auto:" + visible_name(synced_name)))
 
 
+def note_made(video: Path, name: str, made: Optional[dict]) -> None:
+    """How the tool made the file `name`: {"how": "audio"} or {"how": "translation", "from":
+    language, "model": name}; None forgets it. Never fails: without a note a file counts as
+    not translated."""
+    try:
+        _note(video, "made:" + visible_name(name), made)
+    except OSError as e:
+        log.error("cannot note how %s was made (%s)", name, e)
+
+
+def made_note(video: Path, name: str) -> Optional[dict]:
+    got = _records(video).get("made:" + visible_name(name))
+    return got if isinstance(got, dict) else None
+
+
+def is_translated(video: Path, name: str) -> bool:
+    """A translation, or a SYNCED saved from one."""
+    return (made_note(video, name) or {}).get("how") == "translation"
+
+
 def release_state(video: Path, name: str) -> str:
     """"same", "stale" (it belongs to another release) or "unknown" (never noted, or the
     video cannot be identified now)."""

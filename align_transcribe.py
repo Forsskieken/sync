@@ -21,10 +21,13 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
 import align_global
+import lang
+import translate_text
 from align_core import SR
 
 Word = align_global.Word
@@ -50,16 +53,33 @@ COMPUTE_TYPE = {"cuda": "float16", "cpu": "int8"}
 WINDOW_MARGIN_S = 0.5       # the refinement may move a word this far outside its whisper segment
 FRAME_S = 0.02              # one wav2vec2 frame is 320 samples at 16 kHz
 CACHE_FORMAT = 1
+# The language of the speech is judged on this many pieces of 30 s spread over the episode: one
+# piece may be music, or a scene in another language.
+LANGUAGE_PIECES, LANGUAGE_PIECE_S = 5, 30
+# Whisper mixes these three up; in doubt the label of the audio track decides.
+_NORTH = ("dan", "nor", "swe")
+# What MMS_FA cannot spell (it knows a to z) and Unicode does not take apart by itself.
+_PLAIN_LETTERS = str.maketrans({"ø": "o", "æ": "ae", "ß": "ss", "œ": "oe", "đ": "d", "ł": "l"})
+
+
+class LanguageNotSupported(Exception):
+    """The speech is in a language that is not offered for translating."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 def model_name(device: str) -> str:
     return GPU_MODEL if device == "cuda" else CPU_MODEL
 
 
-def cache_file(cache_dir: Path, audio_sha: str, model: str, refine: bool) -> Path:
+def cache_file(cache_dir: Path, audio_sha: str, model: str, refine: bool, language: str = "eng") -> Path:
     """<cache>/<sha256 of the flac>.<model>.<refine|plain>.words.json. The name is built
     from the validated hash and two fixed words, never from anything else that came in."""
-    return cache_dir / f"{audio_sha}.{model}.{'refine' if refine else 'plain'}.words.json"
+    # English keeps the name it always had, so what is kept already stays usable
+    spoken = "" if language == "eng" else f".{language}"
+    return cache_dir / f"{audio_sha}.{model}.{'refine' if refine else 'plain'}{spoken}.words.json"
 
 
 def load_words(path: Path) -> Optional[List[Word]]:
@@ -104,7 +124,8 @@ def cuda12_env(cuda12_dir: Path) -> dict:
 
 
 def run_transcription(audio: Path, models: Path, model: str, device: str, threads: int, out: Path,
-                      cuda12_dir: Path, on_progress: Callable[[float], None]) -> Tuple[List[Word], float]:
+                      cuda12_dir: Path, on_progress: Callable[[float], None], language: str = "eng",
+                      hint: Optional[str] = None, found: Optional[dict] = None) -> Tuple[List[Word], float]:
     """Runs this file as a child process (`transcribe`, below). Returns the words it wrote and
     the seconds it took to load the model.
 
@@ -112,10 +133,15 @@ def run_transcription(audio: Path, models: Path, model: str, device: str, thread
     GPU venv is CUDA 13, and the wav2vec2 refinement that follows needs torch. Apart, each gets
     the libraries it wants and the transcription's GPU memory is back before the refinement
     starts. The child is gone before this function returns, so the claim on the GPU
-    still ends only after everything of this job has stopped."""
+    still ends only after everything of this job has stopped.
+
+    language "auto": the child listens which it is (hint: the label of the audio track) and
+    puts the answer in found["language"]; LanguageNotSupported when it is none we offer."""
     cmd = [sys.executable, str(Path(__file__).resolve()), "transcribe", "--audio", str(audio), "--models", str(models),
            "--model", model, "--device", device, "--threads", str(threads), "--out", str(out),
            "--parent-pid", str(os.getpid())]
+    if language != "eng":
+        cmd += ["--language", language] + (["--hint", hint] if hint else [])
     # An argument list, no shell: nothing of this passes through one.
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=cuda12_env(cuda12_dir) if device == "cuda" else None, text=True)
     final, load_s = None, 0.0
@@ -136,6 +162,8 @@ def run_transcription(audio: Path, models: Path, model: str, device: str, thread
         proc.kill()
         proc.wait()
         raise
+    if final and final.get("unsupported"):
+        raise LanguageNotSupported(str(final["unsupported"])[:8])
     if code != 0 or not final or not final.get("done"):
         raise RuntimeError(f"the transcription process failed (exit code {code}"
                            f"{': ' + str(final.get('error')) if final and final.get('error') else ''}); "
@@ -143,6 +171,8 @@ def run_transcription(audio: Path, models: Path, model: str, device: str, thread
     words = load_words(out)
     if words is None:
         raise RuntimeError("the transcription process did not leave a readable transcript")
+    if found is not None:
+        found["language"] = final.get("language") or language
     return words, load_s
 
 
@@ -158,7 +188,11 @@ def transcribe_main(argv=None) -> int:
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--out", required=True)
     ap.add_argument("--parent-pid", type=int, default=0)
+    ap.add_argument("--language", default="eng", choices=("auto",) + translate_text.SOURCES)
+    ap.add_argument("--hint", choices=translate_text.SOURCES)
     args = ap.parse_args(argv)
+    if args.language != "eng" and args.model == CPU_MODEL:
+        raise RuntimeError(f"{CPU_MODEL} only understands English")
     from align_compute import decode_flac, die_with_parent   # imported here: align_compute imports this module
     if args.parent_pid:
         die_with_parent(args.parent_pid)
@@ -168,10 +202,18 @@ def transcribe_main(argv=None) -> int:
     t0 = time.monotonic()
     model = load_whisper(Path(args.models), args.model, args.device, args.threads)
     print(json.dumps({"event": "whisper-loaded", "load_s": round(time.monotonic() - t0, 1)}), flush=True)
+    language = args.language
+    if language == "auto":
+        try:
+            language = detect_language(model, pcm, args.hint)
+        except LanguageNotSupported as e:
+            print(json.dumps({"done": False, "unsupported": e.code}), flush=True)
+            return 0
     words = transcribe(model, pcm, duration,
-                       lambda s: print(json.dumps({"progress": round(s, 1)}, separators=(",", ":")), flush=True))
+                       lambda s: print(json.dumps({"progress": round(s, 1)}, separators=(",", ":")), flush=True),
+                       language)
     save_words(Path(args.out), words, args.model, False)
-    print(json.dumps({"done": True, "words": len(words)}), flush=True)
+    print(json.dumps({"done": True, "words": len(words), "language": language}), flush=True)
     return 0
 
 
@@ -186,7 +228,26 @@ def load_whisper(models: Path, model: str, device: str, threads: int):
                         local_files_only=True)
 
 
-def transcribe(model, pcm, duration_s: float, progress: Callable[[float], None]) -> List[Word]:
+def vote(codes: List[str], hint: Optional[str] = None) -> str:
+    """The language of the pieces together (ISO 639-2/T), from whisper's codes per piece."""
+    known = [lang.normalize(c) or c for c in codes]
+    best = max(dict.fromkeys(known), key=known.count)
+    # in doubt: not all but one of the pieces say the same
+    if best in _NORTH and hint in _NORTH and known.count(best) < len(known) - 1:
+        best = hint
+    if best not in translate_text.SOURCES:
+        raise LanguageNotSupported(best)
+    return best
+
+
+def detect_language(model, pcm, hint: Optional[str]) -> str:
+    import numpy as np
+    size = LANGUAGE_PIECE_S * SR
+    starts = sorted({max(0, int(len(pcm) * (k + 0.5) / LANGUAGE_PIECES) - size // 2) for k in range(LANGUAGE_PIECES)})
+    return vote([model.detect_language(pcm[a:a + size].astype(np.float32) / 32768.0)[0] for a in starts], hint)
+
+
+def transcribe(model, pcm, duration_s: float, progress: Callable[[float], None], language: str = "eng") -> List[Word]:
     """Every word with its time. pcm is int16 at 16 kHz."""
     import numpy as np
     audio = pcm.astype(np.float32) / 32768.0
@@ -194,7 +255,7 @@ def transcribe(model, pcm, duration_s: float, progress: Callable[[float], None])
     # and over music or silence that is how it falls into a loop that repeats one phrase for
     # minutes. Each 30 s window is then decided on its own (see USE_VAD for the other known
     # cause of invented text, and why that guard is not used).
-    segments, _info = model.transcribe(audio, language="en", word_timestamps=True, vad_filter=USE_VAD,
+    segments, _info = model.transcribe(audio, language=lang.iso1(language), word_timestamps=True, vad_filter=USE_VAD,
                                        condition_on_previous_text=False)
     words: List[Word] = []
     last = 0.0
@@ -270,7 +331,17 @@ class Refiner:
         return out if all(o is not None for o in out) else None
 
 
-def refine_words(refiner: Refiner, pcm, words: List[Word], progress: Callable[[int, int], None]) -> Tuple[List[Word], int, int]:
+def plain_letters(word: str) -> str:
+    """A word of another language spelled with a to z, for MMS_FA. A word with digits gives
+    nothing: how it is said differs per language, so it keeps the time whisper gave it."""
+    if any(c.isdigit() for c in word):
+        return ""
+    apart = unicodedata.normalize("NFKD", word.lower().translate(_PLAIN_LETTERS))
+    return re.sub(r"[^a-z']", "", apart).strip("'")
+
+
+def refine_words(refiner: Refiner, pcm, words: List[Word], progress: Callable[[int, int], None],
+                 language: str = "eng") -> Tuple[List[Word], int, int]:
     """(words with refined times, segments refined, segments kept as whisper wrote them).
     whisper's own segments are not kept in `words`, so a segment here is a run of words with
     less than 1 s between them: the same neighbourhood, and short enough for one forward pass."""
@@ -285,8 +356,12 @@ def refine_words(refiner: Refiner, pcm, words: List[Word], progress: Callable[[i
     for count, run in enumerate(runs, 1):
         pieces, link = [], []
         for n in run:
-            for part in align_global.norm_words(words[n][0]):
-                pieces.append(re.sub(r"[^a-z']", "", part))
+            if language == "eng":
+                spoken = [re.sub(r"[^a-z']", "", p) for p in align_global.norm_words(words[n][0])]
+            else:
+                spoken = [p for p in [plain_letters(words[n][0])] if p]
+            for part in spoken:
+                pieces.append(part)
                 link.append(n)
         timed = None
         if pieces and all(pieces):

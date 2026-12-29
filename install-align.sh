@@ -4,6 +4,8 @@
 #   ./install-align.sh              CPU worker (the web service's machine): ALIGN_DIR=/opt/subtitle-sync
 #   ./install-align.sh --gpu        GPU worker (the desktop with the GPU): ALIGN_DIR=$HOME/subtitle-align
 #   ./install-align.sh --bench-models   also fetch the models that only tools/align_bench.py uses
+#   ./install-align.sh --translate      also install the translation models (CPU worker only),
+#                                       from the converted models in TRANSLATE_SRC
 #
 # The venv goes to $ALIGN_DIR/.venv-align (CPU) or $ALIGN_DIR/venv (GPU), the
 # models to $ALIGN_DIR/models (outside git). All three can be overridden with
@@ -21,13 +23,21 @@ fi
 
 GPU=0
 BENCH=0
+TRANSLATE=0
 for arg in "$@"; do
     case "$arg" in
         --gpu) GPU=1 ;;
         --bench-models) BENCH=1 ;;
-        *) echo "install-align.sh: unknown option $arg (use --gpu and/or --bench-models)" >&2; exit 2 ;;
+        --translate) TRANSLATE=1 ;;
+        *) echo "install-align.sh: unknown option $arg (use --gpu, --bench-models and/or --translate)" >&2; exit 2 ;;
     esac
 done
+
+# Translating runs on the processor of the web service's machine; the GPU worker has no part in it.
+if [ "$GPU" -eq 1 ] && [ "$TRANSLATE" -eq 1 ]; then
+    echo "install-align.sh: --translate is for the CPU worker; leave out --gpu." >&2
+    exit 2
+fi
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "$GPU" -eq 1 ]; then
@@ -44,6 +54,27 @@ PYTHON="${PYTHON:-python3}"
 if [ ! -d "$ALIGN_DIR" ] || [ ! -w "$ALIGN_DIR" ]; then
     echo "install-align.sh: $ALIGN_DIR does not exist or is not writable for $(id -un)." >&2
     exit 1
+fi
+
+# Opus-MT, converted to CTranslate2 (int8) beforehand, one directory per language pair; see the
+# README. They are copied, not downloaded: the hub has them in another format. Checked against
+# TRANSLATE_SUMS before anything is copied, so that a broken or different copy never gets listed.
+TRANSLATE_SRC="${TRANSLATE_SRC:-$HOME/.local/share/subtitle-sync/opus-ct2}"
+TRANSLATE_SUMS="${TRANSLATE_SUMS:-$HERE/translate-models.sha256}"
+if [ "$TRANSLATE" -eq 1 ]; then
+    if [ ! -d "$TRANSLATE_SRC" ] || [ ! -r "$TRANSLATE_SUMS" ]; then
+        echo "install-align.sh: no translation models in $TRANSLATE_SRC (set TRANSLATE_SRC) or no $TRANSLATE_SUMS." >&2
+        exit 1
+    fi
+    TRANSLATE_SUMS="$(realpath "$TRANSLATE_SUMS")"
+    # Only names of the shape ./opus-xx-yy/file: the list decides what is copied where.
+    if command grep -v -E '^[0-9a-f]{64}  \./opus-[a-z]+-[a-z]+/[A-Za-z0-9_]+\.[a-z]+$' "$TRANSLATE_SUMS" >&2; then
+        echo "install-align.sh: unexpected line(s) in $TRANSLATE_SUMS (shown above)." >&2
+        exit 1
+    fi
+    echo "== translation models: checking $TRANSLATE_SRC"
+    ( cd "$TRANSLATE_SRC" && sha256sum --check --quiet "$TRANSLATE_SUMS" ) \
+        || { echo "install-align.sh: the models in $TRANSLATE_SRC do not match $TRANSLATE_SUMS; nothing copied." >&2; exit 1; }
 fi
 
 # Revisions are pinned: a model that changes under our feet would silently
@@ -139,10 +170,31 @@ check_sha "$SMALL_SHA" "$MODELS/faster-whisper-small.en/model.bin"
 check_sha "$TURBO_SHA" "$MODELS/faster-whisper-large-v3-turbo/model.bin"
 check_sha "$MMS_FA_SHA" "$MODELS/torch/hub/checkpoints/model.pt"
 
+if [ "$TRANSLATE" -eq 1 ]; then
+    echo "== translation models: copying to $MODELS/translate"
+    while read -r _ rel; do
+        rel="${rel#./}"
+        mkdir -p "$MODELS/translate/${rel%/*}"
+        # through a temporary name: a half copy is never under the real one
+        cp "$TRANSLATE_SRC/$rel" "$MODELS/translate/$rel.part"
+        mv "$MODELS/translate/$rel.part" "$MODELS/translate/$rel"
+    done < "$TRANSLATE_SUMS"
+    ( cd "$MODELS/translate" && sha256sum --check --quiet "$TRANSLATE_SUMS" ) \
+        || { echo "install-align.sh: a copied model is damaged; run again." >&2; exit 1; }
+fi
+
 # sha256 of the weights: the worker checks this file when it starts and
 # refuses to compute (503) when the model on disk no longer matches.
-( cd "$MODELS" && find . -type f \( -name '*.safetensors' -o -name 'model.bin' -o -name '*.pth' -o -name '*.pt' \) \
-    -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS )
+# The translation models are listed from TRANSLATE_SUMS and never hashed from disk: a run without
+# --translate must not bless a file that got damaged since.
+if [ "$TRANSLATE" -eq 1 ]; then
+    TRANSLATE_LINES="$(sed 's|  \./|  ./translate/|' "$TRANSLATE_SUMS")"
+else
+    TRANSLATE_LINES="$(command grep -E '  \./translate/' "$MODELS/SHA256SUMS" 2>/dev/null || true)"
+fi
+( cd "$MODELS" && find . -type f ! -path './translate/*' \( -name '*.safetensors' -o -name 'model.bin' -o -name '*.pth' -o -name '*.pt' \) \
+    -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+  if [ -n "$TRANSLATE_LINES" ]; then printf '%s\n' "$TRANSLATE_LINES" >> SHA256SUMS; fi )
 find "$MODELS" -type d -exec chmod 755 {} +
 find "$MODELS" -type f -exec chmod 644 {} +
 du -sh "$VENV" "$MODELS"

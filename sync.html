@@ -200,6 +200,17 @@ audio{width:100%;margin-top:8px}
 #autoBox button{width:100%;margin-top:8px;padding:6px 8px;line-height:1.3}
 #autoBox small{display:block;font-weight:400;font-size:11px;opacity:.7}
 #autoBox small:empty{display:none}
+/* translating: the same buttons and second lines as above, inside a box that folds */
+.trBody{padding:10px}
+.trBody label{font:600 10px/1 var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--dim)}
+.trBody select{width:100%;margin-top:6px}
+.trTiles{display:flex;gap:8px;margin-top:8px}
+.trTiles button{flex:1;min-width:0;padding:6px 8px;line-height:1.3;min-height:56px}
+.trTiles small{display:block;font-weight:400;font-size:11px;opacity:.7}
+.trTiles small:empty{display:none}
+#trStop,#trAgain{width:100%;margin-top:8px}
+.trBody .few{overflow-wrap:anywhere}
+.trBody .fpsNote{padding:8px 0 0}
 .saveLine{font:400 11px/1.4 var(--sans);color:var(--dim);text-align:center;margin-bottom:10px;
   overflow-wrap:anywhere}
 .qrow{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--line);
@@ -300,6 +311,8 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
   <div id="menuRows"></div>
   <div class="eyebrow" style="margin:12px 0 4px">Na opslaan</div>
   <div id="menuRows2"></div>
+  <div class="eyebrow" style="margin:12px 0 4px">Vertalen</div>
+  <div id="menuRows3"></div>
   <button class="act" id="bMenuDefault" style="width:100%;margin-top:10px">Standaard</button>
 </section>
 
@@ -377,6 +390,29 @@ button.tile.wide{min-width:120px;font:600 13px/1 var(--sans)}
     <button class="act hide" id="bAutoCpu">Op CPU</button>
   </div>
 </section>
+
+<!-- Translating the subtitle of this video, from a subtitle file, a track or the audio. Hidden
+     until the server says what it can translate from (renderTranslate). -->
+<details class="panel fps hide" id="trBox">
+  <summary>Vertalen</summary>
+  <div class="trBody">
+    <label for="trSource">Uit:</label>
+    <select id="trSource"></select>
+    <div class="trTiles">
+      <button class="act" id="bTr_nld"><span>Nederlands</span><small></small></button>
+      <button class="act" id="bTr_eng"><span>Engels</span><small></small></button>
+    </div>
+    <div class="prog hide" id="trProg" style="margin-top:8px;padding:0;border-bottom:0">
+      <div class="lbl"><span id="trTxt"></span><b id="trPct"></b></div>
+      <div class="bar"><div class="fill" id="trFill"></div></div>
+    </div>
+    <button class="act hide" id="trStop">Stop</button>
+    <div class="few hide" id="trMsg"></div>
+    <button class="act hide" id="trAgain">Opnieuw proberen</button>
+    <div class="few hide" id="trCheck"></div>
+    <div class="fpsNote">Loopt de tekst niet gelijk? Eerst Spraak sync en opslaan.</div>
+  </div>
+</details>
 
 <!-- The five main buttons. Taking back a single step is left to Ctrl+Z on a keyboard; on the
      phone a wrong tap is put right with the opposite one, or everything with Herstel. -->
@@ -563,6 +599,10 @@ const S = {
   convStage:0, convTimer:null,
   // --- subtitle from the audio: the server's status and the poller, per video ---
   autoRuns:{}, autoPolls:{}, autoArm:null, autoArmT:null, autoStarting:false,
+  // --- translating: what the server offers for the open video, the chosen source (null: the
+  // server chooses), the second tap that is asked for, and per video what was asked and what
+  // is to be checked afterwards ---
+  tr:null, trSeq:0, trSource:null, trArm:null, trArmT:null, trAsked:{}, trCheck:{}, trShown:null,
   align:null,       // lopende of klare uitlijning: {state, cues (van schijf, via de server), rows, job, cancel}
   alignStopT:null,
 };
@@ -825,6 +865,7 @@ function render(){
   updateAlignButton();
   renderFew();
   renderAuto();
+  renderTranslate();
   $('#cueCount').textContent = S.cues.length ? `\u00b7 ${S.cues.length}` : '';
   renderList(ci);
 }
@@ -900,6 +941,9 @@ function resetFileState(){
   S.base = []; S.cues = []; S.ops = []; S.dirty = false;
   alignReset();     // een uitlijning van het vorige bestand hoort hier niet meer bij
   disarmAuto();     // a first tap for the previous video must not count for the next one
+  disarmTr();
+  S.tr = null; S.trSource = null; S.trSeq++;
+  $('#trBox').open = false;
   S.subPath = null;
   S.subOrigin = null; S.trackId = null; S.trackInfo = null; S.subLangChoice = null;
   S.mkvPath = null; S.embTracks = []; S.subTracks = []; S.langButtons = []; S.langMore = []; S.mkvSize = 0;
@@ -1015,7 +1059,8 @@ function srtText(s, subs){
   const head = `${s.display}${flags} · `;
   if(s.role === 'sync') return head + 'SYNC — ' + (s.stale ? STALE_TXT
     : s.unsure ? 'niet zeker dat dit het origineel is' : 'kopie van het origineel');
-  if(s.role === 'auto') return head + 'AUTO, uit het geluid gemaakt' + (s.stale ? ` · ${STALE_TXT}` : '');
+  if(s.role === 'auto') return head + (translated(s) ? `AUTO, vertaald uit het ${LANG_NAME[s.made.from] || 'onbekend'}`
+    : 'AUTO, uit het geluid gemaakt') + (s.stale ? ` · ${STALE_TXT}` : '');
   if(s.role === 'synced'){
     if(s.stale) return head + 'SYNCED — ' + STALE_TXT;
     let status = EMBED_TXT[s.embed_status] || 'niet in de MKV';
@@ -1108,6 +1153,8 @@ async function refreshList(){
       } else $('#subSel').value = chosen;
     }
     await loadEmbeddedTracks(video);
+    // what there is to translate from, and into, may just have changed
+    await loadTranslate(video);
   }catch(e){ toast('Lijst niet bijgewerkt: ' + e.message, 'err'); }
 }
 
@@ -1864,8 +1911,17 @@ async function goBack(){
 }
 
 // ---------------------------------------------------------------- subtitle from the audio
-const autoItem = () => Object.values(S.subsMeta).find(s => s.role === 'auto') || null;
-const autoOpened = () => S.subOrigin === 'file' && !!S.subMeta && S.subMeta.role === 'auto';
+// An AUTO that is a translation belongs to "Vertalen": "Opnieuw maken" on it would write out
+// the audio, in another language than the one that is open.
+const translated = s => !!s.made && s.made.how === 'translation';
+const fromAudio = s => s.role === 'auto' && !translated(s);
+const autoItem = () => Object.values(S.subsMeta).find(fromAudio) || null;
+const autoOpened = () => S.subOrigin === 'file' && !!S.subMeta && fromAudio(S.subMeta);
+// "Maak ondertitel" writes X.AUTO.en.srt, also when that is now a translation: ask first then.
+const translatedEnglish = () => Object.values(S.subsMeta).some(s => s.role === 'auto' && translated(s)
+  && (s.key || '').startsWith('eng|'));
+// The run of the open video when it writes out the audio; a translation has its own box.
+const audioRun = () => { const r = S.autoRuns[S.file]; return r && r.kind !== 'translate' ? r : null; };
 // An ordinary English subtitle, loose or in the video: not the forced one with the foreign lines.
 const hasEnglish = () => Object.values(S.subsMeta).some(s => (s.key || '').startsWith('eng|0|')
   && (s.role === 'original' || s.role === 'synced')) || S.subTracks.some(t => t.language === 'eng' && !t.forced);
@@ -1873,8 +1929,9 @@ const hasEnglish = () => Object.values(S.subsMeta).some(s => (s.key || '').start
 // What the button is now, or null when it has no business on the page.
 function autoView(){
   if(!S.file) return null;
-  const run = S.autoRuns[S.file];
-  if(run && run.state === 'running') return 'running';
+  const run = audioRun();
+  // one task at a time: while translating there is nothing to tap here
+  if((S.autoRuns[S.file] || {}).state === 'running') return run ? 'running' : null;
   // Not before the tracks are in: it would flash past on every MKV with English inside.
   if(!S.tracksLoaded) return null;
   if(run && run.state === 'failed') return 'failed';
@@ -1889,7 +1946,7 @@ function put(sel, text){
   if(el.textContent !== text) el.textContent = text;
 }
 function renderAuto(){
-  const view = autoView(), run = S.autoRuns[S.file];
+  const view = autoView(), run = audioRun();
   $('#autoBox').classList.toggle('hide', !view);
   if(!view) return;
   const running = view === 'running';
@@ -1902,6 +1959,7 @@ function renderAuto(){
   // 1.2 times the duration: measured on the CPU worker (39 min writing out and 9 refining, for 41).
   const cpu = S.videoDur ? `ongeveer ${Math.round(S.videoDur * 1.2 / 60000)} minuten` : 'ongeveer zo lang als de aflevering';
   const msg = S.autoArm === 'cpu' ? `Duurt ${cpu} en is minder goed. Tik nog eens`
+    : S.autoArm === 'redo' && view === 'make' ? 'Er is al een vertaalde Engelse ondertitel. Tik nog eens'
     : view === 'failed' ? run.reason
     : run && run.state === 'stopped' ? 'gestopt' : '';
   $('#autoMsg').classList.toggle('hide', !msg);
@@ -1909,7 +1967,8 @@ function renderAuto(){
   put('#autoMain', running ? (run.stopping ? 'Stoppen…' : 'Stop')
     : view === 'failed' ? 'Opnieuw proberen'
     : view === 'redo' ? (S.autoArm === 'redo' ? 'Tik nog eens' : 'Opnieuw maken')
-    : view === 'open' ? 'Open automatische ondertitel' : 'Maak ondertitel');
+    : view === 'open' ? 'Open automatische ondertitel'
+    : S.autoArm === 'redo' ? 'Tik nog eens' : 'Maak ondertitel');
   put('#autoSub', view === 'make' ? 'uit het geluid, ongeveer 2 minuten' : '');
   $('#bAutoCpu').classList.toggle('hide', view !== 'failed');
   put('#bAutoCpu', S.autoArm === 'cpu' ? 'Tik nog eens' : 'Op CPU');
@@ -1960,7 +2019,7 @@ function watchAuto(video, status){
     try{
       let d = await api('/api/autosub/job?path=' + encodeURIComponent(video));
       // the server does not remember a run over a restart
-      if(!d.state) d = {state:'failed', reason:'de dienst is herstart; er is niets geschreven'};
+      if(!d.state) d = {...S.autoRuns[video], state:'failed', reason:'de dienst is herstart; er is niets geschreven'};
       if(d.state === 'running'){
         S.autoRuns[video] = {...d, stopping:!!(S.autoRuns[video] || {}).stopping};
       } else {
@@ -1971,20 +2030,23 @@ function watchAuto(video, status){
       const run = S.autoRuns[video];
       if(run) run.phase = 'geen verbinding: ' + e.message;     // asked again in a second
     }finally{ asking = false; }
-    renderAuto();
+    renderAuto(); renderTranslate();
   }, 1000);
 }
 
 async function autoEnded(video, d){
   S.autoRuns[video] = d;
+  const translation = d.kind === 'translate';
   if(d.state === 'stopped'){ toast('gestopt', 'ok'); return; }
   if(d.state === 'failed'){
     toast((S.file === video ? '' : episode(baseName(video)) + ': ') + d.reason, 'err', 8000); return;
   }
   delete S.autoRuns[video];
+  if(translation) S.trCheck[video] = {times:d.check || [], total:d.check_total || 0};
+  const what = translation ? 'Vertaling' : 'Automatische ondertitel';
   const note = d.jellyfin === false ? ' · Jellyfin ziet ze pas bij de volgende scan' : '';
   if(S.file !== video){
-    toast(`Automatische ondertitel voor ${episode(baseName(video))} is klaar${note}`, 'ok', 8000);
+    toast(`${what} voor ${episode(baseName(video))} is klaar${note}`, 'ok', 8000);
     // so that opening that video from the list shows it
     const e = entries.find(x => x.path === video);
     if(e){
@@ -2000,12 +2062,12 @@ async function autoEnded(video, d){
   const path = listedPath(d.path);
   // unsaved work is never pushed aside
   if(S.dirty || !path){
-    toast(`Automatische ondertitel klaar, ze staat in de lijst${note}`, 'ok', 8000);
+    toast(`${what} klaar, ze staat in de lijst${note}`, 'ok', 8000);
     return;
   }
   $('#subSel').value = path;
   await loadSub(path);
-  toast(`Ondertitel gemaakt: ${d.cues} regels${note}`, 'ok', 6000);
+  toast(`${translation ? 'Vertaald' : 'Ondertitel gemaakt'}: ${d.cues} regels${note}`, 'ok', 6000);
 }
 
 // After opening a video (also after a reload of the page): is something running or failed?
@@ -2029,12 +2091,176 @@ $('#bAuto').onclick = () => {
   if(view === 'running') stopAuto();
   else if(view === 'open') openAuto();
   else if(view === 'redo' && S.autoArm !== 'redo') armAuto('redo');
-  else if(view) startAuto('gpu', !!autoItem());
+  else if(view === 'make' && translatedEnglish() && S.autoArm !== 'redo') armAuto('redo');
+  else if(view) startAuto('gpu', !!autoItem() || translatedEnglish());
 };
 // Two taps: it takes about as long as the episode and is less good. Never by itself.
 $('#bAutoCpu').onclick = () => {
   if(S.autoArm !== 'cpu') armAuto('cpu');
-  else startAuto('cpu', !!autoItem());
+  else startAuto('cpu', !!autoItem() || translatedEnglish());
+};
+
+// ---------------------------------------------------------------- translating
+const LANG_NAME = {eng:'Engels', nld:'Nederlands', deu:'Duits', swe:'Zweeds', nor:'Noors', dan:'Deens',
+  fra:'Frans', spa:'Spaans', fin:'Fins'};
+const TARGETS = ['nld', 'eng'];
+
+// What the server can translate from. A server from before this has no such route (the page is
+// live before the service is restarted): the box then stays away, without a message.
+async function loadTranslate(video){
+  const token = S._fileToken, seq = ++S.trSeq;
+  let d = null;
+  try{ d = await api('/api/translate/options?path=' + encodeURIComponent(video)); }
+  catch(e){ if(e.status !== 404 && token === S._fileToken) toast('Vertalen: ' + e.message, 'err', 6000); }
+  if(token !== S._fileToken || seq !== S.trSeq) return;
+  const first = !S.tr;
+  S.tr = d && d.targets ? d.targets : null;
+  if(!S.tr) return;
+  fillSources();
+  // open when there is no complete Dutch subtitle; decided once, after that the taps decide
+  if(first) $('#trBox').open = !S.tr.nld.complete;
+  renderTranslate();
+}
+
+// One list for both tiles: the server's order, a source that cannot be used greyed with why.
+function allSources(){
+  const seen = new Map();
+  TARGETS.forEach(t => (S.tr[t].sources || []).forEach(x => { if(!seen.has(x.id)) seen.set(x.id, x); }));
+  // Each target list is in order but leaves out its own language: put English back in front.
+  const rank = x => x.audio ? 2 : x.role === 'auto' ? 1 : 0;
+  return [...seen.values()].sort((a,b) => rank(a) - rank(b) || (b.lang === 'eng') - (a.lang === 'eng'));
+}
+const defaultSource = () => S.tr.nld.best || S.tr.eng.best || '';
+
+function fillSources(){
+  const sel = $('#trSource'), list = allSources();
+  if(!list.some(x => x.id === S.trSource)) S.trSource = null;
+  sel.innerHTML = '';
+  list.forEach(x => {
+    const o = document.createElement('option');
+    o.value = x.id; o.textContent = x.label + (x.reason ? ` \u2014 ${x.reason}` : '');
+    o.disabled = !!x.reason;
+    sel.appendChild(o);
+  });
+  sel.value = S.trSource || defaultSource();
+}
+
+// The source a tile would use now, or null: nothing usable, or already in that language.
+function sourceFor(target){
+  const t = S.tr[target], id = S.trSource || t.best;
+  return (t.sources || []).find(x => x.id === id && !x.reason) || null;
+}
+// The source is the subtitle that is open with changes that are not on disk yet.
+function unsavedSource(x){
+  if(!S.dirty || !x) return false;
+  if(x.srt_path) return S.subOrigin === 'file' && !!S.subPath && plainPath(x.srt_path) === plainPath(S.subPath);
+  return !x.audio && S.subOrigin === 'embedded' && x.track_id === S.trackId;
+}
+
+function disarmTr(){ clearTimeout(S.trArmT); S.trArm = null; }
+
+function renderTranslate(){
+  const run = S.autoRuns[S.file], mine = run && run.kind === 'translate' ? run : null;
+  const running = !!mine && mine.state === 'running';
+  const offered = S.tr && TARGETS.filter(t => (S.tr[t].sources || []).length);
+  const show = !!S.file && !!S.tr && (offered.length > 0 || running);
+  $('#trBox').classList.toggle('hide', !show);
+  if(!show) return;
+  // a task that runs or failed is not left folded away
+  if(mine && S.trShown !== mine.state + S.file){ $('#trBox').open = true; }
+  S.trShown = mine ? mine.state + S.file : null;
+
+  $('#trSource').disabled = running;
+  const busy = (run && run.state === 'running') || S.autoStarting;
+  let why = '';
+  TARGETS.forEach(target => {
+    const t = S.tr[target], b = $('#bTr_' + target);
+    const chosen = S.trSource && !(t.sources || []).some(x => x.id === S.trSource);   // already that language
+    const gone = !(t.sources || []).length || chosen;
+    b.classList.toggle('hide', running || gone);
+    const x = sourceFor(target);
+    b.disabled = !!busy || !!t.blocked || !x;
+    const small = b.querySelector('small');
+    const text = S.trArm === target ? 'Tik nog eens' : !x ? '' : x.audio ? 'uit het geluid'
+      : x.lang ? `uit het ${LANG_NAME[x.lang] || x.lang}` : '';
+    if(small.textContent !== text) small.textContent = text;
+    if(!gone && !why) why = t.blocked || (!x ? 'Geen bruikbare bron' : '');
+  });
+
+  $('#trProg').classList.toggle('hide', !running);
+  $('#trStop').classList.toggle('hide', !running);
+  if(running){
+    put('#trTxt', `${mine.place_label} · ${mine.phase || 'bezig'}`);
+    put('#trPct', `${mine.percent || 0}%`);
+    $('#trFill').style.width = (mine.percent || 0) + '%';
+    put('#trStop', mine.stopping ? 'Stoppen…' : 'Stop');
+  }
+  const failed = !!mine && mine.state === 'failed';
+  $('#trAgain').classList.toggle('hide', !failed);
+
+  const source = sourceFor('nld') || sourceFor('eng');
+  const msg = S.trArm === 'unsaved' ? 'Sla eerst op'
+    : S.trArm ? `Er is al een ${S.trArm === 'nld' ? 'Nederlandse' : 'Engelse'} ondertitel. Tik nog eens om toch te vertalen`
+    : running ? ''
+    : failed ? mine.reason
+    : mine && mine.state === 'stopped' ? 'gestopt'
+    : why || (source && source.late ? 'Deze bron loopt meer dan een minuut langer dan de video.' : '');
+  $('#trMsg').classList.toggle('hide', !msg);
+  put('#trMsg', msg);
+
+  const check = !running && !failed && S.trCheck[S.file];
+  const doubt = check && check.total
+    ? `${check.total} ${check.total === 1 ? 'regel' : 'regels'} nakijken: ${check.times.join(', ')}`
+      + (check.total > check.times.length ? ', …' : '') : '';
+  $('#trCheck').classList.toggle('hide', !doubt);
+  put('#trCheck', doubt);
+}
+
+async function startTranslate(target, source){
+  const video = S.file;
+  if(!video || S.autoStarting) return;
+  disarmTr();
+  S.autoStarting = true;       // a double tap starts one run
+  renderTranslate();
+  const t = S.tr[target];
+  // redo: an AUTO of that language is there, and the second tap said to do it anyway
+  const body = {path:video, target, source, redo:!!t.auto, sounds:CFG.sounds === 'keep'};
+  S.trAsked[video] = {target, source};
+  delete S.trCheck[video];
+  try{
+    const d = await api('/api/translate/start', {method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)});
+    watchAuto(video, d.job);
+  }catch(e){ toast(e.message, 'err', 6000); }
+  finally{ S.autoStarting = false; render(); }
+}
+
+// The chosen source as the server wants it; null when none was chosen.
+function sourceBody(x){
+  if(!x || !S.trSource) return null;
+  return x.audio ? {audio:true} : x.srt_path ? {srt_path:x.srt_path} : {track_id:x.track_id};
+}
+
+function tapTranslate(target){
+  if(!S.tr) return;
+  const t = S.tr[target], x = sourceFor(target);
+  if(!x) return;
+  const arm = what => { disarmTr(); S.trArm = what;
+    S.trArmT = setTimeout(() => { S.trArm = null; renderTranslate(); }, 10000); renderTranslate(); };
+  if(unsavedSource(x)) return arm('unsaved');
+  if((t.exists || t.auto) && S.trArm !== target) return arm(target);
+  startTranslate(target, sourceBody(x));
+}
+TARGETS.forEach(t => $('#bTr_' + t).onclick = () => tapTranslate(t));
+$('#trSource').onchange = () => { S.trSource = $('#trSource').value; disarmTr(); renderTranslate(); };
+$('#trStop').onclick = () => stopAuto();
+// The same again: the same target and source. After a reload of the page the source that was
+// chosen is not known; the server then chooses.
+$('#trAgain').onclick = () => {
+  const run = S.autoRuns[S.file];
+  if(!run || !S.tr) return;
+  const asked = S.trAsked[S.file] || {target:run.target, source:null};
+  if(S.tr[asked.target]) startTranslate(asked.target, asked.source);
 };
 
 // ---------------------------------------------------------------- MKV: omzetknop / ingest
@@ -2309,6 +2535,8 @@ function loadSettings(){
   CFG.align_method = ALIGN_METHODS.includes(am) && am ? am : (ALIGN_METHODS.includes(stored.align_method) ? stored.align_method : null);
   const m = q.get('method');
   CFG.method = METHODS.includes(m) ? m : (METHODS.includes(stored.method) ? stored.method : 'auto');
+  const so = q.get('sounds');
+  CFG.sounds = so === 'keep' || so === 'drop' ? so : stored.sounds === 'keep' ? 'keep' : 'drop';
 }
 function saveSettings(){
   try{ localStorage.setItem(STORE, JSON.stringify(CFG)); }catch(e){ /* privémodus: de waarde geldt dan alleen nu */ }
@@ -2343,8 +2571,13 @@ function tile(txt, onTap, label){
   return b;
 }
 function buildMenu(){
-  const box = $('#menuRows'), box2 = $('#menuRows2');
-  box.innerHTML = ''; box2.innerHTML = '';
+  const box = $('#menuRows'), box2 = $('#menuRows2'), box3 = $('#menuRows3');
+  box.innerHTML = ''; box2.innerHTML = ''; box3.innerHTML = '';
+  const sb = tile('', () => { CFG.sounds = CFG.sounds === 'keep' ? 'drop' : 'keep'; saveSettings(); paintMenu(); }, 'geluiden weglaten');
+  sb.classList.add('wide'); sb.id = 'tileSounds';
+  const labS = document.createElement('div'); labS.className = 'setting';
+  labS.innerHTML = '<div class="lab">Geluiden zoals [deur slaat] weglaten<small>tik om te wisselen; geldt voor de volgende vertaling</small></div>';
+  labS.appendChild(sb); box3.appendChild(labS);
   SETTINGS.forEach(d => {
     const v = document.createElement('span');
     v.className = 'v'; v.id = 'set_' + d.k;
@@ -2384,6 +2617,8 @@ function paintMenu(){
     : `standaard${S.serverAlignMethod ? ' (' + ALIGN_METHOD_TXT[S.serverAlignMethod] + ')' : ''}`;
   if(jb) jb.textContent = CFG.jump_min ? `${CFG.jump_min} min` : 'uit';
   if(mb) mb.textContent = METHOD_TXT[CFG.method];
+  const sb = $('#tileSounds');
+  if(sb) sb.textContent = CFG.sounds === 'keep' ? 'uit' : 'aan';
 }
 $('#bMenu').onclick = () => {
   const open = $('#menuBar').classList.toggle('hide') === false;
@@ -2391,7 +2626,7 @@ $('#bMenu').onclick = () => {
 };
 $('#bMenuDefault').onclick = () => {
   SETTINGS.forEach(d => CFG[d.k] = d.def);
-  CFG.align_method = null; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT;
+  CFG.align_method = null; CFG.method = 'auto'; CFG.jump_min = JUMP_DEFAULT; CFG.sounds = 'drop';
   saveSettings(); paintMenu();
 };
 
@@ -2760,6 +2995,7 @@ async function poll(){
       if(d.video_path) loadEmbeddedTracks(d.video_path);
       if(d.video_path) loadFps(d.video_path);
       if(d.video_path) checkAuto(d.video_path);
+      if(d.video_path) loadTranslate(d.video_path);
     }
   }catch(e){
     $('#dot').className = 'dot err';
@@ -2848,6 +3084,7 @@ function openEntry(e){
   loadEmbeddedTracks(e.path);
   loadFps(e.path);
   checkAuto(e.path);
+  loadTranslate(e.path);
   // Audio wordt NIET meer automatisch uitgepakt (was hier: prepare(e.path)).
   // De gebruiker hoort het geluid van de tv of de speler-pc en gebruikt de
   // browser-audio meestal niet; elk geopend bestand startte zo een ffmpeg-run

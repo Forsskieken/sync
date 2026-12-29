@@ -19,6 +19,32 @@ def out(o):
     print(json.dumps(o), flush=True)
 
 
+if meta.get("method") == "translate":
+    # "Line 3." becomes "Zin 3."; FAKE_TRANSLATE names a JSON file {text: translation} instead.
+    # FAKE_SEEN names a file that collects what every run was asked for.
+    if os.environ.get("FAKE_SEEN"):
+        with open(os.environ["FAKE_SEEN"], "a") as f:
+            f.write(json.dumps({k: meta[k] for k in ("source", "target", "todo", "names", "lines")}) + "\n")
+    out({"progress": 0, "total": len(meta["todo"])})
+    table = json.load(open(os.environ["FAKE_TRANSLATE"])) if os.environ.get("FAKE_TRANSLATE") else {}
+    todo = [x for x in meta["lines"] if x["i"] in meta["todo"]]
+    if mode == "lost":
+        todo = todo[1:]
+    if mode == "extra":
+        out({"translated": [[10 ** 6, "Zin."]]})
+    if mode == "doubt":
+        table = {x["text"]: "Zin." * 20 for x in todo}
+    for n, x in enumerate(todo):
+        out({"translated": [[x["i"], table.get(x["text"], x["text"].replace("Line", "Zin"))]]})
+        if n == int(os.environ.get("FAKE_AFTER", "0")) and mode in ("sleep", "crash"):
+            if mode == "crash":
+                sys.exit(2)
+            open(os.environ["FAKE_PIDFILE"], "w").write(str(os.getpid()))
+            for _ in range(600):
+                time.sleep(0.1)
+                out({"progress": n + 1, "total": len(meta["todo"])})
+    out({"done": True, "method": "translate", "model": "opus-mt", "lines": len(todo), "retried": 0, "device": "cpu"})
+    sys.exit(0)
 out({"event": "loaded", "load_s": 0.1, "device": args.device, "rss_mib": 10})
 if meta.get("method") == "transcribe":
     # FAKE_WORDS words, half a second apart, in pieces of 1000 like the real child. FAKE_TRANSCRIPT
@@ -42,7 +68,13 @@ if meta.get("method") == "transcribe":
         words = [[f" word{n}.", n * 0.5, n * 0.5 + 0.4, 0.9] for n in range(int(os.environ.get("FAKE_WORDS", "6")))]
     for a in range(0, len(words), 1000):
         out({"transcript": words[a:a + 1000]})
+    # FAKE_LANGUAGE: what a job with "language" says it heard
+    heard = os.environ.get("FAKE_LANGUAGE", "deu")
+    if "language" in meta and heard == "ita":
+        out({"done": False, "error": "language not supported", "language": "it"})
+        sys.exit(0)
     out({"done": True, "method": "transcribe", "device": args.device, "refine": meta.get("refine", True),
+         **({"language": heard} if "language" in meta else {}),
          "model": "small.en" if args.device == "cpu" else "large-v3-turbo", "cached": False, "rtf": 0.02,
          "load_s": 0.1, "words": len(words) + int(os.environ.get("FAKE_MISCOUNT", "0")), "peak_rss_mib": 10})
     sys.exit(0)

@@ -198,6 +198,12 @@ def _mkvmerge_json(path: Path) -> dict:
         raise MkvError(f"mkvmerge gaf geen leesbare JSON voor {path.name}: {e}") from e
 
 
+def _count(value) -> Optional[int]:
+    """A positive whole number from mkvmerge's properties (some come as text), else None."""
+    text = str(value) if value is not None else ""
+    return int(text) or None if text.isdigit() and len(text) < 8 else None
+
+
 def identify(path: Path) -> dict:
     """Sporenlijst van path, via `mkvmerge -J`. Werkt ook op AVI/MP4 (mkvmerge
     leest die), zodat mkv.ingest() dezelfde functie gebruikt als de webweg.
@@ -243,6 +249,9 @@ def identify(path: Path) -> dict:
             "hearing_impaired": bool(props.get("flag_hearing_impaired")),
             "editable": editable,
             "reason": reason,
+            # How many subtitles the track holds, when the file says so (mkvmerge's statistics
+            # tags, else the index); None when it cannot be told without taking it out.
+            "cues": _count(props.get("tag_number_of_frames")) or _count(props.get("num_index_entries")),
         })
     return {
         "path": str(path),

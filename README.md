@@ -36,6 +36,9 @@ buttons go down to a tenth of a second.
 - **Nudge subtitles embedded in an MKV**, not just loose `.srt` files: pick a
   track, fix the timing, save, and **Inbedden** puts the result into the
   container. That is the one button that stops the playback of that file.
+- **Translate.** One tap makes a Dutch or English subtitle from a subtitle file,
+  a track in the video or the spoken words, on your own machine. See
+  *Translating a subtitle*.
 - **Convert to MKV.** A video with a loose `.srt` next to it becomes one MKV
   with the subtitle built in, without re-encoding, so the collection ends up
   in one shape.
@@ -618,6 +621,63 @@ subtitle.
   run also sends a message through `HA_WEBHOOK_URL`; success sends none. Logs hold
   file names and counts, never subtitle text.
 
+## Translating a subtitle
+
+**Vertalen**, the box under the subtitle list, has a tile for Dutch and one for
+English. The result is `X.AUTO.nl.srt` (or `.en.srt`) next to the video. It is
+machine translation by [Opus-MT](https://huggingface.co/Helsinki-NLP): quick and
+light, and in our own measurement about 8 in 100 lines had the meaning wrong.
+Good enough to follow a film, not to replace a human subtitle.
+
+- **From what.** The page takes the best source itself: written text before the
+  audio; English first, then the spoken language; `SYNCED` before the original,
+  an ordinary file before one for the hard of hearing. **Uit:** picks another.
+  Never used: forced subtitles, picture subtitles (PGS, VobSub), a file of an
+  earlier release of the video, and anything that is a translation itself.
+- **Source languages.** English, German, Swedish, Norwegian, Spanish and Finnish
+  go straight to Dutch; Danish and French go by way of English. To English:
+  Swedish, Norwegian, Danish, German, French, Spanish and Finnish.
+- **The times are those of the source.** If they are off, put the source right
+  first (*Spraak sync* or by hand, then *Opslaan*) and translate again.
+- **Sentence by sentence, without context.** A sentence that runs over several
+  cues is translated as one and cut up again.
+- **Names** stay as they are: the role names Jellyfin lists for the video, and
+  words written with a capital in the middle of a sentence.
+- **Sounds** like `[door slams]` and speaker labels are left out; the menu has a
+  tile to keep them (`?sounds=keep`).
+- **Checks.** A missing or empty line, or text that is not in the asked language,
+  means no file. Lines that look doubtful are listed with their times; more than
+  5 in 100 of them means no file either. A half file is never written.
+- **What it never does.** It does not overwrite a subtitle somebody else made,
+  and *Inbedden* will not put a translation into a video that already holds a
+  subtitle of that language from someone else.
+- **From the audio** needs the GPU worker: it writes out the speech in that
+  language, and the machine of the web service translates it.
+- **Stop**, a restart or a failure keeps the lines that were done until the next
+  nightly cleaning of the cache; tapping again only does the rest.
+
+Translating runs on the CPU of the web service's machine, in the CPU worker, at
+low priority and on at most 4 threads (about a minute for 600 lines on a 2012
+Xeon). No GPU, no cloud service, and no subtitle text in any log.
+
+**Install the models.** They are not in git (1.6 GB). Convert each
+`Helsinki-NLP/opus-mt-*` model once with `ct2-transformers-converter
+--quantization int8` into one folder per model (`opus-en-nl`, ...), with
+`source.spm` and `target.spm` copied along; `translate-models.sha256` lists the
+folders and files expected. Then, on the machine of the web service, as the user
+that owns the install:
+
+```bash
+TRANSLATE_SRC=/path/to/converted ./install-align.sh --translate
+```
+
+Models you converted yourself have other checksums than the ones listed: write
+your own list (`cd /path/to/converted && sha256sum ./*/* > ../mine.sha256`) and
+pass it as `TRANSLATE_SUMS`. Restart the worker and the web service afterwards.
+A model that no longer matches its checksum switches translating off and sends
+one message through `HA_WEBHOOK_URL`. The Opus-MT models are by the University
+of Helsinki, CC-BY 4.0.
+
 ## Subtitle language
 
 - The language comes from the filename suffix: `film.nl.srt`, `film.eng.srt`,
@@ -710,6 +770,8 @@ All of it comes from `subtitle-sync.env`, which is mode 600 and never committed.
 | `/api/autosub/start` | POST | `{path, place: "gpu" or "cpu", redo}` → makes `X.AUTO.en.srt` from the audio, returns `{job}`. `400` when the first audio track is not English or the video is too long for the CPU, `409` when the file exists without `redo` or another job runs |
 | `/api/autosub/job?path=` | GET | The latest run for this video since the service started: `{state: running/done/failed/stopped, place, place_label, phase, percent, reason, path, cues, jellyfin}`, or `{state: null}` |
 | `/api/autosub/stop` | POST | `{path}` → stops the running one; nothing is written |
+| `/api/translate/options?path=` | GET | Per target language (`nld`, `eng`): `{exists, complete, auto, blocked, sources, best}`. Reads only |
+| `/api/translate/start` | POST | `{path, target, source, redo, sounds}` → makes `X.AUTO.nl.srt` or `.en.srt`; `source` is `null` (the server chooses), `{srt_path}`, `{track_id}` or `{audio: true}`. `400` for a source that cannot be used, `409` when the file exists without `redo`, there is a checked `SYNCED`, or a job runs. Followed and stopped with the two `autosub` routes above; the state then has `kind: "translate"`, `target`, `source_label`, `check` and `check_total` |
 | `/api/mkv/tracks?path=` | GET | Tracks in a container, with `editable`/`reason` per track and the language tiles to offer |
 | `/api/mkv/extract` | POST | `{path, track_id}` → starts extracting an embedded track, returns `{job}` |
 | `/api/mkv/job?id=` | GET | State, percentage, phase and error of a track/mux job; a finished extract also carries `cues` |

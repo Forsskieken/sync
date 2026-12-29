@@ -85,6 +85,32 @@ def auto_job(state, **extra):
             "percent": 40, "reason": None, "path": None, "cues": None, "jellyfin": None, **extra}
 
 
+def source(sid, lang, role="original", **extra):
+    """one source of /api/translate/options, as the server gives it"""
+    name = {"eng": "Engels", "dan": "Deens", None: "Taal onbekend"}[lang]
+    audio = sid == "audio"
+    return {"id": sid, "label": "Geluid" if audio else f"{name} \u00b7 ondertitel", "lang": lang, "role": role,
+            "reason": None, "late": False, "srt_path": sid[4:] if sid.startswith("srt:") else None,
+            "track_id": int(sid[6:]) if sid.startswith("track:") else None, "audio": audio, **extra}
+
+
+def options(sources=None, **nld):
+    """the answer of /api/translate/options; extra fields go to the Dutch target"""
+    sources = [source("srt:" + SRT, "eng")] if sources is None else sources
+    targets = {}
+    for t in ("nld", "eng"):
+        offered = [x for x in sources if x["lang"] != ("eng" if t == "eng" else "nld")]
+        targets[t] = {"exists": False, "complete": False, "auto": False, "blocked": None, "sources": offered,
+                      "best": next((x["id"] for x in offered if not x["reason"]), None)}
+    targets["nld"].update(nld)
+    return {"targets": targets}
+
+
+def translate_job(state, **extra):
+    return auto_job(state, **{"kind": "translate", "target": "nld", "place_label": "webdoos", "phase": "vertalen",
+                              "source_label": "Engels \u00b7 ondertitel", "check": [], "check_total": 0, **extra})
+
+
 def _handler(session):
     class H(http.server.BaseHTTPRequestHandler):
         def _send(self, body, ctype="application/json"):
@@ -131,6 +157,8 @@ def _handler(session):
                 if answer["state"] == "done" and self.server.after_auto:
                     self.server.subs = self.server.after_auto
                 self._send(answer)
+            elif p == "/api/translate/options" and self.server.tr:
+                self._send(self.server.tr)
             elif p == "/api/align/job":
                 self._send(self.server.align_job)
             elif p == "/api/align/where":
@@ -150,8 +178,12 @@ def _handler(session):
                                     "cues": EMB_CUES}})
             elif p == "/api/autosub/start":
                 self._send({"job": auto_job("running")})
+            elif p == "/api/translate/start":
+                self._send({"job": translate_job("running")})
             elif p == "/api/autosub/stop":
-                self.server.auto = [auto_job("stopped")]
+                running = self.server.auto[0]
+                self.server.auto = [translate_job("stopped") if running.get("kind") == "translate"
+                                    else auto_job("stopped")]
                 self._send({"ok": True})
             elif p == "/api/align/start":
                 self._send({"job": "a1", "source": "srt"})
@@ -245,7 +277,7 @@ class SyncHtml(unittest.TestCase):
     def run_page(self, script="", wait=4000, query="", extra="null", refresh_answer=None, align_job=None, item_answer=None,
                  subs=None, tracks=None, pending=None, ass_refusals=0, idle=None, stale_refusals=0, client=None,
                  stop="stopped", save_stop="stopped", budget=None, after_embed=None, duration_ms=None, auto=None,
-                 after_auto=None, etags=None):
+                 after_auto=None, etags=None, tr=None):
         probe = (PROBE.replace("%s", extra).replace("@@SCRIPT@@", script).replace("@@WAIT@@", str(wait)))
         page = HTML.read_text(encoding="utf-8").replace("</body>", probe + "</body>")
         session = SESSION if client is None else {**SESSION, "client": client}
@@ -261,6 +293,7 @@ class SyncHtml(unittest.TestCase):
         srv.idle = idle
         srv.duration_ms = duration_ms
         srv.auto, srv.after_auto = list(auto or [{"state": None}]), after_auto
+        srv.tr = tr
         srv.after_embed = after_embed       # the list from the tap on Inbedden on
         srv.item_answer = item_answer or {"ok": True, "verified": True, "waited_s": 1, "index": 3}
         srv.refresh_answer = refresh_answer or {"ok": True, "method_used": "replay", "index": 3,
@@ -451,6 +484,133 @@ class SyncHtml(unittest.TestCase):
         names = "[...document.querySelectorAll('#subSel option')].map(o=>o.textContent)"
         r = self.run_page(extra=names, subs=[entry(AUTO, "auto")])
         self.assertIn("Engels · AUTO, uit het geluid gemaakt", r["extra"])
+
+    # ---- translating: one test per state
+    TR = ("(()=>{const q=s=>document.querySelector(s),shown=s=>!!q(s)&&q(s).offsetParent!==null,"
+          "tile=t=>shown('#bTr_'+t)?{small:q('#bTr_'+t+' small').textContent,off:q('#bTr_'+t).disabled}:null;"
+          "return {box:!q('#trBox').classList.contains('hide'),unfolded:q('#trBox').open,nld:tile('nld'),eng:tile('eng'),"
+          "msg:shown('#trMsg')?q('#trMsg').textContent:'',stop:shown('#trStop'),"
+          "bar:shown('#trProg')?q('#trTxt').textContent+' '+q('#trPct').textContent:'',"
+          "again:shown('#trAgain'),check:shown('#trCheck')?q('#trCheck').textContent:'',"
+          "options:[...q('#trSource').options].map(o=>[o.textContent,o.disabled]),"
+          "open:S.subPath,dirty:S.dirty,auto:shown('#bAuto')?q('#autoMain').textContent:'',"
+          "toast:q('#toast').textContent}})()")
+    NL_AUTO = "/media/demo/Serie S01E01.AUTO.nl.srt"
+
+    def translating(self, clicks=(), script="", **kw):
+        kw.setdefault("tr", options())
+        script += "".join(f"setTimeout(()=>document.querySelector('{sel}').click(),{at});" for at, sel in clicks)
+        r = self.run_page(script, extra=self.TR, **kw)
+        self.assertEqual(r["errs"], [])
+        return r["extra"]
+
+    def asked(self):
+        return [body for p, body in self.posts if p == "/api/translate/start"]
+
+    def made(self, path=None):
+        nld = {"key": "nld|0|0", "language": "dut", "display": "Nederlands"}
+        return entry(path or self.NL_AUTO, "auto", made={"how": "translation", "from": "eng"}, **nld)
+
+    def test_translate_ready_and_one_tap_starts(self):
+        b = self.translating()
+        self.assertEqual((b["box"], b["unfolded"], b["nld"], b["eng"], b["msg"]),
+                         (True, True, {"small": "uit het Engels", "off": False}, None, ""))
+        self.translating([(2000, "#bTr_nld")], wait=2600, auto=[auto_job(None), translate_job("running")])
+        self.assertEqual(self.asked(), [{"path": VIDEO, "target": "nld", "source": None, "redo": False,
+                                         "sounds": False}])
+
+    def test_translate_box_folded_when_dutch_is_complete_and_gone_on_an_old_server(self):
+        b = self.translating(tr=options(exists=True, complete=True))
+        self.assertEqual((b["box"], b["unfolded"]), (True, False))
+        b = self.translating(tr=None)
+        self.assertEqual((b["box"], b["toast"]), (False, "4 cues geladen"))
+
+    def test_translate_sources_the_choice_goes_along_and_sounds_from_the_url(self):
+        srcs = [source("srt:" + SRT, "eng"), source("track:3", "dan"),
+                source("audio", None, "audio", reason="GPU-doos onbereikbaar")]
+        b = self.translating(tr=options(srcs))
+        self.assertEqual(b["options"], [["Engels \u00b7 ondertitel", False], ["Deens \u00b7 ondertitel", False],
+                                        ["Geluid \u2014 GPU-doos onbereikbaar", True]])
+        self.assertEqual(b["eng"], {"small": "uit het Deens", "off": False})
+        choose = ("setTimeout(()=>{const s=document.querySelector('#trSource');s.value='track:3';"
+                  "s.dispatchEvent(new Event('change'))},1800);")
+        self.translating([(2200, "#bTr_eng")], script=choose, tr=options(srcs), query="?sounds=keep", wait=2800)
+        self.assertEqual(self.asked(), [{"path": VIDEO, "target": "eng", "source": {"track_id": 3},
+                                         "redo": False, "sounds": True}])
+        # an English source chosen: the tile "Engels" is gone
+        choose = choose.replace("track:3", "srt:" + SRT)
+        self.assertIsNone(self.translating(script=choose, tr=options(srcs))["eng"])
+
+    def test_translate_exists_asks_a_second_tap(self):
+        tr = options(exists=True, auto=True)
+        b = self.translating([(2000, "#bTr_nld")], tr=tr, wait=2600)
+        self.assertEqual(b["msg"], "Er is al een Nederlandse ondertitel. Tik nog eens om toch te vertalen")
+        self.assertEqual((b["nld"]["small"], self.asked()), ("Tik nog eens", []))
+        self.translating([(2000, "#bTr_nld"), (2400, "#bTr_nld")], tr=tr, wait=3000)
+        self.assertEqual([a["redo"] for a in self.asked()], [True])
+
+    def test_translate_blocked(self):
+        b = self.translating([(2000, "#bTr_nld")], tr=options(blocked="Er is al een nagekeken Nederlandse ondertitel"))
+        self.assertEqual((b["nld"]["off"], b["msg"], self.asked()),
+                         (True, "Er is al een nagekeken Nederlandse ondertitel", []))
+
+    def test_translate_running_stop_and_after_a_reload(self):
+        b = self.translating(auto=[translate_job("running")], duration_ms=self.LONG)
+        self.assertEqual((b["unfolded"], b["stop"], b["bar"], b["nld"], b["auto"]),
+                         (True, True, "webdoos \u00b7 vertalen 40%", None, ""))
+        b = self.translating([(2000, "#trStop")], auto=[translate_job("running")], wait=5000)
+        self.assertEqual((b["msg"], b["stop"], b["nld"]["off"]), ("gestopt", False, False))
+        self.assertIn(("/api/autosub/stop", {"path": VIDEO}), self.posts)
+
+    def test_translate_failed_repeats_the_same_task(self):
+        failed = [translate_job("failed", reason="Te veel twijfel: 9 van 100 regels")]
+        b = self.translating(auto=list(failed), duration_ms=self.LONG)
+        self.assertEqual((b["msg"], b["again"], b["auto"]),
+                         ("Te veel twijfel: 9 van 100 regels", True, "Maak ondertitel"))
+        self.translating([(2000, "#trAgain")], auto=list(failed), wait=2600)
+        self.assertEqual([(a["target"], a["source"]) for a in self.asked()], [("nld", None)])
+        self.assertNotIn("/api/autosub/start", [p for p, _ in self.posts])
+
+    def test_translate_done_opens_the_result_and_names_the_doubts(self):
+        done = translate_job("done", path=self.NL_AUTO, cues=420, check=["3:12", "8:40"], check_total=7)
+        listed = [entry(SRT, "original"), self.made()]
+        b = self.translating([(2000, "#bTr_nld")], wait=8000, auto=[auto_job(None), done], after_auto=listed,
+                             duration_ms=self.LONG)
+        self.assertEqual((b["open"], b["check"]), (self.NL_AUTO, "7 regels nakijken: 3:12, 8:40, \u2026"))
+        # a translation is not "the subtitle from the audio": that box does not offer to redo it
+        self.assertNotIn("Opnieuw maken", b["auto"])
+        names = "[...document.querySelectorAll('#subSel option')].map(o=>o.textContent)"
+        r = self.run_page(extra=names, subs=listed)
+        self.assertIn("Nederlands \u00b7 AUTO, vertaald uit het Engels", r["extra"])
+
+    def test_translate_done_with_unsaved_work_only_tells(self):
+        done = translate_job("done", path=self.NL_AUTO, cues=420)
+        b = self.translating([(2000, "#bTr_nld"), (2300, 'button[data-d="1000"]')], wait=8000,
+                             auto=[auto_job(None), done], after_auto=[entry(SRT, "original"), self.made()])
+        self.assertEqual((b["open"], b["dirty"]), (SRT, True))
+        self.assertIn("Vertaling klaar", b["toast"])
+
+    def test_translate_an_unsaved_source_is_saved_first(self):
+        b = self.translating([(2000, 'button[data-d="1000"]'), (2300, "#bTr_nld")], wait=2900)
+        self.assertEqual((b["msg"], self.asked()), ("Sla eerst op", []))
+
+    def test_translate_late_source_and_box_on_a_phone(self):
+        b = self.translating(tr=options([source("srt:" + SRT, "eng", late=True)]))
+        self.assertIn("meer dan een minuut langer", b["msg"])
+        wide = ("(()=>{const q=s=>document.querySelector(s).getBoundingClientRect();"
+                "return [q('#trBox').right<=innerWidth,q('#bTr_nld').height>=44,q('#trSource').right<=q('#trBox').right,"
+                "document.documentElement.scrollWidth<=innerWidth]})()")
+        r = self.run_page(extra=wide, tr=options())
+        self.assertEqual(r["extra"], [True, True, True, True])
+
+    def test_translate_makes_the_english_auto_ask_before_overwriting(self):
+        made = entry(AUTO, "auto", made={"how": "translation", "from": "dan"})
+        others = [made, entry("/media/demo/a.nl.srt", "original", **self.NL)]
+        b = self.button([(2000, "#bAuto")], subs=others, duration_ms=self.LONG)
+        self.assertEqual((b["main"], self.started()), ("Tik nog eens", []))
+        self.assertEqual(b["msg"], "Er is al een vertaalde Engelse ondertitel. Tik nog eens")
+        self.button([(2000, "#bAuto"), (2500, "#bAuto")], subs=others, duration_ms=self.LONG)
+        self.assertEqual(self.started(), [{"path": VIDEO, "place": "gpu", "redo": True}])
 
     def test_verschuiving_staat_rechts_naast_de_tijdcode(self):
         box = ("(()=>{const q=s=>document.querySelector(s).getBoundingClientRect(),t=q('#tc'),o=q('#offVal');"

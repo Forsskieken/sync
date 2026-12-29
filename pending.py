@@ -43,6 +43,7 @@ import mkv
 import notify
 import player
 import syncfiles
+import translate
 from paths import allowed_roots, resolve_in_roots
 from subs import parse_srt, read_text
 
@@ -563,6 +564,11 @@ def _start(iid: str, video: Path) -> None:
         _cues_of(copy)
         if syncfiles.release_state(video, synced.name) == "stale":
             raise mkv.MkvError("de video is intussen vervangen; SYNCED hoort bij de vorige versie")
+        if syncfiles.is_translated(video, synced.name):
+            # checked at the tap too, but there can be hours between the two
+            refusal = translate.embed_refusal(video, key, synced.name, mkv.identify(video)["tracks"])
+            if refusal:
+                raise mkv.MkvError(refusal)
         plan = mkv.embed_plan(video, key)
         matches = plan["matches"]
         if len(matches) > 1:

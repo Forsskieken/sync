@@ -16,6 +16,8 @@ One program, two places, one protocol:
                            a last line {"done": true|false, ...}. With `method:
                            transcribe` there are no cues: the words that were heard
                            come back, in {"transcript": [[word, start, end, p]]} lines
+  POST /translate          (local worker only) JSON: subtitle lines; the answer streams
+                           {"progress"} and {"translated": [[i, text]]} lines
 
 This process never imports torch. The computing happens in a child
 (align_compute.py) that has stopped completely before the GPU is given back:
@@ -53,6 +55,8 @@ import align_global
 import align_transcribe
 import gpu_claim
 import notify
+import translate_engine
+import translate_text
 
 log = logging.getLogger("subtitle-align")
 
@@ -85,6 +89,12 @@ CPU_MAX_S = 3 * 3600
 RENEW_EVERY_S = 10                  # the lease lasts 30 s: three tries fit in it
 CLAIM_TIMEOUT_S = 60                # ga-gate has to stop ga-llm first, which takes a while
 
+# A translate request: a whole subtitle as text, so far above any real one.
+MAX_TRANSLATE_BODY = 4 * 1024 * 1024
+MAX_LINES = 6000
+MAX_NAMES, MAX_NAME_CHARS = 200, 40
+TRANSLATE_KEYS = ("source", "target", "lines", "todo", "names", "method")
+
 
 class BadRequest(ValueError):
     pass
@@ -102,6 +112,8 @@ def validate_meta(m) -> dict:
         raise BadRequest("meta must be an object")
     allowed = {"job_id", "audio_sha256", "from_ms", "window_ms", "cues", "todo", "shift_ms",
                "jump_search_ms", "anchors", "method", "refine"}
+    if m.get("method") == "transcribe":
+        allowed |= {"language", "hint"}
     extra = set(m) - allowed
     if extra:
         raise BadRequest(f"unknown meta field(s): {sorted(extra)[:3]}")
@@ -111,13 +123,19 @@ def validate_meta(m) -> dict:
         raise BadRequest("audio_sha256 must be 64 hex characters")
     if m.get("method") == "transcribe":
         # Nothing about cues makes sense here; a field that would be ignored is refused.
-        extra = set(m) - {"job_id", "audio_sha256", "method", "refine"}
+        extra = set(m) - {"job_id", "audio_sha256", "method", "refine", "language", "hint"}
         if extra:
             raise BadRequest(f"meta field(s) not used by transcribe: {sorted(extra)[:3]}")
         if not isinstance(m.get("refine", True), bool):
             raise BadRequest("refine must be true or false")
-        return {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"], "method": "transcribe",
-                "refine": m.get("refine", True)}
+        out = {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"], "method": "transcribe",
+               "refine": m.get("refine", True)}
+        for key, allowed_codes in (("language", ("auto",) + translate_text.SOURCES), ("hint", translate_text.SOURCES)):
+            if key in m:
+                if m[key] not in allowed_codes:
+                    raise BadRequest(f"{key} must be one of {list(allowed_codes)}")
+                out[key] = m[key]
+        return out
     out = {"job_id": m["job_id"], "audio_sha256": m["audio_sha256"],
            "from_ms": _int(m.get("from_ms"), 0, MAX_MS, "from_ms"),
            "window_ms": _int(m.get("window_ms"), 1000, 60000, "window_ms"),
@@ -166,6 +184,56 @@ def validate_meta(m) -> dict:
         if not set(out["todo"]) <= seen:
             raise BadRequest("todo names a cue that is not in cues")
     return out
+
+
+def validate_translate(m) -> dict:
+    """The body of /translate: check every field, refuse unknown ones."""
+    if not isinstance(m, dict) or set(m) != {"job_id", "source", "target", "lines", "todo", "names"}:
+        raise BadRequest("the request needs exactly job_id, source, target, lines, todo, names")
+    if not isinstance(m["job_id"], str) or not JOB_RE.match(m["job_id"]):
+        raise BadRequest("job_id must match [A-Za-z0-9-]{1,64}")
+    if not (isinstance(m["source"], str) and isinstance(m["target"], str)
+            and translate_text.model_dirs(m["source"], m["target"])):
+        raise BadRequest("this pair of languages is not offered")
+    lines = m["lines"]
+    if not isinstance(lines, list) or not 1 <= len(lines) <= MAX_LINES:
+        raise BadRequest(f"lines must be a list of 1..{MAX_LINES}")
+    seen, clean = set(), []
+    for x in lines:
+        if not isinstance(x, dict) or set(x) != {"i", "text", "more"}:
+            raise BadRequest("every line needs exactly i, text, more")
+        i = _int(x["i"], 0, 10 ** 6, "line i")
+        if i in seen:
+            raise BadRequest(f"duplicate line i {i}")
+        seen.add(i)
+        if not isinstance(x["text"], str) or len(x["text"]) > MAX_TEXT or not isinstance(x["more"], bool):
+            raise BadRequest(f"a line needs a text of at most {MAX_TEXT} characters and more true or false")
+        clean.append({"i": i, "text": x["text"], "more": x["more"]})
+    todo = m["todo"]
+    if not isinstance(todo, list) or not 1 <= len(todo) <= MAX_LINES:
+        raise BadRequest("todo must be a list with at least one line")
+    todo = [_int(t, 0, 10 ** 6, "todo entry") for t in todo]
+    if not set(todo) <= seen:
+        raise BadRequest("todo names a line that is not in lines")
+    names = m["names"]
+    if not (isinstance(names, list) and len(names) <= MAX_NAMES
+            and all(isinstance(n, str) and 0 < len(n) <= MAX_NAME_CHARS for n in names)):
+        raise BadRequest(f"names must be at most {MAX_NAMES} strings of at most {MAX_NAME_CHARS} characters")
+    return {"job_id": m["job_id"], "method": "translate", "source": m["source"], "target": m["target"],
+            "lines": clean, "todo": todo, "names": names}
+
+
+def translate_status(models: Path) -> dict:
+    """For /healthz: which languages can be translated here, by the files that are there. No
+    hashing: this answer has to come within a second."""
+    have = {d for d in translate_text.ALL_DIRS
+            if all((models / translate_engine.SUBDIR / d / f).is_file() for f in translate_engine.FILES)}
+    pairs = [(s, t) for s in translate_text.SOURCES for t in translate_text.TARGETS
+             if translate_text.model_dirs(s, t) and set(translate_text.model_dirs(s, t)) <= have]
+    if not pairs:
+        return {"reason": "no complete set of translation models (install-align.sh --translate)"}
+    return {"model": translate_text.MODEL, "sources": sorted({s for s, _ in pairs}),
+            "targets": sorted({t for _, t in pairs})}
 
 
 def parse_multipart(content_type: str, body: bytes) -> dict:
@@ -266,6 +334,21 @@ class State:
                 notify.clear(MODEL_KEY)
         return self._model_checks[needles]
 
+    def translate_model_error(self, dirs: tuple) -> Optional[tuple]:
+        """(code, reason) or None. Hashed at the first job that needs a model, as above."""
+        base = self.cfg.models / translate_engine.SUBDIR
+        if not all((base / d / f).is_file() for d in dirs for f in translate_engine.FILES):
+            return "model_missing", "translation model not installed; run install-align.sh --translate"
+        needles = tuple(f"{translate_engine.SUBDIR}/{d}/" for d in dirs)
+        if needles not in self._model_checks:
+            err = verify_models(self.cfg.models, needles)
+            if err:
+                # No message from here: this worker has no network. The web service sends it.
+                log.error("translation model check failed: %s. Translating is refused (503) until this is fixed.", err)
+            self._model_checks[needles] = err
+        err = self._model_checks[needles]
+        return ("model_corrupt", err) if err else None
+
     def touch(self):
         self.last_activity = time.monotonic()
 
@@ -352,6 +435,9 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": self.state.job_lock.locked(), "version": VERSION}
         if cfg.model_error:
             body["reason"] = cfg.model_error
+        # absent where translating was never installed
+        if not cfg.gpu and (cfg.models / translate_engine.SUBDIR).is_dir():
+            body["translate"] = translate_status(cfg.models)
         self._json(200 if body["ok"] else 503, body)
 
     def do_HEAD(self):  # noqa: N802
@@ -373,11 +459,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):  # noqa: N802
         self.state.touch()
         try:
-            if self.path != "/align":
+            # translating is for the processor of the web service's own machine only
+            translate = self.path == "/translate" and not self.state.cfg.gpu
+            if self.path != "/align" and not translate:
                 return self._json(404, {"reason": "not found"})
             if not self._authorized():
                 return
-            self._align()
+            self._translate() if translate else self._align()
         finally:
             self.state.touch()
 
@@ -422,6 +510,32 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             st.job_lock.release()
 
+    def _translate(self):
+        st = self.state
+        if not st.job_lock.acquire(blocking=False):
+            return self._json(409, {"reason": "busy", "holder": "another job"}, close=True)
+        try:
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                return self._json(400, {"reason": "Content-Length required"}, close=True)
+            if length <= 0 or length > MAX_TRANSLATE_BODY:
+                return self._json(413 if length > MAX_TRANSLATE_BODY else 400,
+                                  {"reason": f"body must be 1..{MAX_TRANSLATE_BODY} bytes"}, close=True)
+            body = self.rfile.read(length)
+            try:
+                meta = validate_translate(json.loads(body))
+            except (ValueError, UnicodeDecodeError, RecursionError) as e:
+                # a JSON error says where, not what; BadRequest texts hold no subtitle text
+                log.warning("bad translate request refused: %s", e)
+                return self._json(400, {"reason": str(e)[:200]}, close=True)
+            err = st.translate_model_error(translate_text.model_dirs(meta["source"], meta["target"]))
+            if err:
+                return self._json(503, {"code": err[0], "reason": err[1]}, close=True)
+            self._run(meta, None)
+        finally:
+            st.job_lock.release()
+
     def _store_audio(self, sha: str, data: Optional[bytes]) -> Path:
         cache = self.state.cfg.cache
         dest = cache / f"{sha}.flac"            # the name is the validated hash, never a path from outside
@@ -442,7 +556,7 @@ class Handler(BaseHTTPRequestHandler):
         return dest
 
     # ---- the job
-    def _run(self, meta: dict, audio: Path) -> None:
+    def _run(self, meta: dict, audio: Optional[Path]) -> None:
         cfg, job = self.state.cfg, meta["job_id"]
         claimed = lost = False
         waited = 0.0
@@ -486,15 +600,17 @@ class Handler(BaseHTTPRequestHandler):
         final = None
         try:
             meta_file = workdir / "job.json"
-            meta_file.write_text(json.dumps({k: meta[k] for k in
-                                             ("from_ms", "window_ms", "cues", "todo", "shift_ms", "jump_search_ms",
-                                              "anchors", "method", "refine") if k in meta}))
+            keys = TRANSLATE_KEYS if meta["method"] == "translate" else (
+                "from_ms", "window_ms", "cues", "todo", "shift_ms", "jump_search_ms", "anchors", "method", "refine",
+                "language", "hint")
+            meta_file.write_text(json.dumps({k: meta[k] for k in keys if k in meta}))
             os.chmod(meta_file, 0o600)
+            threads = min(cfg.threads, translate_engine.MAX_THREADS) if meta["method"] == "translate" else cfg.threads
             env = dict(os.environ, HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1",
-                       OMP_NUM_THREADS=str(cfg.threads))
-            cmd = cfg.compute_cmd + ["--meta", str(meta_file), "--audio", str(audio),
-                                     "--models", str(cfg.models), "--device", "cuda" if cfg.gpu else "cpu",
-                                     "--threads", str(cfg.threads), "--parent-pid", str(os.getpid())]
+                       OMP_NUM_THREADS=str(threads))
+            cmd = cfg.compute_cmd + ["--meta", str(meta_file)] + (["--audio", str(audio)] if audio else []) + [
+                "--models", str(cfg.models), "--device", "cuda" if cfg.gpu else "cpu",
+                "--threads", str(threads), "--parent-pid", str(os.getpid())]
             # Argument list, no shell: the job id and paths never pass through one.
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, env=env, text=True, bufsize=1)
             timer.start()
@@ -529,6 +645,9 @@ class Handler(BaseHTTPRequestHandler):
         if final.get("done") is False:
             log.error("job=%s failed: %s. Nothing was written%s.", job, final.get("error"),
                       "; the CPU worker takes over" if takes_over else "")
+        elif final.get("method") == "translate":
+            log.info("job=%s done: method translate, %s -> %s, %s lines, %s sentences done again, model %s", job,
+                     meta["source"], meta["target"], final.get("lines"), final.get("retried"), final.get("model"))
         elif final.get("method") == "transcribe":
             log.info("job=%s done: method transcribe, model %s, refine %s, transcript from cache: %s, %s words, "
                      "rtf %s, load %s s, peak rss %s MiB, device %s", job, final.get("model"),
@@ -573,7 +692,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 log.warning("job=%s: unreadable line from the compute process, ignored (%d bytes)", job, len(raw))
                 continue
-            if ("i" in msg and "status" in msg) or "transcript" in msg:
+            if ("i" in msg and "status" in msg) or "transcript" in msg or "translated" in msg:
                 self._line(msg, flags)
                 if flags["gone"]:
                     # The client left (the web service gave up or restarted): nobody wants the rest.
